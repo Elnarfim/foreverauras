@@ -1176,6 +1176,8 @@ local function ProgressOptions(data)
       return OptionsPrivate.Private.GetProgressValueConstant(data.progressSource)
     end,
     set = function(info, value)
+      local display = OptionsPrivate.Private.BlizzardAuraDisplay
+      local wasModern = display.Enabled(data)
       if value then
         data.progressSource = data.progressSource or {}
         -- Copy only trigger + property
@@ -1185,6 +1187,9 @@ local function ProgressOptions(data)
         data.progressSource = nil
       end
       WeakAuras.Add(data)
+      if wasModern ~= display.Enabled(data) then
+        OptionsPrivate.QueueOptionsRefresh(data.id)
+      end
     end
   }
 

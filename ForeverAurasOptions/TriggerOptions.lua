@@ -107,10 +107,10 @@ local function GetGlobalOptions(data)
       type = "select",
       name = "When Aura (Modern) Filters Are Not Met, Use",
       desc = function()
-        local text = "Aura (Modern) triggers are always active. When their filters are not met, the display can use another trigger's information as a fallback. Select that trigger here."
+        local text = L["Choose which trigger to show when no Modern aura matches."]
         local display = OptionsPrivate.Private.BlizzardAuraDisplay
         if not display.GetSavedTrigger(data) then
-          text = text .. "\n\n|cffff9900Dynamic Information does not come from an Aura (Modern) trigger, so this has no effect.|r"
+          text = text .. "\n\n|cffff9900" .. L["To use this setting, choose a Modern trigger under Dynamic Information."] .. "|r"
         end
         -- ForeverAuras: the fallback is drawn by ForeverAuras in place of the
         -- client's display, which is not possible inside an Aura (Modern)

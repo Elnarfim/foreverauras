@@ -1528,17 +1528,22 @@ local function CloneSource(state)
   local kind = type(filter) == "string" and filter:find("HARMFUL") and "HARMFUL" or "HELPFUL"
   return unit .. ":" .. kind
 end
-local function MergeClones(outputs, mode, showMode)
+local function MergeClones(outputs, mode, showMode, picker)
   -- ForeverAuras (Astra's dev.6 review): one display can watch one native
   -- source. A list mixing a player buff and a target debuff, or a helpful
   -- and a harmful target aura, is left as its clones (no merge) rather than
   -- silently watching one source for both; one Missing reminder across mixed
   -- sources is not supported.
-  local source
+  local source, mixed
   for key, state in pairs(outputs) do
     if key ~= "" then
       local u = CloneSource(state)
-      if source == nil then source = u elseif source ~= u then return end
+      if source == nil then
+        source = u
+      elseif source ~= u then
+        if not picker or showMode ~= "active" then return end
+        mixed = true
+      end
     end
   end
   local best, unknown, any, active = nil, {}, false, nil
@@ -1553,7 +1558,7 @@ local function MergeClones(outputs, mode, showMode)
       end
     end
   end
-  if not any then return end
+  if not any or (mixed and not best) then return end
   local merged = {}
   if showMode == "missing" and active then
     -- An aura is up: nothing is missing. The active aura's clone, hidden.
@@ -1562,13 +1567,32 @@ local function MergeClones(outputs, mode, showMode)
   elseif best then
     for field, value in pairs(best) do merged[field] = value end
   elseif #unknown > 0 then
-    for field, value in pairs(unknown[1]) do merged[field] = value end
+    local representative = unknown[1]
+    if picker then
+      for _, state in ipairs(unknown) do
+        if state.cdmAuraRenderUnit and type(state.cdmAuraRenderSpellIDs) == "table" and next(state.cdmAuraRenderSpellIDs) then
+          representative = state
+          break
+        end
+      end
+    end
+    for field, value in pairs(representative) do merged[field] = value end
     local ids, renderIDs, seen, seenRender = {}, {}, {}, {}
     for _, state in ipairs(unknown) do
       for _, id in ipairs(type(state.cdmAuraSpellIDs) == "table" and state.cdmAuraSpellIDs or {}) do
         if not seen[id] then seen[id] = true; ids[#ids + 1] = id end
       end
-      if state.cdmAuraRenderUnit == merged.cdmAuraRenderUnit then
+      if picker and merged.cdmAuraRenderUnit and
+          (state.cdmAuraRenderUnit ~= merged.cdmAuraRenderUnit or type(state.cdmAuraRenderSpellIDs) ~= "table" or not next(state.cdmAuraRenderSpellIDs)) then
+        for _, id in ipairs(state.cdmAuraSpellIDs or {}) do
+          for _, rankID in ipairs(Private.GetAuraSpellRanks and Private.GetAuraSpellRanks(id) or {id}) do
+            if type(rankID) == "number" and not seenRender[rankID] then
+              seenRender[rankID] = true
+              renderIDs[#renderIDs + 1] = rankID
+            end
+          end
+        end
+      elseif state.cdmAuraRenderUnit == merged.cdmAuraRenderUnit then
         for _, id in ipairs(type(state.cdmAuraRenderSpellIDs) == "table" and state.cdmAuraRenderSpellIDs or {}) do
           if not seenRender[id] then seenRender[id] = true; renderIDs[#renderIDs + 1] = id end
         end
@@ -1588,6 +1612,18 @@ local function MergeClones(outputs, mode, showMode)
   merged.index = nil
   for key in pairs(outputs) do outputs[key] = nil end
   outputs[""] = merged
+end
+
+function Private.ExecEnv.UpdateSingleCDMPickerBuff(allstates, config, event)
+  if event == "PLAYER_TARGET_CHANGED" then SettleTarget(); return false end
+  local selected = Private.GetCDMPickerSelections(config, event)
+  local raw = GetOutputs(selected, event, config.showGCD, config.track, config.hideGCDText,
+    config.showMode, nil, config.requireTarget, config.use_ignoreSpellKnown)
+  local outputs = listOutputs[allstates]
+  if outputs then wipe(outputs) else outputs = {}; listOutputs[allstates] = outputs end
+  for key, state in pairs(raw) do outputs[key] = state end
+  MergeClones(outputs, config.combineMode, config.showMode, true)
+  return CommitStates(allstates, outputs)
 end
 
 function Private.ExecEnv.UpdateCDMSelectionList(allstates, queries, event, autoClone, combineMode)
@@ -1760,6 +1796,12 @@ Private.CooldownViewerPrototype = {
     for key, enabled in pairs(trigger.cdmSpells and trigger.cdmSpells.multi or {}) do
       local id = tonumber(key)
       if enabled and id then selected[#selected + 1] = ("[%d]=true"):format(id) end
+    end
+    if trigger.event == "Blizzard CDM Buff" and (trigger.cdmAutoClone == false or trigger.cdmBuffShow == "missing") then
+      return ("local config={type='cdm',event=%q,cdmSpells={multi={%s}},showMode=%q,combineMode=%q,showGCD=%s,track=%q,hideGCDText=%s,requireTarget=%s,use_ignoreSpellKnown=%s}\nreturn function(allstates,event) return Private.ExecEnv.UpdateSingleCDMPickerBuff(allstates,config,event) end"):format(
+        trigger.event, table.concat(selected, ","), trigger.cdmBuffShow or "active", trigger.cdmCombineMode or "showLowest",
+        tostring(trigger.use_cdmShowGCD == true), trigger.cdmTrack or "auto", tostring(trigger.cdmHideGCDText ~= false),
+        tostring(trigger.cdmRequireTarget == true), tostring(trigger.use_ignoreSpellKnown == true))
     end
     return ("local config={type='cdm',event=%q,cdmSpells={multi={%s}}}\nreturn function(allstates,event,...) local selected=Private.ExecEnv.GetCDMPickerSelections(config,event); return Private.ExecEnv.UpdateCooldownViewerStates(allstates,selected,event,%s,%q,%s,%q,nil,%s,%s) end"):format(trigger.event or "Blizzard Cooldown Manager", table.concat(selected, ","), tostring(trigger.use_cdmShowGCD == true), trigger.cdmTrack or "auto", tostring(trigger.cdmHideGCDText ~= false), trigger.event == "Blizzard CDM Buff" and (trigger.cdmBuffShow or "active") or (trigger.cdmShow or "always"), tostring(trigger.event == "Blizzard CDM Buff" and trigger.cdmRequireTarget == true), tostring(trigger.use_ignoreSpellKnown == true))
   end,

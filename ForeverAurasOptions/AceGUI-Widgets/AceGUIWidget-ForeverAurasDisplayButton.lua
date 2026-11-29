@@ -10,7 +10,7 @@ local tinsert, tremove = table.insert, table.remove
 local select, pairs, type, unpack = select, pairs, type, unpack
 local error = error
 
-local Type, Version = "WeakAurasDisplayButton", 62
+local Type, Version = "WeakAurasDisplayButton", 63
 local AceGUI = LibStub and LibStub("AceGUI-3.0", true)
 if not AceGUI or (AceGUI:GetWidgetVersion(Type) or 0) >= Version then return end
 local LibDD = LibStub:GetLibrary("LibUIDropDownMenu-4.0")
@@ -906,11 +906,7 @@ local methods = {
         self:PriorityHide(2)
       else
         for child in OptionsPrivate.Private.TraverseAllChildren(self.data) do
-          -- ForeverAuras: the group's eye shows what a player sees; a child a
-          -- backend loads through a Load Flag joins only while it is loaded.
-          -- Its own eye still shows it on its own.
-          local flagged = child.load and child.load.use_loadFlag and OptionsPrivate.Private.loaded[child.id] ~= true
-          if not flagged then OptionsPrivate.GetDisplayButton(child.id):PriorityShow(2) end
+          OptionsPrivate.GetDisplayButton(child.id):PriorityShow(2)
         end
         self:PriorityShow(2)
       end
@@ -1701,11 +1697,7 @@ local methods = {
     if (not WeakAuras.IsOptionsOpen()) then
       return;
     end
-    -- ForeverAuras: a child a backend loads through a Load Flag is only
-    -- previewed while that flag is set (the picked group shows what a
-    -- player sees), unless the child itself is shown with the eye icon.
-    local flagged = self.data.load and self.data.load.use_loadFlag and OptionsPrivate.Private.loaded[self.data.id] ~= true
-    if self.view.visibility >= 1 and not (flagged and self.view.visibility < 2) then
+    if self.view.visibility >= 1 then
       if not OptionsPrivate.Private.IsGroupType(self.data) then
         OptionsPrivate.Private.FakeStatesFor(self.data.id, true)
       end

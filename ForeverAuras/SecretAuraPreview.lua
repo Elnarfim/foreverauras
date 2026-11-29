@@ -221,11 +221,18 @@ function Display.PlaceOwnSample(region, data, button, index, count)
   end
 end
 
+-- Packed row cells can give filtered matches separate positions. An ordinary
+-- gate keeps its candidates on the same spot while the client evaluates them.
+function Display.PreviewUsesOnePosition(data)
+  return Display.DrawsOne(data) or (Display.UsesGate(data)
+    and not (Display.FlowGroup(data) and Display.FlowChain and Display.FlowChain(data)))
+end
+
 function Display.ShowPreview(region, data, StyleSample)
   local ids = Display.GetSpellIDs(Display.GetTrigger(data), false)
   if #ids == 0 then ids[1] = false end
   -- The single-aura settings preview one aura in the region's own rectangle.
-  local count = math.min(#ids, Display.MaxAuras(data))
+  local count = Display.PreviewUsesOnePosition(data) and 1 or math.min(#ids, Display.MaxAuras(data))
   local missingLook = Display.PreviewShowsMissing(data)
   region.secretAuraSamples = region.secretAuraSamples or {}
   -- In a Modern Aura Group on unit frames the editor box follows its first

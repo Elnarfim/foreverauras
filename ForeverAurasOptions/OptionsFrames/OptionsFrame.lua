@@ -1412,6 +1412,16 @@ function OptionsPrivate.CreateFrame()
     ResumeGroupsForBatch(job.suspended)
   end
   frame.StopPickChildren = StopPickChildren
+  -- A nested group's leaves follow the same preview rules whether the
+  -- user selects that group or one of its ancestors.
+  local function ShowPickedChild(button, parentsWithLoadedLeaf)
+    local child = button.data
+    if parentsWithLoadedLeaf[child.parent] and child.load and child.load.use_loadFlag and OptionsPrivate.Private.loaded[child.id] ~= true then
+      button:PriorityHide(1)
+    else
+      button:PriorityShow(1)
+    end
+  end
   -- Shows the children from `index` on, within `budget` milliseconds.
   -- A child whose preview the user toggled with the eye since the batch
   -- began (explicitVisibility, the display button) is left as the user
@@ -1422,7 +1432,7 @@ function OptionsPrivate.CreateFrame()
       local child = job.children[job.index]
       job.index = job.index + 1
       local button = displayButtons[child.id]
-      if button and (button.explicitVisibility or 0) == (job.explicit[child.id] or 0) then button:PriorityShow(1) end
+      if button and (button.explicitVisibility or 0) == (job.explicit[child.id] or 0) then ShowPickedChild(button, job.parentsWithLoadedLeaf) end
       if debugprofilestop() > finish then break end
     end
     return job.index > #job.children
@@ -1732,10 +1742,16 @@ function OptionsPrivate.CreateFrame()
 
     -- The children, in batches when there are many (see pickChildren).
     local children = {}
-    for child in OptionsPrivate.Private.TraverseAllChildren(data) do children[#children + 1] = child end
+    local parentsWithLoadedLeaf = {}
+    for child in OptionsPrivate.Private.TraverseAllChildren(data) do
+      children[#children + 1] = child
+      if not child.controlledChildren and child.parent and OptionsPrivate.Private.loaded[child.id] == true then
+        parentsWithLoadedLeaf[child.parent] = true
+      end
+    end
     if #children <= 40 then
       for _, child in ipairs(children) do
-        displayButtons[child.id]:PriorityShow(1)
+        ShowPickedChild(displayButtons[child.id], parentsWithLoadedLeaf)
       end
       displayButtons[data.id]:RecheckParentVisibility()
       OptionsPrivate.Private.ResumeAllDynamicGroups(suspended)
@@ -1748,7 +1764,7 @@ function OptionsPrivate.CreateFrame()
       local button = displayButtons[child.id]
       explicit[child.id] = button and button.explicitVisibility or 0
     end
-    local job = {id = data.id, children = children, index = 1, explicit = explicit, suspended = SuspendGroupsForBatch()}
+    local job = {id = data.id, children = children, index = 1, parentsWithLoadedLeaf = parentsWithLoadedLeaf, explicit = explicit, suspended = SuspendGroupsForBatch()}
     -- The first batch runs before the job is registered for cleanup: an
     -- error in it must still release the layout hold and the suspended
     -- groups, or later layouts (live ones too) would wait forever.

@@ -80,14 +80,6 @@ function OptionsPrivate.ApplyCDMGroupAuraOptions(options, data, triggernum)
     options.unit.values = {group = names.group or L["Smart Group"], party = names.party or L["Party"], raid = names.raid or L["Raid"]}
     options.unit.sorting = {"group", "party", "raid"}
   end
-  -- (dev.16, Dan: the note under Show On named Aura (Modern) on a Group Auras trigger) Same two
-  -- notes, naming this trigger and its own section under Display ("Group Auras Settings").
-  if options.nativeShowNotice then
-    options.nativeShowNotice.name = function()
-      if Private.BlizzardAuraDisplay.IsSingle(trigger, data) then return L["One aura is shown, chosen by Sort by under Group Auras Settings in Display."] end
-      return L["You cannot control clones with Group Auras. Use the Group Auras Settings under Display."]
-    end
-  end
   -- (dev.24) Own Only is part of what a ticked debuff entry means; it cannot be taken off then.
   if options.nativePLAYER then
     local disabled = options.nativePLAYER.disabled

@@ -122,7 +122,7 @@ function Editor.AddOptions(options, data, triggernum)
     -- everywhere; "=" and ">=" are drawn by a clip (Icons on screen). "=" also
     -- replaces every learned or described duration (glows).
     options.useTotal = {type = "toggle", name = L["Total Duration"], order = 10.05, width = WeakAuras.normalWidth,
-      desc = "= matches only auras of exactly this length and sets the duration assumed for glows.",
+      desc = L["Choose = to match this duration and use it to time glows."],
       hidden = function() return Gained() end,
       get = function() return trigger.secretUseTotal or false end,
       set = function(_, value)
@@ -224,16 +224,35 @@ function Editor.AddOptions(options, data, triggernum)
       end,
       get = function() return trigger.unitExists or false end,
       set = function(_, value) trigger.unitExists = value or nil; Save() end}
+    local function CloneControlDisabled()
+      return display.GetSavedTrigger(data) ~= trigger or not display.Enabled(data)
+        or display.FlowGroup(data) ~= nil or display.PreviewUsesOnePosition(data)
+    end
     options.showClones = {type = "toggle", name = L["Auto-Clone (Show All Matches)"], order = 72, width = "full",
-      get = function() return trigger.showClones or false end, disabled = true}
+      disabled = CloneControlDisabled,
+      get = function()
+        return display.GetSavedTrigger(data) == trigger and display.Enabled(data)
+          and not display.PreviewUsesOnePosition(data) and display.MaxAuras(data) > 1
+      end,
+      set = function(_, value)
+        if CloneControlDisabled() then return end
+        local settings = data.blizzardAuraDisplay or {}
+        if value == ((settings.maxIcons or 10) > 1) then return end
+        OptionsPrivate.SetModernAuraMaximum(data, value and (settings.previousMaxIcons or 10) or 1)
+        Save()
+      end}
     options.combineMode = {type = "select", name = L["Preferred Match"], order = 72.6, width = WeakAuras.normalWidth,
       values = OptionsPrivate.Private.bufftrigger_2_preferred_match_types, get = function() return trigger.combineMode or "showLowest" end, disabled = true}
-    options.nativeShowNotice = {type = "description", order = 73, width = "full", fontSize = "small",
+    options.nativeShowNotice = {type = "description", order = 72.1, width = "full", fontSize = "small",
       name = function()
-        if display.IsSingle(trigger, data) then
-          return L["One aura is shown, chosen by Sort by under Aura (Modern) Settings in Display."]
+        if display.GetSavedTrigger(data) ~= trigger or not display.Enabled(data) then
+          return L["Use Auto-Clone on the trigger selected under Display > Progress Source."]
+        elseif display.FlowGroup(data) then
+          return L["Auto-Clone is set by the group. Change the group's limit instead."]
+        elseif display.PreviewUsesOnePosition(data) then
+          return OptionsPrivate.ModernAuraLimitNotice(data, false)
         end
-        return L["You cannot control clones with an Aura (Modern). Use the Aura (Modern) Settings under Display."]
+        return L["Off shows the first match in your chosen order. On shows up to Maximum auras on the Display tab."]
       end}
   end
 end
