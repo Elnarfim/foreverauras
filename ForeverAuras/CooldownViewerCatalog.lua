@@ -620,6 +620,41 @@ local function ApplyAuraSource(state, unit, aura)
   end
 end
 
+local function SetAuraDurationFromEnd(state, expirationTime, totalDuration, modRate)
+  if not state.durationObject and C_DurationUtil and C_DurationUtil.CreateDuration then
+    local duration = C_DurationUtil.CreateDuration()
+    if duration.SetTimeFromEnd and pcall(duration.SetTimeFromEnd, duration,
+        expirationTime, totalDuration, modRate) then
+      state.progressType, state.durationObject = "durationObject", duration
+      state.value, state.total = nil, nil
+    end
+  end
+end
+
+local function RestrictedTargetDebuff(state, unit, ids)
+  if not (C_Secrets and C_Secrets.ShouldAurasBeSecret and C_Secrets.ShouldAurasBeSecret()) then return false end
+  if state.cdmAuraSourceSeen or Readable(unit) then
+    return state.cdmAuraUnit == "target" and state.cdmAuraFilter == "HARMFUL|PLAYER"
+  end
+  local enemy = UnitCanAttack and UnitCanAttack("player", "target")
+  if not Readable(enemy) or not enemy or not ids or #ids == 0 then return false end
+  for _, id in ipairs(ids) do
+    if not Private.CDMSpellTargetsEnemy(id) then return false end
+  end
+  return true
+end
+
+local function RenderSpellIDs(ids, exactID)
+  if exactID or not Private.GetAuraSpellRanks or type(ids) ~= "table" then return ids end
+  local ranks, seen = {}, {}
+  for _, id in ipairs(ids) do
+    for _, rankID in ipairs(Private.GetAuraSpellRanks(id) or {id}) do
+      if not seen[rankID] then seen[rankID] = true; ranks[#ranks + 1] = rankID end
+    end
+  end
+  return ranks
+end
+
 local function ApplyCachedAura(state, identity, info, frame, exactID, buffSpellIDs)
   local aura, unit
   state.cdmAuraUnit, state.cdmAuraFilter, state.cdmAuraTotem = "player", "HELPFUL", false
@@ -644,6 +679,46 @@ local function ApplyCachedAura(state, identity, info, frame, exactID, buffSpellI
   if frame and exactID then
     local spellID = Number(frame.auraSpellID) or (aura and Number(aura.spellId))
     nativeMatches = spellID == exactID
+  end
+  local currentInstance
+  if nativeMatches and (aura or not frame.totemData) and Readable(unit) and (unit == "player" or unit == "target") then
+    local instance = frame.auraInstanceID
+    local publicInstance = Number(instance)
+    if (publicInstance or not Readable(instance)) and C_UnitAuras and C_UnitAuras.GetAuraDuration then
+      local ok, timer = pcall(C_UnitAuras.GetAuraDuration, unit, instance)
+      if ok and WeakAuras.IsDurationObject(timer) then
+        state.progressType, state.durationObject = "durationObject", timer
+        state.value, state.total = nil, nil
+      elseif not exactID and unit == "target" and state.cdmAuraFilter == "HARMFUL|PLAYER" and publicInstance
+          and C_UnitAuras.GetAuraDataByAuraInstanceID then
+        local read, current = pcall(C_UnitAuras.GetAuraDataByAuraInstanceID, unit, publicInstance)
+        if read and Readable(current) then
+          currentInstance = current ~= nil
+          if type(current) == "table" then
+            aura = current
+            local expires, duration = current.expirationTime, current.duration
+            if (not Readable(expires) or type(expires) == "number")
+                and (not Readable(duration) or type(duration) == "number") then
+              SetAuraDurationFromEnd(state, expires, duration, current.timeMod)
+            end
+          end
+        end
+      end
+    end
+  end
+  -- A viewer item can refresh with the old target's aura. Only use its
+  -- cached timer when the current target confirmed the instance.
+  local unverifiedTargetTimer = currentInstance == nil and nativeMatches and not exactID and not state.durationObject
+      and (not Readable(unit) or unit == "target")
+      and (aura or not Readable(frame.auraInstanceID) or Number(frame.auraInstanceID))
+      and (aura or not frame.totemData)
+      and RestrictedTargetDebuff(state, unit, buffSpellIDs or state.cdmAuraSpellIDs)
+  if currentInstance == false or unverifiedTargetTimer then
+    state.cdmAuraUnit, state.cdmAuraFilter = "target", "HARMFUL|PLAYER"
+    state.cdmAuraRenderUnit = "target"
+    state.cdmAuraRenderSpellIDs = RenderSpellIDs(buffSpellIDs or state.cdmAuraSpellIDs or {identity.spellID})
+    state.cdmTargetInstanceUnconfirmed = true
+    return true
   end
   if nativeMatches then
     local instance = frame.auraInstanceID
@@ -672,20 +747,11 @@ local function ApplyCachedAura(state, identity, info, frame, exactID, buffSpellI
   if nativeMatches and not nativeAbsent and Readable(unit) and (unit == "player" or unit == "target") then
     local spellID = Number(frame.auraSpellID) or (aura and Number(aura.spellId))
     state.cdmAuraRenderUnit = unit
-    state.cdmAuraRenderSpellIDs = spellID and {spellID} or buffSpellIDs
     -- The viewer names one rank (usually the highest learned), but a lower
     -- rank cast from the action bar applies its own aura ID. Unless exact IDs
     -- were asked for, every rank of each ID is accepted; the filter only
     -- matches the player's own debuffs (HARMFUL|PLAYER) on that unit.
-    if not exactID and Private.GetAuraSpellRanks and type(state.cdmAuraRenderSpellIDs) == "table" then
-      local ranks, seen = {}, {}
-      for _, id in ipairs(state.cdmAuraRenderSpellIDs) do
-        for _, rankID in ipairs(Private.GetAuraSpellRanks(id) or {id}) do
-          if not seen[rankID] then seen[rankID] = true; ranks[#ranks + 1] = rankID end
-        end
-      end
-      state.cdmAuraRenderSpellIDs = ranks
-    end
+    state.cdmAuraRenderSpellIDs = RenderSpellIDs(spellID and {spellID} or buffSpellIDs, exactID)
   end
   -- An active viewer can provide an instance/timer before (or without) its
   -- cached AuraData. Bind that timer independently of the optional cache;
@@ -718,21 +784,6 @@ local function ApplyCachedAura(state, identity, info, frame, exactID, buffSpellI
     if not stacks or not stacks.GetText then stacks = frame.Icon and frame.Icon.Applications end
     if stacks and stacks.GetText then state.cdmStackSource = stacks end
     state.cdmTextRecord = observed[frame]
-    -- Query the exact instance already identified by CDM. The duration API
-    -- owns restricted timing values and does not require cached numeric times
-    -- or a cooldown update hook to have fired. Never guess an instance/unit.
-    -- The API accepts a restricted instance ID as an opaque argument too;
-    -- forward it unchanged rather than testing or converting its value.
-    local instance = frame.auraInstanceID
-    local hasInstance = not Readable(instance) or type(instance) == "number"
-    if hasInstance and Readable(unit) and (unit == "player" or unit == "target")
-        and C_UnitAuras and C_UnitAuras.GetAuraDuration then
-      local ok, duration = pcall(C_UnitAuras.GetAuraDuration, unit, instance)
-      if ok and WeakAuras.IsDurationObject(duration) then
-        state.progressType, state.durationObject = "durationObject", duration
-        state.value, state.total = nil, nil
-      end
-    end
   end
   if nativeMatches and not nativeAbsent and observed[frame] then
     local record = observed[frame]
@@ -777,14 +828,7 @@ local function ApplyCachedAura(state, identity, info, frame, exactID, buffSpellI
   -- A buff may already be active when we first observe its viewer (including
   -- tracked bars, which have no Cooldown widget to hook). Seed its timer from
   -- the cached aura without subtracting or testing restricted timing values.
-  if not state.durationObject and C_DurationUtil and C_DurationUtil.CreateDuration then
-    local duration = C_DurationUtil.CreateDuration()
-    if duration.SetTimeFromEnd and pcall(duration.SetTimeFromEnd, duration,
-        aura.expirationTime, aura.duration, aura.timeMod) then
-      state.progressType, state.durationObject = "durationObject", duration
-      state.value, state.total = nil, nil
-    end
-  end
+  SetAuraDurationFromEnd(state, aura.expirationTime, aura.duration, aura.timeMod)
   -- Preserve the existing public active/expired test even when rendering uses
   -- a duration object. Restricted values never participate in this decision.
   local duration, expiration = Number(aura.duration), Number(aura.expirationTime)
@@ -828,24 +872,27 @@ end
 -- trigger at once). Secret: an entry whose spell ID could not be read was
 -- met; the list holds what came before it.
 local scanCache = {}
-local function ScanAuras(unit, filter)
+local function ScanAuras(unit, filter, freshTarget)
   local key = unit .. "|" .. filter
   local now = GetTime()
-  local entry = scanCache[key]
+  local cache = scanCache
+  if freshTarget then cache = Private.cdmScanBatch end
+  local entry = cache and cache[key]
   if entry and entry.time == now then return entry.list, entry.secret end
   local list, secret = {}, false
   for index = 1, 40 do
     local ok, aura = pcall(C_UnitAuras.GetAuraDataByIndex, unit, index, filter)
-    if not ok then secret = true; break end
+    if not ok or not Readable(aura) then secret = true; break end
     if not aura then break end
     if not Readable(aura.spellId) then secret = true; break end
     list[#list + 1] = aura
+    if freshTarget and index == 40 then secret = true end -- The scan may have more entries.
   end
-  scanCache[key] = {time = now, list = list, secret = secret}
+  if cache then cache[key] = {time = now, list = list, secret = secret} end
   return list, secret
 end
 
-local function DirectAuraRead(state, ids)
+local function DirectAuraRead(state, ids, freshTarget)
   if not C_UnitAuras or not C_UnitAuras.GetAuraDataByIndex then return end
   local wanted, harmful, any = {}, false, false
   for _, id in ipairs(ids or {}) do
@@ -854,7 +901,7 @@ local function DirectAuraRead(state, ids)
       for _, rankID in ipairs(Private.GetAuraSpellRanks and Private.GetAuraSpellRanks(id) or {id}) do
         if type(rankID) == "number" then wanted[rankID] = true; any = true end
       end
-      if Private.CDMSpellTargetsEnemy(id) then harmful = true end
+      if freshTarget or Private.CDMSpellTargetsEnemy(id) then harmful = true end
     end
   end
   if not any then return end
@@ -865,7 +912,7 @@ local function DirectAuraRead(state, ids)
     if not exists then state.auraActive = false; return end
   end
   local filter = harmful and "HARMFUL|PLAYER" or "HELPFUL|PLAYER"
-  local list, secret = ScanAuras(unit, filter)
+  local list, secret = ScanAuras(unit, filter, freshTarget)
   for _, aura in ipairs(list) do
     local spellID = aura.spellId
     if wanted[spellID] then
@@ -887,8 +934,13 @@ local function DirectAuraRead(state, ids)
       end
       local duration, expiration = Number(aura.duration), Number(aura.expirationTime)
       if duration and expiration then
-        if not state.durationObject then SetTimes(state, expiration - duration, duration, aura.timeMod) end
         state.auraActive = duration == 0 or expiration > GetTime()
+        if not state.durationObject then
+          SetTimes(state, expiration - duration, duration, aura.timeMod)
+          if state.auraActive and duration > 0 and Readable(aura.timeMod) then
+            SetAuraDurationFromEnd(state, expiration, duration, state.modRate)
+          end
+        end
       end
       return
     end
@@ -909,7 +961,9 @@ readableWatch:SetScript("OnEvent", function()
 end)
 
 function Private.CDMApplyAura(state, identity, info, frame, exactID, buffSpellIDs)
-  ApplyCachedAura(state, identity, info, frame, exactID, buffSpellIDs)
+  state.cdmTargetInstanceUnconfirmed = nil
+  local staleTargetInstance = ApplyCachedAura(state, identity, info, frame, exactID, buffSpellIDs)
+  if staleTargetInstance then frame = nil end
 
   -- A linked spell can keep the viewer active after its aura clears or expires.
   -- Do not let that flag revive an aura whose public data confirms it has ended.
@@ -936,7 +990,8 @@ function Private.CDMApplyAura(state, identity, info, frame, exactID, buffSpellID
   -- target for a harmful spell and on the player otherwise. Secret aura data
   -- leaves the answer unknown, for the native bindings to draw.
   if state.auraActive == nil then
-    DirectAuraRead(state, exactID and {exactID} or buffSpellIDs or {identity.spellID})
+    DirectAuraRead(state, exactID and {exactID} or buffSpellIDs or (staleTargetInstance and state.cdmAuraSpellIDs) or {identity.spellID},
+      staleTargetInstance)
   end
   -- ForeverAuras: a frame reporting no aura is trusted only when its aura
   -- information was last set while auras were readable (Observe,
