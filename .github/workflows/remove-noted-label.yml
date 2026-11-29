@@ -1,0 +1,25 @@
+name: Remove Noted label when closed
+
+on:
+  issues:
+    types: [closed]
+  # Not "pull_request": pull requests from forks only get a read-only token there.
+  # This is safe because the workflow never checks out the pull request's code.
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  remove-noted:
+    runs-on: ubuntu-latest
+    if: contains(github.event.issue.labels.*.name, 'Noted') || contains(github.event.pull_request.labels.*.name, 'Noted')
+    steps:
+      - name: Remove the Noted label
+        run: gh api --method DELETE "repos/$GH_REPO/issues/$NUMBER/labels/Noted"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
