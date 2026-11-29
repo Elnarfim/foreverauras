@@ -1,5 +1,14 @@
 # Changelog
 ## VERSIONS
+## 1.4.22
+- Fixed target debuff icons from the Cooldown Manager sometimes showing no countdown, including in dungeons and raids
+- Fixed those icons sometimes showing the previous enemy's remaining time after switching targets
+- Fixed low-time glows and colour changes on those icons sometimes firing early after switching target
+- Auras that track a debuff by spell name now update correctly when you switch target quickly.
+
+## 1.4.21
+- Fixed CDM Buff/Debuffs rarely not displaying the duration correctly.
+
 ## 1.4.20
 - Selecting a master group in the options window now previews the unloaded auras inside its subgroups, the same as selecting each subgroup directly.
 - Auto-Clone now works on Aura (Modern) displays: off shows one matching aura, on shows several up to your Maximum auras.

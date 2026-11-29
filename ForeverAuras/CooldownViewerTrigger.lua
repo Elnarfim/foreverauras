@@ -1215,6 +1215,7 @@ local function SettleTarget()
   if targetSettle then return end
   targetSettle = C_Timer.NewTimer(0, function()
     targetSettle = nil
+    if Private.CDMAuraProgress then Private.CDMAuraProgress.TargetSettled() end
     if Private.ScanEvents then Private.ScanEvents("FA_CDM_TARGET_SETTLED") end
   end)
 end
@@ -1547,6 +1548,7 @@ local function MergeClones(outputs, mode, showMode, picker)
     end
   end
   local best, unknown, any, active = nil, {}, false, nil
+  local unconfirmedTarget
   for key, state in pairs(outputs) do
     if key ~= "" then
       any = true
@@ -1555,6 +1557,7 @@ local function MergeClones(outputs, mode, showMode, picker)
         if state.show then best = best and PreferredClone(best, state, mode) or state end
       elseif state.auraActive == nil then
         unknown[#unknown + 1] = state
+        if state.cdmTargetInstanceUnconfirmed then unconfirmedTarget = true end
       end
     end
   end
@@ -1578,12 +1581,23 @@ local function MergeClones(outputs, mode, showMode, picker)
     end
     for field, value in pairs(representative) do merged[field] = value end
     local ids, renderIDs, seen, seenRender = {}, {}, {}, {}
+    local renderCandidates = unknown
+    if picker and unconfirmedTarget and showMode == "active" and source == "target:HARMFUL"
+        and (mode == "showLowest" or mode == "showHighest") then
+      -- The viewer may have refreshed every entry against the old enemy.
+      -- Let this slot match any configured entry on the current target.
+      renderCandidates = {}
+      for _, state in pairs(outputs) do renderCandidates[#renderCandidates + 1] = state end
+      merged.cdmTargetSort = mode
+    end
     for _, state in ipairs(unknown) do
       for _, id in ipairs(type(state.cdmAuraSpellIDs) == "table" and state.cdmAuraSpellIDs or {}) do
         if not seen[id] then seen[id] = true; ids[#ids + 1] = id end
       end
+    end
+    for _, state in ipairs(renderCandidates) do
       if picker and merged.cdmAuraRenderUnit and
-          (state.cdmAuraRenderUnit ~= merged.cdmAuraRenderUnit or type(state.cdmAuraRenderSpellIDs) ~= "table" or not next(state.cdmAuraRenderSpellIDs)) then
+          (state.auraActive == false or state.cdmAuraRenderUnit ~= merged.cdmAuraRenderUnit or type(state.cdmAuraRenderSpellIDs) ~= "table" or not next(state.cdmAuraRenderSpellIDs)) then
         for _, id in ipairs(state.cdmAuraSpellIDs or {}) do
           for _, rankID in ipairs(Private.GetAuraSpellRanks and Private.GetAuraSpellRanks(id) or {id}) do
             if type(rankID) == "number" and not seenRender[rankID] then
@@ -1627,6 +1641,10 @@ function Private.ExecEnv.UpdateSingleCDMPickerBuff(allstates, config, event)
 end
 
 function Private.ExecEnv.UpdateCDMSelectionList(allstates, queries, event, autoClone, combineMode)
+  if event == "PLAYER_TARGET_CHANGED" and queries[1] and queries[1].event == "Blizzard CDM Buff" then
+    SettleTarget()
+    return false
+  end
   local outputs = listOutputs[allstates]
   if outputs then wipe(outputs) else outputs = {}; listOutputs[allstates] = outputs end
   local clones = listClones[allstates]

@@ -272,7 +272,19 @@ local function DisableNative(native)
   end
 end
 
-local function BindNative(native, unit, filter, ids)
+local targetRevision = 0
+function Display.TargetSettled()
+  targetRevision = targetRevision + 1
+end
+
+local function RefreshTargetSlot(native)
+  if native.targetRevision and native.targetRevision ~= targetRevision then
+    native.container:UpdateAllAuras()
+    native.targetRevision = targetRevision
+  end
+end
+
+local function BindNative(native, unit, filter, ids, state)
   -- Cache public configuration, not aura data. FrameTick must not rebuild the
   -- native aura query or reset its timer on every text update.
   local ordered, include = {}, {}
@@ -284,6 +296,13 @@ local function BindNative(native, unit, filter, ids)
   end
   table.sort(ordered)
   local key = unit .. ":" .. filter .. ":" .. table.concat(ordered, ",")
+  local sort = state and state.cdmTargetSort
+  if native.targetSort ~= sort then
+    native.container:SetAuraSlotSortMethod("Timer",
+      sort and AuraContainerSortMethod.ExpirationOnly or AuraContainerSortMethod.Default,
+      sort == "showHighest" and AuraContainerSortDirection.Reverse or AuraContainerSortDirection.Normal)
+    native.targetSort = sort
+  end
   if native.key ~= key then
     native.container:SetEnabled(false)
     native.container:SetUnit(unit)
@@ -296,6 +315,9 @@ local function BindNative(native, unit, filter, ids)
     native.enabledKey = native.key
     native.container:Show()
     native.container:SetEnabled(native.owner:IsVisible())
+    native.targetRevision = unit == "target" and filter == "HARMFUL|PLAYER" and targetRevision or nil
+  else
+    RefreshTargetSlot(native)
   end
   PlaceNative(native)
   ApplyNativeAlpha(native)
@@ -857,6 +879,7 @@ function Display.Modify(region, data)
   if region.nativeShowGate and Private.SetRegionNativeShow then Private.SetRegionNativeShow(region, nil) end
   ApplyElementGates(region, nil, false)
   region.cdmProgressData = data
+  region.cdmTextFallbackState, region.cdmTextFallbackIDs = nil, nil
   region.cdmNativeProgress = nil
   region.cdmInactiveDesaturate = region.regionType == "icon" and InactiveDesaturateTrigger(data) or nil
   region.cdmAuraLooks = region.regionType == "icon" and AuraActiveLooks(data) or nil
@@ -959,7 +982,7 @@ function Display.UpdateSaturation(region)
   -- The base icon greys only for a desaturate condition; a live icon copy
   -- alone (cdmLiveIcon) leaves it as it is.
   Display.ForceDesaturation(region, not present and region.cdmInactiveDesaturate ~= nil)
-  BindNative(native, unit, filter, ids)
+  BindNative(native, unit, filter, ids, state)
 end
 
 -- Displays whose visibility the native slot decides (cdmNativeShow): their
@@ -1066,6 +1089,18 @@ local function SetShowGate(region, native, mode)
   gated[region] = true
 end
 
+local function CountdownLabelEmpty(label)
+  if label.IsForbidden and label:IsForbidden() then return false end
+  if label.IsShown then
+    local shown = label:IsShown()
+    if issecretvalue and issecretvalue(shown) then return false end
+    if shown == false then return true end
+  end
+  local text = label:GetText()
+  if issecretvalue and issecretvalue(text) then return false end
+  return text == nil or text == ""
+end
+
 function Display.Update(region)
   local source = SourceState(region)
   -- A trigger standing for several auras: while the aura is secret the icon
@@ -1090,6 +1125,21 @@ function Display.Update(region)
     -- drawn natively (cdmNativeRemaining).
     local allowActive = source ~= nil and source.auraActive == true and (source.cdmNativeRemaining == true or (source.durationObject == nil and source.duration == nil))
     unit, filter, ids, fallbackState = TargetDebuffFallback(region, TargetDebuffTrigger(data), allowActive)
+  end
+  region.cdmTextFallbackState, region.cdmTextFallbackIDs = nil, nil
+  if fallbackState and source == fallbackState and source.show and source.auraActive == true
+      and source.progressType == "static"
+      and unit == "target" and filter == "HARMFUL|PLAYER" then
+    local entry = data.triggers[source.triggernum or TargetDebuffTrigger(data)]
+    local trigger = entry and entry.trigger
+    if trigger and not trigger.cdmUseExactIDs and (not trigger.cdmUseNames or #(trigger.cdmNames or {}) == 1) then
+      local label = source.cdmCountdownSource
+      local ok, empty = true, true
+      if label then ok, empty = pcall(CountdownLabelEmpty, label) end
+      if ok and empty then
+        region.cdmTextFallbackState, region.cdmTextFallbackIDs = source, ids
+      end
+    end
   end
   -- Show On: Aura(s) Found / Missing with a secret aura: the slot decides
   -- the display's visibility (cdmNativeShow).
@@ -1185,7 +1235,7 @@ function Display.Update(region)
     region.cooldown:Hide()
     Display.Style(region)
   end
-  BindNative(region.cdmAuraTimer, unit, filter, ids)
+  BindNative(region.cdmAuraTimer, unit, filter, ids, fallbackState or source)
   SetShowGate(region, region.cdmAuraTimer, showMode)
   SyncNativeAlphas(region)
   -- Aura Active conditions on sub elements, while the aura is secret.
@@ -1268,7 +1318,7 @@ end
 
 function Display.HideText(sub)
   DisableNative(sub.cdmAuraTimer)
-  sub.cdmNativeText = nil
+  sub.cdmNativeText, sub.cdmActiveTextIDs = nil, nil
 end
 
 function Display.UpdateText(parent, sub, config, kind, explicitTrigger)
@@ -1282,6 +1332,24 @@ function Display.UpdateText(parent, sub, config, kind, explicitTrigger)
   -- duration text or application count, which Blizzard keeps right while
   -- the values are secret.
   local nativeKind = kind == "p" or kind == "bp" or kind == "s" or kind == "bs"
+  -- The parent already resolved its live enemy debuff on this state update.
+  -- Reuse its public spell list for a countdown with no viewer timer.
+  local activeIDs
+  if not unit and state and state == parent.cdmTextFallbackState and (kind == "p" or kind == "bp")
+      and CustomAuraContainerAuraProcessingPolicy then
+    activeIDs = parent.cdmTextFallbackIDs
+    unit, filter, ids = "target", "HARMFUL|PLAYER", activeIDs
+    local native = sub.cdmAuraTimer
+    if native and native.wanted and sub.cdmActiveTextIDs == activeIDs and native.targetSort == state.cdmTargetSort then
+      RefreshTargetSlot(native)
+      if native.stylePending or (native.text and native.text.faAnchorTarget ~= Display.NativeTextAnchor(sub)) then
+        Display.StyleText(sub)
+      end
+      PlaceNative(native)
+      ApplyNativeAlpha(native)
+      return true
+    end
+  end
   if not unit and nativeKind then
     local fallbackState
     unit, filter, ids, fallbackState = TargetDebuffFallback(parent, explicitTrigger or TargetDebuffTrigger(parent.cdmProgressData))
@@ -1376,9 +1444,9 @@ function Display.UpdateText(parent, sub, config, kind, explicitTrigger)
     -- Texts sit a level above the icon's slot over a stand-in too.
     native.levelOffset = 1
     if not (native.anchoredTo and native.anchoredTo ~= native.owner) then native.container:SetFrameLevel(sub:GetFrameLevel()) end
-    sub.cdmNativeText = true
+    sub.cdmNativeText, sub.cdmActiveTextIDs = true, activeIDs
     sub.text:SetText("")
-    BindNative(native, unit, filter, ids)
+    BindNative(native, unit, filter, ids, state)
     return true
   end
   Display.HideText(sub)
