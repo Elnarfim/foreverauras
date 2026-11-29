@@ -87,7 +87,7 @@ local function AddOptionsForSupportedSubRegion(regionOption, data, supported)
           type = "execute",
           width = WeakAuras.normalWidth,
           name = "Add Detached " .. OptionsPrivate.Private.subRegionTypes[kind].displayName,
-          desc = "Appears once at this display's anchor. Conditions from other triggers can change it in combat. It does not follow individual secret auras. To show it only under a condition, turn off Show Text or Show Texture, then use a Visibility condition.",
+          desc = L["Shows once at the display's anchor, even with several matches. Other triggers can change it in combat. To show it only sometimes, untick Show Text or Show Texture and add a Visibility condition."],
           order = order,
           func = function() AddSubRegion(data, kind, true) end,
         }

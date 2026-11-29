@@ -24,6 +24,41 @@ function OptionsPrivate.QueueOptionsRefresh(id)
   pendingRefresh[id] = true
 end
 
+-- Both editor controls write the same cap. Remember the previous list size
+-- while at one so turning Auto-Clone back on restores the user's choice.
+function OptionsPrivate.SetModernAuraMaximum(data, limit)
+  data.blizzardAuraDisplay = data.blizzardAuraDisplay or {}
+  local settings = data.blizzardAuraDisplay
+  if limit == 1 and (settings.maxIcons or 10) > 1 then
+    settings.previousMaxIcons = settings.maxIcons
+  elseif limit > 1 then
+    settings.previousMaxIcons = nil
+  end
+  settings.maxIcons = limit
+end
+
+function OptionsPrivate.ModernAuraLimitNotice(data, maximum)
+  local display = OptionsPrivate.Private.BlizzardAuraDisplay
+  local trigger = display.GetTrigger(data)
+  local showOn = display.RawShowOn(trigger)
+  if showOn == "showOnMissing" then
+    if maximum then return L["Aura(s) Missing limits this to 1. Choose Aura(s) Found to change it."] end
+    return L["Auto-Clone is off for Aura(s) Missing. Choose Aura(s) Found to use it."]
+  elseif showOn == "showAlways" then
+    if maximum then return L["Always limits this to 1. Choose Aura(s) Found to change it."] end
+    return L["Auto-Clone is off for Always. Choose Aura(s) Found to use it."]
+  elseif display.StackGate(data, trigger) then
+    if maximum then return L["Locked at 1. Untick Stack Count to change it."] end
+    return L["Auto-Clone is off. Untick Stack Count to use it."]
+  elseif display.DurationGate(data, trigger) then
+    if maximum then return L["Locked at 1. Untick Total Duration to change it."] end
+    return L["Auto-Clone is off. Untick Total Duration to use it."]
+  else
+    if maximum then return L["Locked at 1. Untick Remaining Time to change it."] end
+    return L["Auto-Clone is off. Untick Remaining Time to use it."]
+  end
+end
+
 function OptionsPrivate.GetSecretAuraSettings(data)
   local Display = OptionsPrivate.Private.BlizzardAuraDisplay
   local function Settings() return data.blizzardAuraDisplay or {} end
@@ -105,27 +140,32 @@ function OptionsPrivate.GetSecretAuraSettings(data)
   args.maxIcons = {
     type = "range", name = L["Maximum icons"], order = 3.3, min = 1, softMax = 40, step = 1, disabled = Disabled,
     desc = L["Maximum auras per unit. Drag up to 40, or type a larger number."],
-    get = function() return Settings().maxIcons or 10 end,
-    set = function(_, value) Save("maxIcons", value, true) end,
+    get = function() return Display.PreviewUsesOnePosition(data) and 1 or Settings().maxIcons or 10 end,
+    set = function(_, value)
+      OptionsPrivate.SetModernAuraMaximum(data, value)
+      WeakAuras.Add(data)
+    end,
   }
 
   -- Show On Missing/Always and Remaining Time draw one aura: the list
   -- settings stay visible but greyed out.
-  local function Single() return Display.DrawsOne(data) end
+  local function Single() return Display.PreviewUsesOnePosition(data) end
   for _, key in ipairs({"growth", "spacing", "maxIcons", "perRow", "rowGrowth"}) do
     local disabled = args[key].disabled
     args[key].disabled = function()
-      if Single() then return true end
+      if Single() then
+        if key ~= "growth" or Display.DrawsOne(data) or Display.IsSingleUnit(Display.GetTrigger(data)) then return true end
+      end
       if type(disabled) == "function" then return disabled() end
       return disabled
     end
   end
   args.singleNotice = {type = "description", width = "full", fontSize = "small",
-    name = function()
-      if Display.InDynamicGroup(data) then return Display.dynamicGroupWarning end
-      return L["Show On Always and Remaining Time show one aura in this display's position; use Aura(s) Found with a Limit to show several. Sort by chooses which aura is shown when several match."]
-    end,
-    hidden = function() return not (Single() or Display.InDynamicGroup(data)) end}
+    name = function() return Display.dynamicGroupWarning end,
+    hidden = function() return not Display.InDynamicGroup(data) end}
+  args.maxIconsNotice = {type = "description", width = "full", fontSize = "small",
+    name = function() return OptionsPrivate.ModernAuraLimitNotice(data, true) end,
+    hidden = function() return not Single() end}
   args.growth.name = L["Aura growth direction"]
   args.spacing.name = L["Aura spacing"]
   args.maxIcons.name = L["Maximum auras"]
@@ -143,7 +183,7 @@ function OptionsPrivate.GetSecretAuraSettings(data)
     set = function(_, value) Save("textHeight", value, true) end}
   args.status = {type = "description", width = "full", name = function() return Display.Validate(data) or "" end,
     hidden = function() return Display.Validate(data) == nil end}
-  local order = {"status", "singleNotice", "growth", "spacing", "perRow", "rowGrowth", "maxIcons", "sortMethod", "sortReverse", "sortNotice", "textHeight"}
+  local order = {"status", "singleNotice", "growth", "spacing", "perRow", "rowGrowth", "maxIcons", "maxIconsNotice", "sortMethod", "sortReverse", "sortNotice", "textHeight"}
   for index, key in ipairs(order) do
     args[key].order = index
     args[key].width = args[key].width or WeakAuras.normalWidth
@@ -333,7 +373,7 @@ function OptionsPrivate.PrepareSecretActionOptions(data, action)
     type = "input", name = "Recorded phrase", width = "full", order = 41.41,
     hidden = function() return (data.actions.stack or {}).sound ~= " Fojji" end,
     disabled = function() return not stackOn() end,
-    desc = "Exact phrase in your selected FojjiCore recorded voice pack. Live TTS is not supported.",
+    desc = L["Type a phrase from your FojjiCore voice pack. Only recorded phrases can play."],
   }
   -- Reuse the native unit-glow settings, never the Lua On Show glow action.
   local settings = data.blizzardAuraDisplay

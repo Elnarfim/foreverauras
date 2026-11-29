@@ -3024,6 +3024,7 @@ function ArrangeFlowPreviewNow(group)
   -- The row's cross size as the live chain takes it (RowStep: the first
   -- Modern display's, else the first copied icon's, else the first display's).
   local sampleCross, iconCross, anyCross
+  local mixedSampleSteps = false
   local leadSteps = {}
   -- The last display's spacing is not part of the row; the row's lengths
   -- were summed with the pixel gaps, so the gap taken off is the same kind.
@@ -3074,11 +3075,15 @@ function ArrangeFlowPreviewNow(group)
           local key = Key(sample)
           firstKey = firstKey or key
           local width, height = button:GetWidth() or 0, button:GetHeight() or 0
-          sampleStep = sampleStep or (along and width or height) + Spaced(along and width or height)
+          local size = along and width or height
+          local gap = Spaced(size)
+          local step = size + gap
+          sampleStep = sampleStep or step
+          if math.abs(step - sampleStep) > 0.000001 then mixedSampleSteps = true end
           sampleCross = sampleCross or (along and height or width)
-          length[key] = (length[key] or 0) + (along and width or height) + Spaced(along and width or height)
-          lastSpacing[key] = Spaced(along and width or height)
-          halves[key] = (halves[key] or 0) + Half((along and width or height) + Spaced(along and width or height))
+          length[key] = (length[key] or 0) + step
+          lastSpacing[key] = gap
+          halves[key] = (halves[key] or 0) + Half(step)
           cross[key] = math.max(cross[key] or 0, along and height or width)
         end
       end
@@ -3120,7 +3125,15 @@ function ArrangeFlowPreviewNow(group)
       local px = PixelsPerUnit(groupRegionForHalf)
       -- Half a pixel comes out a hair under it in floating point (109.49999
       -- for 109.5); the small addition rounds it up like the live cap.
-      if px then window = math.floor(window * px + 0.5 + 0.001) / px end
+      if px then
+        window = math.floor(window * px + 0.5 + 0.001) / px
+        if not owned and not framed and not anyStep and not mixedSampleSteps then
+          -- The group and a selected child can fill the same window. Round
+          -- the visible span once so clipped samples cannot shift its centre.
+          local span = (length[key] or 0) - (lastSpacing[key] or spacing)
+          half = math.floor(span * px / 2 + 0.5 + 0.001) / px
+        end
+      end
       half = math.min(half, window)
     end
     half = math.max(0, half)
@@ -3625,7 +3638,6 @@ local function CapRowStart(group, g, flows, previous, combat, snapX, snapY, orig
   -- (the options preview caps its row the same way).
   local px = PixelsPerUnit(origin)
   if px then back = math.floor(back * px + 0.5 + 0.001) / px end
-  if not combat then cap.left:ClearAllPoints() end
   -- From the same whole-pixel centre the shadows start from (snapX, snapY),
   -- so a capped row starts on the pixel the options preview puts it on.
   Place(cap.left, "TOPLEFT", origin, centerPoint, (vertical and 0 or -back) + (snapX or 0), (vertical and back or 0) + (snapY or 0))
