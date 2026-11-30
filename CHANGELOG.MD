@@ -1,5 +1,33 @@
 # Changelog
 ## VERSIONS
+## 1.4.22
+- Fixed target debuff icons from the Cooldown Manager sometimes showing no countdown, including in dungeons and raids
+- Fixed those icons sometimes showing the previous enemy's remaining time after switching targets
+- Fixed low-time glows and colour changes on those icons sometimes firing early after switching target
+- Auras that track a debuff by spell name now update correctly when you switch target quickly.
+
+## 1.4.21
+- Fixed CDM Buff/Debuffs rarely not displaying the duration correctly.
+
+## 1.4.20
+- Selecting a master group in the options window now previews the unloaded auras inside its subgroups, the same as selecting each subgroup directly.
+- Auto-Clone now works on Aura (Modern) displays: off shows one matching aura, on shows several up to your Maximum auras.
+- An aura using Cooldown Manager entries with Auto-Clone off now shows one icon that follows the active buff or debuff, instead of sometimes showing an extra one.
+- Fixed icons in a centered Modern Aura Group with a limit sometimes not appearing in the next fight.
+- An Aura (Modern) display with a Stack Count filter now previews as a single display instead of one copy per spell ID.
+- When Auto-Clone or Maximum auras is locked, the options now say why and how to unlock it.
+- Changing Progress Source on the Display tab now updates the available settings straight away, without a reload.
+- Many warnings and help texts in the options have been rewritten in plain, shorter language.
+
+## 1.4.19
+- Selecting an aura or group that isn't loaded on your current character now shows its preview in the options window.
+- Selecting a member of a centered Modern Aura Group in the options window no longer shifts the previewed row sideways.
+
+## 1.4.18
+- Fixed a Modern Aura Group sometimes losing its position between pulls while the game continued to restrict aura information.
+- Bar ticks have a new "Force pixel perfect scale" option, so a tick can stay exactly one pixel wide on a scaled bar.
+- Fixed Spell Usable icons sometimes showing that a spell could be cast when only a lower rank was affordable. Usability now follows the selected rank and spell override settings.
+
 ## 1.4.16
 - Spell cooldown icons set to Show Always now keep their picture when the game withholds cooldown timing
 - Fixed Modern icons, bars, texts and group members sometimes staying blank when combat started right after closing the options window

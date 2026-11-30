@@ -1869,10 +1869,10 @@ local BaseDynamicTextCodes = {
 local function CDMTextCodes(trigger)
   if not trigger or trigger.type ~= "cdm" or trigger.event ~= "Blizzard CDM Buff" then return BaseDynamicTextCodes.trigger end
   return {
-    {type = "mini", name = "p", desc = "Blizzard duration text. Use alone in a text field. Native formatting and aura-detail options are available when the buff supplies progress."},
-    {type = "mini", name = "s", desc = "Blizzard stack text. Use alone in a text field. Native stack formatting is available when the buff supplies progress."},
-    {type = "mini", name = "caster", desc = "Blizzard aura caster name. Use alone in a text field."},
-    {type = "mini", name = "dispel", desc = "Blizzard aura dispel type. Use alone in a text field."},
+    {type = "mini", name = "p", desc = L["Shows the buff timer. Use this code by itself. Choose this buff as the Progress Source to format the timer and show aura details."]},
+    {type = "mini", name = "s", desc = L["Shows the stack count. Use this code by itself. Choose this buff as the Progress Source to format the count."]},
+    {type = "mini", name = "caster", desc = L["Shows who cast the aura. Use this code by itself."]},
+    {type = "mini", name = "dispel", desc = L["Shows the dispel type, such as Magic or Curse. Use this code by itself."]},
     BaseDynamicTextCodes.trigger[3], BaseDynamicTextCodes.trigger[4],
   }
 end
@@ -1881,9 +1881,9 @@ end
 -- the duration, stacks and name, each in its own text element
 -- (Display.ValidateAppearance). Other codes are not listed for those displays.
 local ModernTextCodes = {
-  {type = "mini", name = "p", desc = "Remaining time, drawn by Blizzard. Put it in its own text element."},
-  {type = "mini", name = "s", desc = "Stacks, drawn by Blizzard. Put it in its own text element."},
-  {type = "mini", name = "n", desc = "Aura name, drawn by Blizzard. Put it in its own text element."},
+  {type = "mini", name = "p", desc = L["Shows time left. Use this code by itself."]},
+  {type = "mini", name = "s", desc = L["Shows the stack count. Use this code by itself."]},
+  {type = "mini", name = "n", desc = L["Shows the aura name. Use this code by itself."]},
   {type = "mini", name = "%", desc = L["% - To show a percent sign"]},
 }
 
