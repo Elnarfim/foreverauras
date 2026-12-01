@@ -1,5 +1,18 @@
 # Changelog
 ## VERSIONS
+## 1.4.25
+- Slightly less work when combat ends: combat-only auras are no longer asked to switch off more than once
+
+## 1.4.24
+- Faster login and reload: fewer repeated checks while your auras load.
+- Fixed auras sometimes showing the wrong state when combat starts just as login or a reload finishes.
+- Party and raid buff displays do less work when enemy nameplates appear.
+- Fixed memory slowly building up over long sessions from auras that create many short-lived copies.
+
+## 1.4.23
+- Icons that show a spell's cooldown and glow from a Cooldown Manager buff now keep the spell's own picture and timer while the buff is up
+- That glow can now be set to turn off while the spell itself is on cooldown
+
 ## 1.4.22
 - Fixed target debuff icons from the Cooldown Manager sometimes showing no countdown, including in dungeons and raids
 - Fixed those icons sometimes showing the previous enemy's remaining time after switching targets

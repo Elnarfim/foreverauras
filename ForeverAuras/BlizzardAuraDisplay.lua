@@ -1632,9 +1632,17 @@ local function QuietInstance(region, instance)
         or pcall(container.Hide, container)
       if not disabled or container.faPending ~= nil or not hidden then locked = true end
     else
-      instance.container:SetEnabled(false)
-      instance.container:Hide()
-      if instance.container.faPending ~= nil then locked = true end
+      local container = instance.container
+      if container.faEnabled == false and container.faPending == nil then
+        -- The trigger and core can both release this list on combat exit.
+        -- A completed disable still needs a hide if the frame is shown or unreadable.
+        local ok, shown = pcall(container.IsShown, container)
+        if not ok or (issecretvalue and issecretvalue(shown)) or shown ~= false then container:Hide() end
+      else
+        container:SetEnabled(false)
+        container:Hide()
+      end
+      if container.faPending ~= nil then locked = true end
     end
   end
   if instance.single and instance.single.hideUnusedStage and not Display.HideUnusedSingleStage(instance) then locked = true end
@@ -4968,6 +4976,18 @@ local function NeedsUnitRefresh(mode, event, unit, trigger)
   return modes == nil or modes[mode] == true
 end
 
+-- A nameplate may be another token for a group member or their pet.
+-- Skip its update only when both membership checks give a definite no.
+local function OutsideGroupNameplate(unit)
+  if issecretvalue(unit) or type(unit) ~= "string" or not unit:match("^nameplate%d+$") or not IsInGroup() then return false end
+  local exists = UnitExists(unit)
+  if issecretvalue(exists) or exists ~= true then return false end
+  local party = UnitPlayerOrPetInParty(unit)
+  if issecretvalue(party) or party ~= false then return false end
+  local raid = UnitPlayerOrPetInRaid(unit)
+  return not issecretvalue(raid) and raid == false
+end
+
 local events = CreateFrame("Frame")
 events:RegisterEvent("PLAYER_REGEN_ENABLED")
 events:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
@@ -5741,6 +5761,7 @@ events:SetScript("OnEvent", function(_, event, unit)
       if trigger and Display.UsesUnitEligibility(trigger) and region:IsShown() then SyncSounds(region) end
     end
   elseif not modes or next(modes) then
+    local outsideGroupPlate
     for region in pairs(activeRegions) do
       local trigger = Display.GetSavedTrigger(region.blizzardAuraDisplay.data)
       local mode = trigger and trigger.unit
@@ -5765,6 +5786,15 @@ events:SetScript("OnEvent", function(_, event, unit)
         -- Rebuilt below; refreshing it first would be wasted.
         -- ForeverAuras 1.2.1 (Dan's stale target countdown, Astra's trace): said under /fa cells debug
         if event == "PLAYER_TARGET_CHANGED" and mode == "target" and Display.BuildReporting and Display.BuildReporting() then CombatBuildReport(("%s: target changed, a rebuild is pending (no refresh now)"):format(tostring(region.id))) end
+      elseif event == "UNIT_NAME_UPDATE" and groupModes[mode]
+        and not (trigger.useUnitNames or trigger.useUnitClass or trigger.useUnitRoles or trigger.ignoreSelf) then
+        -- Share this answer only within this event. A reused plate token may
+        -- describe someone else at the next update. An unavailable answer refreshes as usual.
+        if outsideGroupPlate == nil then
+          local ok, outside = pcall(OutsideGroupNameplate, unit)
+          outsideGroupPlate = ok and outside == true
+        end
+        if not outsideGroupPlate then RefreshUnits(region, nil, nil, true) end
       elseif NeedsUnitRefresh(mode, event, unit, trigger) then
         if event == "PLAYER_TARGET_CHANGED" and mode == "target" and Display.BuildReporting and Display.BuildReporting() then CombatBuildReport(("%s: target changed, refreshing its units (restricted %s)"):format(tostring(region.id), tostring(Restricted()))) end
         RefreshUnits(region, nil, nil, true)

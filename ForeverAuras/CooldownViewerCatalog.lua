@@ -655,15 +655,41 @@ local function RenderSpellIDs(ids, exactID)
   return ranks
 end
 
-local function ApplyCachedAura(state, identity, info, frame, exactID, buffSpellIDs)
+local function CurrentPetAura(frame, ids)
+  local exists = UnitExists("pet")
+  if not Readable(exists) or not exists or not C_UnitAuras or not C_UnitAuras.GetAuraDataByAuraInstanceID then return end
+  local instance = Number(frame.auraInstanceID)
+  if not instance then return end
+  local ok, aura = pcall(C_UnitAuras.GetAuraDataByAuraInstanceID, "pet", instance)
+  if not ok or not Readable(aura) or type(aura) ~= "table" then return end
+  local spellID = Number(aura.spellId)
+  if not spellID then return end
+  -- The same instance number can recur on a new pet, even for the same
+  -- spell. Its old viewer label and captured timer may still be counting.
+  local cached = frame.auraDataCached
+  if not Readable(cached) or type(cached) ~= "table" or Number(cached.spellId) ~= spellID then return end
+  local expires, duration = Number(aura.expirationTime), Number(aura.duration)
+  if not expires or not duration or Number(cached.expirationTime) ~= expires or Number(cached.duration) ~= duration then return end
+  for _, id in ipairs(ids or {}) do
+    if spellID == id then return aura end
+  end
+end
+
+local function ApplyCachedAura(state, identity, info, frame, exactID, buffSpellIDs, currentPetAura)
   local aura, unit
-  state.cdmAuraUnit, state.cdmAuraFilter, state.cdmAuraTotem = "player", "HELPFUL", false
-  if frame then aura, unit = frame.auraDataCached, frame.auraDataUnit end
+  state.cdmAuraUnit, state.cdmAuraFilter, state.cdmAuraTotem = state.cdmMappedAuraUnit or "player", "HELPFUL", false
+  if currentPetAura then
+    aura, unit = currentPetAura, "pet"
+  elseif frame then
+    aura, unit = frame.auraDataCached, frame.auraDataUnit
+  end
   ApplyAuraSource(state, unit, aura)
   -- cdmAuraSourceSeen: the unit and filter were reported by the frame (now
   -- or earlier), not defaulted; the native binding may trust them.
   state.cdmAuraSourceSeen = nil
-  if frame then
+  if state.cdmMappedAuraUnit == "pet" then
+    state.cdmAuraSourceSeen = true
+  elseif frame then
     -- ForeverAuras: the unit alone names the side (ApplyAuraSource derives
     -- the filter from it when the cached aura's isHarmful is secret, as it
     -- is after combat); a readable unit counts as seen.
@@ -681,7 +707,8 @@ local function ApplyCachedAura(state, identity, info, frame, exactID, buffSpellI
     nativeMatches = spellID == exactID
   end
   local currentInstance
-  if nativeMatches and (aura or not frame.totemData) and Readable(unit) and (unit == "player" or unit == "target") then
+  if nativeMatches and (aura or not frame.totemData) and Readable(unit)
+      and (unit == "player" or unit == "target" or (unit == "pet" and state.cdmMappedAuraUnit == "pet")) then
     local instance = frame.auraInstanceID
     local publicInstance = Number(instance)
     if (publicInstance or not Readable(instance)) and C_UnitAuras and C_UnitAuras.GetAuraDuration then
@@ -730,7 +757,7 @@ local function ApplyCachedAura(state, identity, info, frame, exactID, buffSpellI
     -- shows the icon of the aura that is up: the frame's auraSpellID names it
     -- while readable. In combat the native copy binds the aura's own icon
     -- instead (CDMAuraProgress, cdmLiveIcon).
-    local activeSpell = Number(frame.auraSpellID)
+    local activeSpell = currentPetAura and Number(currentPetAura.spellId) or Number(frame.auraSpellID)
     if activeSpell and activeSpell > 0 then
       local spell = C_Spell.GetSpellInfo(activeSpell)
       if spell and spell.iconID then state.icon = spell.iconID end
@@ -744,8 +771,9 @@ local function ApplyCachedAura(state, identity, info, frame, exactID, buffSpellI
   -- particular, Frostbolt's aura ID can differ from its cast/rank spell ID.
   -- The container does its own permitted filtering; no aura times are read.
   state.cdmAuraRenderUnit, state.cdmAuraRenderSpellIDs = nil, nil
-  if nativeMatches and not nativeAbsent and Readable(unit) and (unit == "player" or unit == "target") then
-    local spellID = Number(frame.auraSpellID) or (aura and Number(aura.spellId))
+  if nativeMatches and not nativeAbsent and Readable(unit)
+      and (unit == "player" or unit == "target" or (unit == "pet" and state.cdmMappedAuraUnit == "pet")) then
+    local spellID = currentPetAura and Number(currentPetAura.spellId) or Number(frame.auraSpellID) or (aura and Number(aura.spellId))
     state.cdmAuraRenderUnit = unit
     -- The viewer names one rank (usually the highest learned), but a lower
     -- rank cast from the action bar applies its own aura ID. Unless exact IDs
@@ -876,7 +904,7 @@ local function ScanAuras(unit, filter, freshTarget)
   local key = unit .. "|" .. filter
   local now = GetTime()
   local cache = scanCache
-  if freshTarget then cache = Private.cdmScanBatch end
+  if freshTarget or unit == "pet" then cache = Private.cdmScanBatch end
   local entry = cache and cache[key]
   if entry and entry.time == now then return entry.list, entry.secret end
   local list, secret = {}, false
@@ -886,7 +914,7 @@ local function ScanAuras(unit, filter, freshTarget)
     if not aura then break end
     if not Readable(aura.spellId) then secret = true; break end
     list[#list + 1] = aura
-    if freshTarget and index == 40 then secret = true end -- The scan may have more entries.
+    if (freshTarget or unit == "pet") and index == 40 then secret = true end -- The scan may have more entries.
   end
   if cache then cache[key] = {time = now, list = list, secret = secret} end
   return list, secret
@@ -905,13 +933,13 @@ local function DirectAuraRead(state, ids, freshTarget)
     end
   end
   if not any then return end
-  local unit = harmful and "target" or "player"
-  if unit == "target" then
-    local exists = UnitExists("target")
+  local unit = state.cdmMappedAuraUnit or (harmful and "target" or "player")
+  if unit ~= "player" then
+    local exists = UnitExists(unit)
     if not Readable(exists) then return end
     if not exists then state.auraActive = false; return end
   end
-  local filter = harmful and "HARMFUL|PLAYER" or "HELPFUL|PLAYER"
+  local filter = unit == "pet" and "HELPFUL" or (harmful and "HARMFUL|PLAYER" or "HELPFUL|PLAYER")
   local list, secret = ScanAuras(unit, filter, freshTarget)
   for _, aura in ipairs(list) do
     local spellID = aura.spellId
@@ -962,12 +990,18 @@ end)
 
 function Private.CDMApplyAura(state, identity, info, frame, exactID, buffSpellIDs)
   state.cdmTargetInstanceUnconfirmed = nil
-  local staleTargetInstance = ApplyCachedAura(state, identity, info, frame, exactID, buffSpellIDs)
+  local currentPetAura
+  if frame and state.cdmMappedAuraUnit == "pet" then
+    -- A viewer can still hold the previous pet's instance after UNIT_PET.
+    currentPetAura = CurrentPetAura(frame, buffSpellIDs)
+    if not currentPetAura then frame = nil end
+  end
+  local staleTargetInstance = ApplyCachedAura(state, identity, info, frame, exactID, buffSpellIDs, currentPetAura)
   if staleTargetInstance then frame = nil end
 
   -- A linked spell can keep the viewer active after its aura clears or expires.
   -- Do not let that flag revive an aura whose public data confirms it has ended.
-  if frame and state.auraActive ~= false then
+  if frame and not currentPetAura and state.auraActive ~= false then
     local active = frame.isActive
     if not Readable(active) then
       state.auraActive = nil
