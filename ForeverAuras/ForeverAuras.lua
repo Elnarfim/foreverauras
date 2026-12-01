@@ -1562,6 +1562,7 @@ function Private.PrintLoadProfile()
 end
 
 function Private.Login(takeNewSnapshots)
+  Private.loginLoadChanges = nil
   local loginFunc = (function() -- coroutine.create
 
     Private.Pause();
@@ -1616,6 +1617,7 @@ function Private.Login(takeNewSnapshots)
     coroutine.yield(10000);
     started = debugprofilestop()
     Private.Resume();
+    Private.loginLoadChanges = false
     Private.loadProfile.resume = debugprofilestop() - started
     coroutine.yield(100);
 
@@ -1632,6 +1634,13 @@ function Private.Login(takeNewSnapshots)
     end
 
     loginFinished = true
+    local changes = Private.loginLoadChanges
+    Private.loginLoadChanges = nil
+    if changes then
+      for _, args in ipairs(changes) do
+        Private.ScanForLoads(nil, unpack(args, 1, args.n))
+      end
+    end
     -- Tell Dynamic Groups that we are done with login
     for _, region in pairs(Private.regions) do
       if (region.region and region.region.RunDelayedActions) then
@@ -1645,6 +1654,10 @@ function Private.Login(takeNewSnapshots)
     maxTime = 16,
     maxTimeCombat = 3,
     name = "login",
+    errorHandler = function(message, stack)
+      Private.loginLoadChanges = nil
+      geterrorhandler()(message .. "\n" .. stack)
+    end,
   }
 
   local profile = Private.loadProfile
@@ -2408,7 +2421,9 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
       local rowStart, rowMem
       if Private.loadAllocation then rowStart, rowMem = debugprofilestop(), collectgarbage("count") end
       shouldBeLoaded = not sessionExcluded[id] and loadFunc and loadFunc("ScanForLoads_Auras", inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
-      couldBeLoaded =  loadOpt and loadOpt("ScanForLoads_Auras",   inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
+      -- The options check only distinguishes inactive displays. An eligible display
+      -- already has its load state decided, even when it is waiting for its batch.
+      couldBeLoaded = not shouldBeLoaded and loadOpt and loadOpt("ScanForLoads_Auras",   inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
       if Private.loadAllocation then
         -- Measured before the row's own table is made (rc.42 review).
         local rowMs, rowKB = debugprofilestop() - rowStart, collectgarbage("count") - rowMem
@@ -2567,8 +2582,23 @@ function Private.ScanForLoadsGroup(toCheck)
   end
 end
 
-function Private.ScanForLoads(toCheck, event, arg1, ...)
+function Private.ScanForLoads(toCheck, event, ...)
   if not WeakAuras.IsLoginFinished() then
+    -- The cold scan has already run, but deferred login can still yield frames.
+    -- Keep the latest combat and restriction events in their arrival order.
+    if Private.loginLoadChanges ~= nil and toCheck == nil and
+        (event == "PLAYER_REGEN_DISABLED" or event == "PLAYER_REGEN_ENABLED" or event == "WA_SECRET_STATE_UPDATE") then
+      local changes = Private.loginLoadChanges or {}
+      local restriction = event == "WA_SECRET_STATE_UPDATE"
+      for i, args in ipairs(changes) do
+        if (args[1] == "WA_SECRET_STATE_UPDATE") == restriction then
+          table.remove(changes, i)
+          break
+        end
+      end
+      changes[#changes + 1] = {n = select("#", ...) + 1, event, ...}
+      Private.loginLoadChanges = changes
+    end
     return
   end
   -- Modern Aura Groups re-anchor once for all displays this scan loads or unloads.
@@ -2581,7 +2611,7 @@ function Private.ScanForLoads(toCheck, event, arg1, ...)
   -- work raises an error: during a capture that work is called protected and the same error is
   -- raised again; with no capture it is called exactly as before.
   local previousCause, previousIsScan = Private.HitchLoadBegin(event or "a scan with no event")
-  local ok, err = pcall(scanForLoadsImpl, toCheck, event, arg1, ...)
+  local ok, err = pcall(scanForLoadsImpl, toCheck, event, ...)
   if flow.EndFlowLoad then
     if Private.HitchCounting() then
       local okEnd, errEnd = pcall(flow.EndFlowLoad)
@@ -4779,6 +4809,9 @@ function Private.ReleaseClone(id, cloneId, regionType)
   end
   local region = clones[id][cloneId];
   clones[id][cloneId] = nil;
+  -- Release timer helpers when the clone actually retires, including frames
+  -- held out of the pool until combat ends.
+  if region then Private.AuraEnvironmentWrappedSystem.ReleaseClone(id, cloneId) end
   -- ForeverAuras (1.4.6-dev.26, Astra's dev.24 review, P2): the wand lockout gate is retired with
   -- the clone, before the frame goes to any pool or is held, so its next owner cannot inherit a hide.
   if region and region.secretLockoutGate and Private.SetRegionLockoutGate then Private.SetRegionLockoutGate(region, nil) end

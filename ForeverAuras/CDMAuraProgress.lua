@@ -33,10 +33,9 @@ local function NativeSource(state, anyProgress)
   if not CustomAuraContainerAuraProcessingPolicy or not state or not state.cdmBuff
       or not state.show or state.cdmTextPreview or state.cdmAuraTotem
       or state.auraActive == false or (not anyProgress and state.progressType ~= "static") then return end
-  -- The player's own buffs and target debuffs (either filter) pass the
-  -- container's identity gate whatever their secrecy; other units do not.
+  -- Helpful spell filters are also allowed on the player's pet.
   local unit = state.cdmAuraRenderUnit
-  if unit ~= "target" and unit ~= "player" then return end
+  if unit ~= "target" and unit ~= "player" and not (unit == "pet" and state.cdmMappedAuraUnit == "pet") then return end
   local ids = state.cdmAuraRenderSpellIDs
   if type(ids) ~= "table" or not next(ids) then return end
   return unit, state.cdmAuraFilter or "HELPFUL", ids
@@ -95,7 +94,9 @@ local function TargetDebuffFallback(region, index, allowActive)
   -- used to force a player buff onto the target here. The source is decided
   -- from what was seen and from the spells alone.
   local unit, filter
-  if state.cdmAuraSourceSeen and (state.cdmAuraUnit == "target" or state.cdmAuraUnit == "player") then
+  if state.cdmMappedAuraUnit == "pet" then
+    unit, filter = "pet", "HELPFUL"
+  elseif state.cdmAuraSourceSeen and (state.cdmAuraUnit == "target" or state.cdmAuraUnit == "player") then
     unit = state.cdmAuraUnit
     filter = unit == "target" and ((state.cdmAuraFilter or ""):find("HELPFUL") and "HELPFUL|PLAYER" or "HARMFUL|PLAYER") or "HELPFUL"
   else
@@ -873,7 +874,64 @@ function Private.CDMElementLookKey(data, looks)
   return table.concat(parts, "|")
 end
 
+-- A spell cooldown with one independent positive proc glow. The spell owns
+-- the picture and progress; only the glow needs a native aura slot.
+local function SecondaryProcGlow(data, looks)
+  local progress = data.progressSource and data.triggers and data.triggers[data.progressSource[1]]
+  if not (looks and progress and progress.trigger and progress.trigger.event == "Cooldown Progress (Spell)"
+      and Private.BlizzardAuraDisplay and Private.BlizzardAuraDisplay.StyleElementGlow) then return end
+  local index, values = next(looks.elements)
+  local config = index and data.subRegions and data.subRegions[index]
+  if not config or config.type ~= "subglow" or config.glow
+      or next(looks.elements, index) or next(looks.present) or next(looks.missing)
+      or not values.present or values.missing ~= nil then return end
+  local buffIndex = looks.index
+  local entry = data.triggers[buffIndex].trigger
+  if entry.cdmAutoClone or entry.unit ~= "player" or entry.debuffType ~= "HELPFUL"
+      or entry.cdmUseRemaining or entry.cdmUseStacks or entry.cdmUseTotal or entry.cdmUseElapsed then return end
+  for i, other in ipairs(data.triggers) do
+    if i ~= buffIndex and other.trigger and other.trigger.event == "Blizzard CDM Buff" then return end
+  end
+  local prop = "sub." .. index .. "."
+  local procRule, cooldownRule
+  for i, condition in ipairs(data.conditions or {}) do
+    for _, change in ipairs(condition.changes or {}) do
+      if type(change.property) == "string" and change.property:sub(1, #prop) == prop then
+        local check = condition.check
+        local following = data.conditions[i + 1]
+        if condition.linked or (following and following.linked) or not check or change.property ~= prop .. "glow" then return end
+        if not procRule and check.trigger == buffIndex and check.variable == "auraActive"
+            and (check.value == 1 or check.value == true) and change.value == true then
+          procRule = i
+        elseif procRule and not cooldownRule and check.trigger == data.progressSource[1] and check.variable == "onCooldown"
+            and check.value == 1 and change.value == false then
+          cooldownRule = i
+        else
+          return
+        end
+      end
+    end
+  end
+  if procRule then return index, procRule, cooldownRule end
+end
+
+function Display.ProcGlowCooldownRules(data)
+  local source = data.progressSource and data.triggers and data.triggers[data.progressSource[1]]
+  if data.regionType ~= "icon" or not source or not source.trigger or source.trigger.event ~= "Cooldown Progress (Spell)" then return end
+  local index, procRule, cooldownRule = SecondaryProcGlow(data, AuraActiveLooks(data))
+  if cooldownRule then return index, procRule, cooldownRule end
+end
+
+local function SetProcGlowCooldownAlpha(region, alpha)
+  local sub = region.subRegions and region.subRegions[region.cdmProcGlow]
+  if sub then sub:SetAlpha(alpha) end
+  local native = region.cdmAuraTimer
+  if native and native.gateKey == region.cdmProcGlowKey then native.container:SetAlpha(alpha) end
+end
+
 function Display.Modify(region, data)
+  if region.SetProcGlowCooldownAlpha then region:SetProcGlowCooldownAlpha(1) end
+  region.SetProcGlowCooldownAlpha = nil
   DisableNative(region.cdmAuraTimer)
   DisableNative(region.cdmAuraSaturate)
   if region.nativeShowGate and Private.SetRegionNativeShow then Private.SetRegionNativeShow(region, nil) end
@@ -883,9 +941,16 @@ function Display.Modify(region, data)
   region.cdmNativeProgress = nil
   region.cdmInactiveDesaturate = region.regionType == "icon" and InactiveDesaturateTrigger(data) or nil
   region.cdmAuraLooks = region.regionType == "icon" and AuraActiveLooks(data) or nil
-  if region.cdmAuraLooks then region.cdmInactiveDesaturate = region.cdmAuraLooks.index end
   region.cdmGlowGates = RemainingGlowGates(data)
   region.cdmRemainingWindow = RemainingFilterWindow(data)
+  region.cdmProcGlow = nil
+  if not region.cdmGlowGates and not region.cdmRemainingWindow and region.cdmAuraLooks then
+    local index, _, cooldownRule = SecondaryProcGlow(data, region.cdmAuraLooks)
+    region.cdmProcGlow = index
+    if cooldownRule then region.SetProcGlowCooldownAlpha = SetProcGlowCooldownAlpha end
+  end
+  region.cdmProcGlowKey = region.cdmProcGlow and GlowGateKey(data, {{subs = {region.cdmProcGlow}}}, nil, "proc") or nil
+  if region.cdmAuraLooks and not region.cdmProcGlow then region.cdmInactiveDesaturate = region.cdmAuraLooks.index end
   Display.ForceDesaturation(region, false)
 end
 
@@ -1147,8 +1212,9 @@ function Display.Update(region)
   -- another trigger active, the display is shown for that trigger's sake.
   local showMode = source and source.cdmNativeShow or nil
   if showMode and (data.triggers.disjunctive or "all") ~= "all" and OtherTriggersActive(region, source.triggernum) then showMode = nil end
-  local wantsSwipe = region.regionType == "icon" and data and data.cooldown
-  if not data or not unit or not (wantsSwipe or showMode or region.cdmGlowGates or region.cdmRemainingWindow) then
+  local procGlow = region.cdmProcGlow
+  local wantsSwipe = region.regionType == "icon" and data and data.cooldown and not procGlow
+  if not data or not unit or not (wantsSwipe or showMode or procGlow or region.cdmGlowGates or region.cdmRemainingWindow) then
     DisableNative(region.cdmAuraTimer)
     SetShowGate(region, nil, nil)
     -- The icon copy may still be wanted on its own (a live icon, or the
@@ -1187,7 +1253,7 @@ function Display.Update(region)
     Display.ForceDesaturation(region, false)
   elseif region.cdmInactiveDesaturate or region.cdmLiveIcon then Display.UpdateSaturation(region)
   elseif region.cdmAuraSaturate then DisableNative(region.cdmAuraSaturate) end
-  local gateKey = GlowGateKey(data, region.cdmGlowGates, region.cdmRemainingWindow, lookKey)
+  local gateKey = region.cdmProcGlowKey or GlowGateKey(data, region.cdmGlowGates, region.cdmRemainingWindow, lookKey)
   if region.cdmAuraTimer and region.cdmAuraTimer.gateKey ~= gateKey then
     DisableNative(region.cdmAuraTimer)
     region.cdmAuraTimer.container:Hide()
@@ -1198,6 +1264,11 @@ function Display.Update(region)
     local gates, withLook, liveIcon = region.cdmGlowGates, lookKey ~= nil, region.cdmLiveIcon ~= nil
     local slotGates, filterCount = SlotGates(data, region.cdmRemainingWindow, gates)
     region.cdmAuraTimer = CreateNative(region, function(native, button)
+      if procGlow then
+        local element = setmetatable({glow = true}, {__index = data.subRegions[procGlow]})
+        Private.BlizzardAuraDisplay.StyleElementGlow({}, button, button, button, element, data.width or 64, data.height or 64)
+        return
+      end
       -- The filters' gates first (they take the button's bindings first);
       -- the swipe lives inside the innermost clip.
       local used = {}
@@ -1240,7 +1311,7 @@ function Display.Update(region)
   SyncNativeAlphas(region)
   -- Aura Active conditions on sub elements, while the aura is secret.
   local lookState = source and source.cdmBuff and source or fallbackState
-  ApplyElementGates(region, region.cdmAuraTimer, lookState ~= nil and lookState.auraActive == nil)
+  ApplyElementGates(region, region.cdmAuraTimer, not procGlow and lookState ~= nil and lookState.auraActive == nil)
   if region.cdmElementGated then gated[region] = true end
 end
 
@@ -1350,7 +1421,7 @@ function Display.UpdateText(parent, sub, config, kind, explicitTrigger)
       return true
     end
   end
-  if not unit and nativeKind then
+  if not unit and nativeKind and (explicitTrigger or not parent.cdmProcGlow or kind == "bp" or kind == "bs") then
     local fallbackState
     unit, filter, ids, fallbackState = TargetDebuffFallback(parent, explicitTrigger or TargetDebuffTrigger(parent.cdmProgressData))
     if unit then state = fallbackState end

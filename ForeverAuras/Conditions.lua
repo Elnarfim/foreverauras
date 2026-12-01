@@ -1947,6 +1947,20 @@ local function ConstructConditionFunction(data)
     end
   end
 
+  -- Keep spell-readiness as a display alpha. Both the ordinary glow and the
+  -- native proc slot can consume it without exposing a restricted cooldown.
+  local display = Private.CDMAuraProgress
+  if display and display.ProcGlowCooldownRules then
+    local sub, procRule, cooldownRule = display.ProcGlowCooldownRules(data)
+    if cooldownRule then
+      local property = string.format("propertyChanges['sub.%d.glow']", sub)
+      table.insert(ret, "  if region.SetProcGlowCooldownAlpha then\n")
+      table.insert(ret, ("    if %s ~= nil then %s = not not newActiveConditions[%d] end\n"):format(property, property, procRule))
+      table.insert(ret, ("    region:SetProcGlowCooldownAlpha(hideRegion and 1 or Private.ExecEnv.SelectSpellCooldownDesaturation(state[%d], 1, 0, 1, newActiveConditions[%d]))\n"):format(data.progressSource[1], cooldownRule))
+      table.insert(ret, "  end\n")
+    end
+  end
+
   -- Recompute only the icon's desaturation, preserving condition order and the
   -- configured base value. Never put a restricted result in active-condition flags.
   local desaturation = SpellCooldownDesaturationExpression(data, allConditionsTemplate)

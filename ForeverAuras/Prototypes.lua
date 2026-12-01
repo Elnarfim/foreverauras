@@ -826,17 +826,24 @@ do
     return valid
   end
 
-  function Private.CleanForeignTalents(data, allowView)
+  function Private.CleanForeignTalents(data, allowView, knownSpecs)
     local load = data and data.load
     if type(load) ~= "table" then return false end
     local specId = load.class_and_spec and load.class_and_spec.single
-    if load.use_class_and_spec == true and type(specId) == "number" and GetSpecializationInfoByID then
+    -- During the login sweep, reuse only confirmed spec IDs. Clearing a saved
+    -- spec still requires fresh checks of both the player's ID and the saved ID.
+    if load.use_class_and_spec == true and type(specId) == "number" and GetSpecializationInfoByID
+      and not (knownSpecs and knownSpecs[specId]) then
       local ownSpec = Private.ExecEnv.GetSpecialization()
       local ownSpecId = ownSpec and Private.ExecEnv.GetSpecializationInfo(ownSpec)
-      if ownSpecId and GetSpecializationInfoByID(ownSpecId) and not GetSpecializationInfoByID(specId) then
-        local changed = ClearLoadOption(load, "class_and_spec")
-        for _, key in ipairs(talentLoadKeys) do changed = ClearLoadOption(load, key) or changed end
-        return changed
+      if ownSpecId and GetSpecializationInfoByID(ownSpecId) then
+        if GetSpecializationInfoByID(specId) then
+          if knownSpecs then knownSpecs[specId] = true end
+        else
+          local changed = ClearLoadOption(load, "class_and_spec")
+          for _, key in ipairs(talentLoadKeys) do changed = ClearLoadOption(load, key) or changed end
+          return changed
+        end
       end
     end
     local hasTalents = false
@@ -892,8 +899,13 @@ do
     local ownSpecId = ownSpec and Private.ExecEnv.GetSpecializationInfo(ownSpec)
     if not (ownSpecId and ValidTalents(ownSpecId)) then return end
     talentCleanupDone = true
+    local knownSpecs = {}
     for _, data in pairs(Private.db and Private.db.displays or {}) do
-      if Private.CleanForeignTalents(data, false) then WeakAuras.Add(data) end
+      if Private.CleanForeignTalents(data, false, knownSpecs) then
+        WeakAuras.Add(data)
+        -- Rebuilding a display can run callbacks. Recheck spec IDs after it returns.
+        wipe(knownSpecs)
+      end
     end
   end
 end
