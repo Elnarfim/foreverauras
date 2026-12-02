@@ -477,6 +477,25 @@ end
 -- border is drawn exactly as a native button's.
 Display.StyleBorderFrame = StyleBorder
 
+local GetElementAtlasInfo = C_Texture and C_Texture.GetAtlasInfo or GetAtlasInfo
+function Display.ElementAtlasInfo(asset)
+  return type(asset) == "string" and GetElementAtlasInfo and GetElementAtlasInfo(asset)
+end
+
+local function SetElementTexture(texture, asset, mirror)
+  if Display.ElementAtlasInfo(asset) then
+    -- Restore the atlas's own coordinates on every restyle, including after a flip.
+    texture:SetAtlas(asset, false, nil, true)
+    if mirror then
+      local ulX, ulY, llX, llY, urX, urY, lrX, lrY = texture:GetTexCoord()
+      texture:SetTexCoord(urX, urY, lrX, lrY, ulX, ulY, llX, llY)
+    end
+  else
+    texture:SetTexture(asset)
+    texture:SetTexCoord(mirror and 1 or 0, mirror and 0 or 1, 0, 1)
+  end
+end
+
 function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlow)
   -- Stop the private writer before clearing or changing its target elements.
   -- Refusal leaves the current construction intact for the normal apply retry.
@@ -758,11 +777,10 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
           texture:SetPoint("TOPLEFT", target, "TOPLEFT", -(element.xOffset or 0) / 2, (element.yOffset or 0) / 2)
           texture:SetPoint("BOTTOMRIGHT", target, "BOTTOMRIGHT", (element.xOffset or 0) / 2, -(element.yOffset or 0) / 2)
         end
-        texture:SetTexture(element.textureTexture)
+        SetElementTexture(texture, element.textureTexture, element.textureMirror)
         texture:SetVertexColor(unpack(element.textureColor or {1, 1, 1, 1}))
         texture:SetDesaturated(element.textureDesaturate == true)
         texture:SetBlendMode(element.textureBlendMode or "BLEND")
-        texture:SetTexCoord(element.textureMirror and 1 or 0, element.textureMirror and 0 or 1, 0, 1)
         texture:SetRotation(math.rad(element.textureRotation or 0))
         texture:SetAlpha(element.texture_alpha or 1)
         texture:Show()

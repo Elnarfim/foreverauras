@@ -870,9 +870,44 @@ Display.ClearSingleWarning = function(data) Warn(data) end
 -- display starts: one icon further on while the aura is missing
 -- (SecretAuraFlow.lua). It follows the Missing container's unit.
 local PRESENCE_GROUP = "FAPresence"
+local function SoloMissingOnUnitFrames(group, data)
+  local children = group and group.blizzardFlowFrames == "UNITFRAME" and group.controlledChildren
+  return children and children[1] == data.id and children[2] == nil
+    and Display.ShowOn(Display.GetTrigger(data)) == "showOnMissing" or false
+end
+
+local function ParkUnitPresence(presence)
+  -- This helper draws nothing. A newly prepared, disabled frame needs no
+  -- Hide or other frame write, even on a reload under combat restrictions.
+  return presence.faEnabled == false or (not Locked(presence) and pcall(presence.SetEnabled, presence, false))
+end
+
+local function RefreshFollower(missing, key, unit, shown, force)
+  local follower = missing[key]
+  if Locked(follower) then
+    Display.RequestBoundAuraRefresh(follower, missing[key .. "BoundUnit"], unit, shown, force)
+    return false
+  end
+  if unit and missing[key .. "BoundUnit"] ~= unit then
+    follower:SetEnabled(false)
+    follower:SetUnit(unit)
+    missing[key .. "BoundUnit"] = unit
+  end
+  if follower:IsShown() ~= shown then follower:SetShown(shown) end
+  local enable = follower.faEnabled ~= shown
+  if enable then follower:SetEnabled(shown) end
+  if shown and (enable or force) then
+    Private.HitchOp("list refresh asked", follower.faOwnerId, follower.faRole)
+    follower:UpdateAllAuras()
+    Private.HitchOp("list refresh returned", follower.faOwnerId, follower.faRole)
+  end
+  return true
+end
+
 local function EnsurePresence(missing, region, data, filter, candidates, perUnit)
   missing.presenceActive = false
-  if not Display.FlowGroup(data) then
+  local group = Display.FlowGroup(data)
+  if not group then
     if missing.presence then missing.presence:SetEnabled(false); missing.presence:Hide() end
     return
   end
@@ -912,7 +947,17 @@ local function EnsurePresence(missing, region, data, filter, candidates, perUnit
   end
   missing.presenceBoundUnit = nil
   if perUnit then
-    missing.presenceActive = true
+    -- Keep the configured helper available for a second child added during
+    -- play. A single child has no following icon to place on its unit frame.
+    local solo = SoloMissingOnUnitFrames(group, data)
+    local parked = solo and ParkUnitPresence(presence)
+    missing.presenceActive = not parked
+    missing.presenceChangePending = solo and not parked or nil
+    local native = region.blizzardAuraDisplay
+    if native and (group.blizzardFlowFrames == "UNITFRAME" or native.soloUnitFrame ~= nil)
+      and (native.soloUnitFrame ~= solo or missing.presenceChangePending) then
+      native.soloUnitFrame = "pending"
+    end
     return
   end
   if not Display.AnchorFlowPresence(region, data, presence) then
@@ -925,6 +970,37 @@ local function EnsurePresence(missing, region, data, filter, candidates, perUnit
   -- follower can stay idle. Unit-frame and nameplate instances returned above.
   missing.presenceActive = Display.ShowOn(Display.GetTrigger(data)) ~= "showAlways"
     or presence.faEnabled ~= false or presence.faPending ~= nil
+end
+
+-- Reconcile a parent-only edit against the existing Missing binding. This
+-- uses the same visibility and unit as the native list, including in preview.
+local function ChangeUnitPresence(missing, solo)
+  if solo then return ParkUnitPresence(missing.presence) end
+  if Locked(missing.presence) or Locked(missing.container) then return false end
+  local unit = missing.boundUnit
+  local shown = unit ~= nil and missing.container:IsShown()
+  return RefreshFollower(missing, "presence", unit, shown, true)
+end
+
+function Display.SyncUnitGroupPresence(region, group)
+  local native = region.blizzardAuraDisplay
+  local solo = SoloMissingOnUnitFrames(group, native.data)
+  if native.soloUnitFrame == solo or Display.FlowGroup(native.data) ~= group then return true end
+  local complete = true
+  for _, instance in ipairs(native.instances) do
+    local missing = instance.single and instance.single.missing
+    if missing and missing.perUnit and missing.active and missing.presence
+      and (missing.presenceChangePending or missing.presenceActive == solo) then
+      local ok, accepted = pcall(ChangeUnitPresence, missing, solo)
+      if ok and accepted then
+        missing.presenceActive, missing.presenceChangePending = not solo, nil
+      else
+        missing.presenceChangePending, complete = true, false
+      end
+    end
+  end
+  if complete then native.soloUnitFrame = solo else native.soloUnitFrame = "pending" end
+  return complete
 end
 
 -- Erased Missing look. Where the client can render a frame's subtree into a
@@ -1213,13 +1289,16 @@ local function Units(value) return math.floor((tonumber(value) or 0) * TEXCOORD_
 -- vertex colour. Opacity comes from the duration text's colour curve; its RGB
 -- never tints inline textures, so the colour is written into the markup.
 -- Markup wants the path without its extension, which SetTexture accepts.
-local function TextureMarkup(texture, width, height, left, right, top, bottom, color)
+local function TextureMarkup(texture, width, height, left, right, top, bottom, color, atlasName)
   local path = tostring(texture):gsub("%.[tT][gG][aA]$", ""):gsub("%.[bB][lL][pP]$", "")
   local r, g, b = 255, 255, 255
   if type(color) == "table" then
     r = math.floor(math.max(0, math.min(1, color[1] or 1)) * 255 + 0.5)
     g = math.floor(math.max(0, math.min(1, color[2] or 1)) * 255 + 0.5)
     b = math.floor(math.max(0, math.min(1, color[3] or 1)) * 255 + 0.5)
+  end
+  if atlasName then
+    return ("|A:%s:%d:%d:0:0:%d:%d:%d|a"):format(atlasName, height, width, r, g, b)
   end
   return ("|T%s:%d:%d:0:0:%d:%d:%d:%d:%d:%d:%d:%d:%d|t"):format(path, height, width,
     TEXCOORD_UNITS, TEXCOORD_UNITS, Units(left), Units(right), Units(top), Units(bottom), r, g, b)
@@ -1337,7 +1416,7 @@ end
 -- with the font), so the markup is chosen by measuring: the sizes whose
 -- rendered width and height, in a plain invisible copy of the text, come
 -- closest to the pixels wanted. Returns the markup and its rendered height.
-local function FitMarkup(slot, frame, texture, w, h, left, right, top, bottom, color)
+local function FitMarkup(slot, frame, texture, w, h, left, right, top, bottom, color, atlasName)
   slot.probe = slot.probe or frame:CreateFontString(nil, "ARTWORK")
   slot.probe:SetAlpha(0)
   local probe = slot.probe
@@ -1348,7 +1427,7 @@ local function FitMarkup(slot, frame, texture, w, h, left, right, top, bottom, c
   probe:ClearAllPoints()
   probe:SetPoint("TOPLEFT", frame, "TOPLEFT")
   local function Measure(n, m)
-    probe:SetText(TextureMarkup(texture, n, m, left, right, top, bottom, color))
+    probe:SetText(TextureMarkup(texture, n, m, left, right, top, bottom, color, atlasName))
     local pw, ph = probe:GetStringWidth(), probe:GetStringHeight()
     if type(pw) ~= "number" or type(ph) ~= "number" or issecretvalue(pw) or issecretvalue(ph) then return end
     return pw, ph
@@ -1364,7 +1443,7 @@ local function FitMarkup(slot, frame, texture, w, h, left, right, top, bottom, c
   end
   local _, renderedH = Measure(bestW, bestH)
   probe:SetText("")
-  return TextureMarkup(texture, bestW, bestH, left, right, top, bottom, color), renderedH or h
+  return TextureMarkup(texture, bestW, bestH, left, right, top, bottom, color, atlasName), renderedH or h
 end
 
 -- The text's line is taller than a thin texture and centres the texture in
@@ -1734,7 +1813,19 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
   end
   -- One piece of artwork drawn by Blizzard's timer like the icon: a texture
   -- element, or one edge of a Border element.
-  local function Artwork(key, index, texture, w, h, point, relative, ox, oy, tint, alpha, below)
+  local function Artwork(key, index, element, w, h, point, relative, ox, oy, below)
+    local texture = element.textureTexture
+    local tint, alpha = element.textureColor or {1, 1, 1, 1}, element.texture_alpha or 1
+    local atlas = Display.ElementAtlasInfo and Display.ElementAtlasInfo(texture)
+    local atlasName, left, right, top, bottom = nil, 0, 1, 0, 1
+    if atlas then
+      if element.textureMirror and (atlas.file or atlas.filename) then
+        texture = atlas.file or atlas.filename
+        left, right, top, bottom = atlas.rightTexCoord, atlas.leftTexCoord, atlas.topTexCoord, atlas.bottomTexCoord
+      else
+        atlasName = texture
+      end
+    end
     -- The slot button is placed in units; the artwork inside it in pixels,
     -- from the corner the button is anchored by (a corner of the display's
     -- box, which is on the pixel grid), or the top-left one. The pixel size
@@ -1752,7 +1843,7 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
       me.text = me.text or frame:CreateFontString(nil, "ARTWORK")
       me.text:SetWordWrap(false)
       me.text:SetFont(STANDARD_TEXT_FONT, 12, "")
-      markup = FitMarkup(me, frame, texture, w, h, 0, 1, 0, 1, tint)
+      markup = FitMarkup(me, frame, texture, w, h, left, right, top, bottom, tint, atlasName)
       AnchorArtwork(me.text, frame, corner, w, h)
       me.text:Show()
     end)
@@ -1783,8 +1874,7 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
         w, h = width + (element.xOffset or 0), height + (element.yOffset or 0)
         point, relative, ox, oy = "CENTER", "CENTER", 0, 0
       end
-      Artwork(SLOT_TEXTURE .. index, index, element.textureTexture, w, h, point, relative, ox, oy,
-        element.textureColor or {1, 1, 1, 1}, element.texture_alpha or 1, backgroundIndex and index < backgroundIndex)
+      Artwork(SLOT_TEXTURE .. index, index, element, w, h, point, relative, ox, oy, backgroundIndex and index < backgroundIndex)
     end
   end
   -- ForeverAuras: hardcoded Text elements ("Leyline"). The list button has
@@ -3487,12 +3577,20 @@ end
 -- container is enabled and refreshed again even when it stayed enabled.
 function Display.RefreshSingle(instance, unit, shown, force)
   local single = instance.single
-  -- Enabling the container must not bring back a list the settings turned off.
+  -- The native setter requests a full rebuild even if the group or slot is
+  -- already off. A Missing reminder still reasserts the setting when the
+  -- client cannot confirm it, or when enabling the container brought it back.
   if shown and single and single.listDisabled then
+    local container = instance.container
+    local getEnabled, setEnabled
     if instance.slotMain then
-      pcall(instance.container.SetAuraSlotEnabled, instance.container, "Auras", false)
+      getEnabled, setEnabled = container.IsAuraSlotEnabled, container.SetAuraSlotEnabled
     else
-      pcall(instance.container.SetAuraGroupEnabled, instance.container, "Auras", false)
+      getEnabled, setEnabled = container.IsAuraGroupEnabled, container.SetAuraGroupEnabled
+    end
+    local ok, enabled = pcall(getEnabled, container, "Auras")
+    if not ok or issecretvalue(enabled) or enabled ~= false then
+      pcall(setEnabled, container, "Auras", false)
     end
   end
   local missing = instance.single and instance.single.missing
@@ -3526,19 +3624,7 @@ function Display.RefreshSingle(instance, unit, shown, force)
   -- The Modern Aura Group spacing and centring shadow follow the same unit.
   local deferred = false
   for _, key in ipairs({"presence", "flowShadow"}) do
-    local follower = missing[key]
-    if follower and missing[key .. "Active"] and not Locked(follower) then
-      if unit and missing[key .. "BoundUnit"] ~= unit then
-        follower:SetEnabled(false)
-        follower:SetUnit(unit)
-        missing[key .. "BoundUnit"] = unit
-      end
-      if follower:IsShown() ~= shown then follower:SetShown(shown) end
-      local followerEnable = follower.faEnabled ~= shown
-      if followerEnable then follower:SetEnabled(shown) end
-      if shown and (followerEnable or force) then Private.HitchOp("list refresh asked", follower.faOwnerId, follower.faRole); follower:UpdateAllAuras(); Private.HitchOp("list refresh returned", follower.faOwnerId, follower.faRole) end
-    elseif follower and missing[key .. "Active"] then
-      Display.RequestBoundAuraRefresh(follower, missing[key .. "BoundUnit"], unit, shown, force)
+    if missing[key] and missing[key .. "Active"] and not RefreshFollower(missing, key, unit, shown, force) then
       deferred = true
     end
   end

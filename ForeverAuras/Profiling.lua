@@ -757,6 +757,35 @@ local function PrintFollowingSamples()
     end
   end
 end
+local function PrintUnitFrameSearches()
+  if not LGF.GetScanProfile then
+    prettyPrint("The active unit-frame finder does not report search results.")
+    return
+  end
+  local report = LGF.GetScanProfile()
+  if not report then return end
+  local starts = report.started
+  local totalStarted = (starts.immediate or 0) + (starts.timer or 0) + (starts.followup or 0)
+  prettyPrint(("Unit-frame searches | %d completed, %d found changes, %d unchanged, %d failed, %d unfinished, %d already running at capture start.")
+    :format(report.completed, report.changed, report.unchanged, report.failed,
+      totalStarted - report.completed - report.failed, report.carryIn))
+  if report.mixed > 0 then
+    prettyPrint(("Searches with several sources appear in each source's row (%d shared)."):format(report.mixed))
+  end
+  local sources = {}
+  for source in pairs(report.bySource) do sources[#sources + 1] = source end
+  table.sort(sources)
+  if #sources > 0 then
+    prettyPrint("Source | changed / finished when requested alone | all finished | found new / reassigned / removed frames")
+  end
+  for _, source in ipairs(sources) do
+    local row = report.bySource[source]
+    prettyPrint(("%s | %d/%d | %d | %d/%d/%d")
+      :format(source, row.aloneChanged or 0, row.alone or 0, (row.changed or 0) + (row.unchanged or 0),
+        row.added or 0, row.rebound or 0, row.removed or 0))
+  end
+end
+
 function WeakAuras.ToggleHitchCapture(threshold, quiet)
   if hitch.active then
     hitch.active = false; hitchActive = false
@@ -785,6 +814,7 @@ function WeakAuras.ToggleHitchCapture(threshold, quiet)
     table.sort(asked)
     prettyPrint("Unit-frame finder over this whole capture: " .. (#parts > 0 and table.concat(parts, "; ") or "did not run"))
     if #asked > 0 then prettyPrint("  scan requests by event (several requests can share one scan): " .. table.concat(asked, ", ")) end
+    PrintUnitFrameSearches()
     WeakAuras.StopProfile()
     return
   end
@@ -878,6 +908,7 @@ function WeakAuras.StopProfile()
     RunHitchStopHooks()
     PrintKeptHitches()
     PrintFollowingSamples()
+    PrintUnitFrameSearches()
     hitch.quiet = nil
   end
 

@@ -2657,8 +2657,23 @@ local function NameplateAnchor(unit)
 end
 Display.NameplateAnchor = NameplateAnchor
 
-local function UnitAnchor(mode, unit)
-  local frame = mode == "UNITFRAME" and WeakAuras.GetUnitFrame(unit) or (mode == "NAMEPLATE" and NameplateAnchor(unit))
+local frameFinder = LibStub("LibGetFrame-1.0", true)
+function Display.ResolveUnitFrame(unit, frames)
+  if not frames or type(unit) ~= "string" or issecretvalue(unit) then return WeakAuras.GetUnitFrame(unit) end
+  local frame = frames[unit]
+  if not frame then
+    if frameFinder and frameFinder.GetUnitFrameForRoster and WeakAuras.GetUnitFrame == frameFinder.GetUnitFrame then
+      frame = frameFinder.GetUnitFrameForRoster(unit, frames)
+    else
+      frame = WeakAuras.GetUnitFrame(unit)
+    end
+    frames[unit] = frame
+  end
+  return frame
+end
+
+local function UnitAnchor(mode, unit, frames)
+  local frame = mode == "UNITFRAME" and Display.ResolveUnitFrame(unit, frames) or (mode == "NAMEPLATE" and NameplateAnchor(unit))
   if frame and not frame:IsForbidden() then return frame end
 end
 
@@ -2666,11 +2681,11 @@ end
 -- the end (EndFlowBatch) instead of once per display.
 local batch, gridBatch
 function Display.BeginFlowBatch() batch, gridBatch = batch or {}, gridBatch or {} end
-function Display.EndFlowBatch()
+function Display.EndFlowBatch(frames)
   local groups, grids = batch, gridBatch
   batch, gridBatch = nil, nil
   -- (1.3.8) a group noted for some units only is relinked for those; true means every unit
-  for group, units in pairs(groups or {}) do Display.RelinkFlowUnits(group, units ~= true and units or nil) end
+  for group, units in pairs(groups or {}) do Display.RelinkFlowUnits(group, units ~= true and units or nil, frames) end
   for group in pairs(grids or {}) do Display.RefreshGrid(group) end
 end
 
@@ -2699,7 +2714,57 @@ function Display.FlowUnitStart(group)
   return (AlignedPoints(group, GROWTH[GrowthKey(group)]))
 end
 
-function Display.RelinkFlowUnits(group, onlyUnits)
+-- Unit frames can be replaced between roster events. Compare the live anchor,
+-- including the effective offsets. A remembered SetPoint can outlive the point.
+local function InspectUnitPoint(frame, point, rel, relPoint, x, y)
+  local count = frame:GetNumPoints()
+  if issecretvalue(count) or type(count) ~= "number" then return false, true end
+  if count ~= 1 then return false, count > 1 end
+  local p, r, rp, dx, dy = frame:GetPoint(1)
+  if issecretvalue(p) or p ~= point then return false, true end
+  if issecretvalue(r) or issecretvalue(rp) or issecretvalue(dx) or issecretvalue(dy) then return false end
+  return r == rel and rp == relPoint and dx == x and dy == y
+end
+
+local function RemoveOtherUnitPoints(frame, wanted)
+  local count = frame:GetNumPoints()
+  if issecretvalue(count) or type(count) ~= "number" then return false end
+  if count <= 1 then return true end
+  local complete = true
+  for i = count, 1, -1 do
+    local point = frame:GetPoint(i)
+    if issecretvalue(point) or type(point) ~= "string" then complete = false
+    elseif point ~= wanted then frame:ClearPoint(point) end
+  end
+  return complete
+end
+
+local function RetryUnitGroup(group)
+  if RestrictedNow() then afterCombat[group] = true end
+end
+
+local function PlaceFlowUnitPoint(group, frame, point, rel, relPoint, x, y)
+  if group.blizzardFlowFrames == "NAMEPLATE" then return Place(frame, point, rel, relPoint, x, y) end
+  if not rel then
+    if not pcall(frame.ClearAllPoints, frame) then RetryUnitGroup(group) end
+    return false
+  end
+  local readable, same, extra = pcall(InspectUnitPoint, frame, point, rel, relPoint, x, y)
+  if readable and same then return true end
+  -- SetPoint replaces a point of the same name. If the client refuses a new
+  -- anchor, keep the old one. Remove any other corners only after success.
+  if not pcall(frame.SetPoint, frame, point, rel, relPoint, x, y) then
+    RetryUnitGroup(group)
+    return false
+  end
+  if not readable or extra then
+    local ok, complete = pcall(RemoveOtherUnitPoints, frame, point)
+    if not ok or not complete then RetryUnitGroup(group) end
+  end
+  return true
+end
+
+function Display.RelinkFlowUnits(group, onlyUnits, frames)
   local mode = group and group.blizzardFlowFrames
   if mode ~= "UNITFRAME" and mode ~= "NAMEPLATE" then return end
   if batch then
@@ -2717,6 +2782,7 @@ function Display.RelinkFlowUnits(group, onlyUnits)
   Private.HitchCount("layout: flow relink run")
   if Private.HitchCounting() then Private.HitchCount("layout: flow relink run: " .. tostring(group.id or group:GetName())) end
   local g = GROWTH[GrowthKey(group)]
+  local unitFrames = mode == "UNITFRAME"
   -- The group's own Position and Size settings, relative to each frame.
   local point, frameX, frameY = FramePosition(group)
   local start, listEnd, far = AlignedPoints(group, g)
@@ -2737,10 +2803,13 @@ function Display.RelinkFlowUnits(group, onlyUnits)
           if unit and not UnitWanted(onlyUnits, unit) then unit = nil end   -- (1.3.8) another unit's row
           local shadow = unit and instance.flowShadowActive and instance.flowShadow
           if shadow and not Busy(shadow) then
-            shadow:ClearAllPoints()
-            local linked = lastShadow[unit] and Place(shadow, shStart, lastShadow[unit], shEnd, sh.pixel[1], sh.pixel[2])
-            local frame = not linked and UnitAnchor(mode, unit)
-            if frame then shadow:SetPoint(shStart, frame, point, frameX, frameY) end
+            if not unitFrames then shadow:ClearAllPoints() end
+            local linked = lastShadow[unit] and PlaceFlowUnitPoint(group, shadow, shStart, lastShadow[unit], shEnd, sh.pixel[1], sh.pixel[2])
+            if not linked then
+              local frame = UnitAnchor(mode, unit, frames)
+              if unitFrames then PlaceFlowUnitPoint(group, shadow, shStart, frame, point, frameX, frameY)
+              elseif frame then shadow:SetPoint(shStart, frame, point, frameX, frameY) end
+            end
             lastShadow[unit] = shadow
           end
         end
@@ -2784,16 +2853,16 @@ function Display.RelinkFlowUnits(group, onlyUnits)
         local unit = instance.visible and instance.boundUnit
         if unit and UnitWanted(onlyUnits, unit) and not Busy(instance.container) then
           local container = instance.container
-          container:ClearAllPoints()
+          if not unitFrames then container:ClearAllPoints() end
           local previous = last[unit]
-          local linked = previous and Place(container, start, previous[1], previous[2], previous[3] + ox, previous[4] + oy)
+          local linked = previous and PlaceFlowUnitPoint(group, container, start, previous[1], previous[2], previous[3] + ox, previous[4] + oy)
           if not linked and lastShadow[unit] then
             -- Centred: start where the shadows end, half a spacing on.
-            linked = Place(container, start, lastShadow[unit], shEnd,
+            linked = PlaceFlowUnitPoint(group, container, start, lastShadow[unit], shEnd,
               sh.pixel[1] + g.sign[1] * halfSpacing + ox, sh.pixel[2] + g.sign[2] * halfSpacing + oy)
           end
           if not linked then
-            local frame = UnitAnchor(mode, unit)
+            local frame = UnitAnchor(mode, unit, frames)
             if frame then
               -- Centred without a list shadow on this unit (Show On: Missing,
               -- or a gated list): nothing ran backwards from the frame point,
@@ -2807,8 +2876,14 @@ function Display.RelinkFlowUnits(group, onlyUnits)
                 back = Display.FlowHalf(entry.region, (along and width or height) + spacing)
                   - Display.FlowHalf(entry.region, Display.FlowSpacing(group, entry.region, 0))
               end
-              container:ClearAllPoints()
-              container:SetPoint(start, frame, point, ContainerUnits(container, frame, frameX - g.sign[1] * back + ox, frameY - g.sign[2] * back + oy))
+              local x, y = ContainerUnits(container, frame, frameX - g.sign[1] * back + ox, frameY - g.sign[2] * back + oy)
+              if unitFrames then PlaceFlowUnitPoint(group, container, start, frame, point, x, y)
+              else
+                container:ClearAllPoints()
+                container:SetPoint(start, frame, point, x, y)
+              end
+            elseif unitFrames then
+              PlaceFlowUnitPoint(group, container)
             end
           end
           last[unit] = {container, listEnd, g.pixel[1] - ox, g.pixel[2] - oy}
@@ -2818,9 +2893,9 @@ function Display.RelinkFlowUnits(group, onlyUnits)
             local size = (along and width or height) + spacing
             last[unit] = {slot, listEnd, g.sign[1] * spacing - ox, g.sign[2] * spacing - oy}
             local presence = missingOnly and missing.presenceActive and missing.presence
-            if presence then
-              presence:ClearAllPoints()
-              if Place(presence, far, slot, start, g.sign[1] * (size + 1), g.sign[2] * (size + 1)) then
+            if presence and (not unitFrames or not Busy(presence)) then
+              if not unitFrames then presence:ClearAllPoints() end
+              if PlaceFlowUnitPoint(group, presence, far, slot, start, g.sign[1] * (size + 1), g.sign[2] * (size + 1)) then
                 last[unit] = {presence, start, -ox, -oy}
               end
             end
@@ -4231,6 +4306,7 @@ local function PlaceLegacyJoin(flow, previous, ox, oy, px, py, group)
 end
 
 local committingChains = false -- ForeverAuras (cell chain): a commit's own re-chain does not commit again
+local presenceRetries = setmetatable({}, {__mode = "k"})
 function Display.RechainFlow(group)
   if not group then return end
   if loadScan > 0 then queued[group] = true; return end
@@ -4244,17 +4320,36 @@ function Display.RechainFlow(group)
   if Display.FlowGrid(group) then Display.UpdateFlowClip(group) return end
   if group.blizzardFlowFrames == "UNITFRAME" or group.blizzardFlowFrames == "NAMEPLATE" then
     Display.UpdateFlowClip(group)
-    if not InCombatLockdown() then
-      for _, childID in ipairs(group.controlledChildren or {}) do
-        if StaleGrowth(group, childID) and not staleRebuilds[childID] then
-          staleRebuilds[childID] = true
-          C_Timer.After(0, function()
-            staleRebuilds[childID] = nil
-            local child = WeakAuras.GetData(childID)
-            if child and not InCombatLockdown() and StaleGrowth(group, childID) then WeakAuras.Add(child) end
-          end)
-        end
+    local combat, needsRetry = InCombatLockdown(), false
+    for _, childID in ipairs(group.controlledChildren or {}) do
+      local entry = Private.regions[childID]
+      local native = entry and entry.region and entry.region.blizzardAuraDisplay
+      if native and native.active and native.soloUnitFrame ~= nil
+        and (group.blizzardFlowFrames == "UNITFRAME" or native.soloUnitFrame)
+        and not Display.SyncUnitGroupPresence(entry.region, group) then
+        needsRetry = true
       end
+      if not combat and StaleGrowth(group, childID) and not staleRebuilds[childID] then
+        staleRebuilds[childID] = true
+        C_Timer.After(0, function()
+          staleRebuilds[childID] = nil
+          local child = WeakAuras.GetData(childID)
+          if child and not InCombatLockdown() and StaleGrowth(group, childID) then WeakAuras.Add(child) end
+        end)
+      end
+    end
+    if needsRetry then
+      afterCombat[group] = true
+      -- An unrestricted frame can refuse once, too. Allow one next-frame
+      -- retry, then wait for a real edit, layout, or restriction change.
+      if not RestrictedNow() and not presenceRetries[group] then
+        presenceRetries[group] = true
+        C_Timer.After(0, function()
+          if presenceRetries[group] and WeakAuras.GetData(group.id) == group then Display.RechainFlow(group) end
+        end)
+      end
+    else
+      presenceRetries[group] = nil
     end
     Display.RelinkFlowUnits(group)
     return

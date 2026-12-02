@@ -2887,9 +2887,45 @@ function Display.RequestBoundAuraRefresh(container, boundUnit, unit, shown, forc
   return 0, 1
 end
 
+-- A unit-frame row has independent positions for each unit. Keep its existing
+-- containers on surviving tokens when the eligible roster grows or shrinks.
+-- During a partial build, keep the same eligible units the roster order selected.
+local function KeepFrameSlots(units, instances)
+  local count = math.min(#units, #instances)
+  local ordered = true
+  for index = 1, count do
+    if instances[index].boundUnit ~= units[index] then ordered = false; break end
+  end
+  if ordered then return units end
+
+  local needed, slots = {}, {}
+  for index = 1, count do needed[units[index]] = true end
+  for index, instance in ipairs(instances) do
+    local token = instance.boundUnit
+    if token and needed[token] then
+      slots[index], needed[token] = token, nil
+    end
+  end
+  local free = 1
+  for index = 1, count do
+    local token = units[index]
+    if needed[token] then
+      while slots[free] do free = free + 1 end
+      slots[free] = token
+    end
+  end
+  return slots
+end
+
+local function SetRaidListParent(container, parent)
+  container:SetParent(parent)
+  local actual = container:GetParent()
+  return not issecretvalue(actual) and actual == parent
+end
+
 -- unitChanged: the token may now name another unit. Every active part of
 -- the display must request content for that unit while retaining its layout.
-local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plateIndices)
+local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plateIndices, unitFramesByToken, rosterRead)
   local native = region.blizzardAuraDisplay
   if not native or not native.active then return end
   if native.instanceQueue and not IsPreview() and Display.FlushInstanceQueue then Display.FlushInstanceQueue(region) end
@@ -2917,6 +2953,11 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
   -- A Modern Aura Group grouped by frame places these on unit frames or
   -- nameplates itself (RelinkFlowUnits, below).
   local frameMode = Display.FlowFrameMode(data)
+  if frameMode == "UNITFRAME" and groupModes[trigger.unit] and not IsPreview() then
+    units = KeepFrameSlots(units, native.instances)
+  else
+    rosterRead = nil
+  end
   -- ForeverAuras (1.3.6-dev.1, Astra's nameplate combat-end review): what a
   -- unit refresh is asked to do and what it visits, counted into the hitch
   -- capture only (/fa phitch); nothing here runs when no capture is active.
@@ -3007,7 +3048,7 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       local anchorFrame
       if unit then
         if unitFrames then
-          anchorFrame = WeakAuras.GetUnitFrame(unit)
+          anchorFrame = Display.ResolveUnitFrame(unit, unitFramesByToken)
         elseif nameplates and unit ~= removedUnit then
           -- ForeverAuras: the plate's visible bar, as the flow groups use (SecretAuraFlow.lua, NameplateAnchor).
           anchorFrame = Display.NameplateAnchor and Display.NameplateAnchor(unit) or C_NamePlate.GetNamePlateForUnit(unit)
@@ -3070,25 +3111,70 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       -- unitChanged alone does not force this refresh: enabling and refreshing
       -- every aura slot on each target change was a visible stutter; a kept
       -- token's slot is re-read in place instead (below).
-      local unchanged = instance.boundUnit == unit and (container:GetParent() == parent or instance.retainedMuted)
+      local oldParent = container:GetParent()
+      local unchanged = instance.boundUnit == unit and (oldParent == parent or instance.retainedMuted)
         and container.faEnabled == true and (instance.visible == true or instance.retainedMuted or instance.previewMuted) and not removedUnit and not changedUnit
       local reanchor = not unchanged or instance.anchoredTo ~= (anchorFrame or region) or not instance.anchored
+      local unitChanged = unitChanged
+      local guid
+      if rosterRead and shown and not muted and not instance.retainedMuted and not instance.previewMuted and not lockedUnits[region]
+        and (rosterRead.record or (not reanchor and rosterRead.completed[instance])) then
+        guid = rosterRead.units[unit]
+        if guid == nil then
+          local ok, value = pcall(UnitGUID, unit)
+          guid = ok and not issecretvalue(value) and type(value) == "string" and value ~= "" and value or false
+          rosterRead.units[unit] = guid
+        end
+        -- Both events still check every unit's eligibility and current frame.
+        -- Only skip the duplicate buff reread for a verified, unchanged player.
+        if not rosterRead.record and guid and rosterRead.completed[instance] == guid then unitChanged = false end
+      end
       -- ForeverAuras (dev.89, Astra's dev.88 review P2): "anchored" is committed only once the intended
       -- placement went through (below); a refused one leaves it pending and the restriction-end refresh
       -- (lockedUnits) tries again
-      instance.anchoredTo = anchorFrame or region
       local placedOK = true
-      -- Disabling clears native aura assignments and restarts their animations.
-      if instance.boundUnit ~= unit or (container:GetParent() ~= parent and not instance.retainedMuted) then
-        container:SetEnabled(false)
-        if unit then container:SetUnit(unit); Private.HitchCount("container SetUnit") end
-        instance.boundUnit = unit
-        if container:GetParent() ~= parent then
-          container:SetParent(parent)
+      local movedLive = false
+      if instance.boundUnit ~= unit or (oldParent ~= parent and not instance.retainedMuted) then
+        -- Raid frames can exchange positions while their lists still track the same tokens.
+        -- Keep a working list enabled on a frame-only move. Its contents are reread below,
+        -- because a token may now name a different player even if the GUID is unreadable.
+        if rosterRead and shown and instance.visible == true and instance.boundUnit == unit
+          and parent == anchorFrame and oldParent == instance.anchoredTo and instance.anchored
+          and container.faEnabled == true and not muted and not instance.previewMuted
+          and not lockedUnits[region] and not InCombatLockdown() then
+          local ok, moved = pcall(SetRaidListParent, container, parent)
+          movedLive = ok and moved
+          if movedLive then
+            if counting then Private.HitchCount("raid frame moved: list kept enabled") end
+          else
+            instance.retryRaidParent = true
+          end
+        end
+        if not movedLive then
+          container:SetEnabled(false)
+          if unit then container:SetUnit(unit); Private.HitchCount("container SetUnit") end
+          instance.boundUnit = unit
+          oldParent = container:GetParent()
+          if oldParent ~= parent then
+            if instance.retryRaidParent then
+              local ok, moved = pcall(SetRaidListParent, container, parent)
+              if not (ok and moved) then
+                -- Keep every part quiet on its old frame until placement can be made.
+                lockedUnits[region] = true
+                shown, anchorFrame, parent, placedOK = false, nil, oldParent or region, false
+              end
+            else
+              container:SetParent(parent)
+            end
+          end
+        end
+        if oldParent ~= parent then
           Private.HitchCount("container SetParent")
           instance.appliedStrata, instance.appliedLevel = nil, nil
         end
       end
+      if instance.retryRaidParent and placedOK then instance.retryRaidParent = nil end
+      instance.anchoredTo = anchorFrame or region
       if instance.single and instance.single.hideUnusedStage and not Display.HideUnusedSingleStage(instance) then
         lockedUnits[region] = true
       end
@@ -3201,7 +3287,7 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       -- Enabled only when the state changes: a hidden display's container is
       -- already disabled when its unit events are handled, and a shown one
       -- that kept unit, parent and anchors needs no full refresh.
-      if not deferQuiet and (container.faEnabled ~= shown or (shown and not unchanged)) then
+      if not deferQuiet and (container.faEnabled ~= shown or (shown and not unchanged and not movedLive)) then
         -- (dev.91) said with "/fa cells debug on" for a chained member: the write that resets the list's buttons
         if instance.chained and Display.BuildReporting and Display.BuildReporting() then
           CombatBuildReport(("%s: list %s (enabled %s -> %s, unchanged %s: unit %s/%s, parent %s, visible %s, removed %s, changed %s, preview %s, muted %s)"):format(tostring(data.id),
@@ -3216,7 +3302,7 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
           if counting then Private.HitchCount("UpdateAllAuras: " .. tostring(data.id)) end   -- (1.3.6-dev.17, diagnostic)
         end
         if unitChanged and Display.BuildReporting and Display.BuildReporting() then CombatBuildReport(("%s: container %s (unit %s)"):format(tostring(data.id), shown and "enabled and re-read" or "disabled", tostring(unit))) end
-      elseif shown and unitChanged then
+      elseif shown and (unitChanged or movedLive) then
         Private.HitchCount("units refresh: re-read in place")
         if Display.BuildReporting and Display.BuildReporting() then CombatBuildReport(("%s: list re-read in place (unit changed; unit %s, bound %s)"):format(tostring(data.id), tostring(unit), tostring(instance.boundUnit))) end
         -- A new unit behind a kept token: the client only re-reads a container
@@ -3293,6 +3379,10 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
         if glowShown then glowContainer:UpdateAllAuras() end
       end
       Private.StopProfileSystem("aura (modern) - units: glow")
+      if rosterRead and rosterRead.record and guid and container.faEnabled == true and container.faPending == nil
+        and not lockedUnits[region] and singleReady ~= false and flowReady ~= false then
+        rosterRead.completed[instance] = guid
+      end
       -- ForeverAuras (1.3.6-dev.12): this token's work ran to the end (a write
       -- it refused above became whole-region debt, lockedUnits), so an entry
       -- owed for it from an earlier refused pass is retired now, not before.
@@ -3327,7 +3417,7 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
   -- they rebind their units does not matter.
   Private.StartProfileSystem("aura (modern) - units: relink")
   -- (1.3.8) a targeted pass relinks the rows of the units it served only (SecretAuraFlow.lua)
-  if frameMode then Display.RelinkFlowUnits(Display.FlowGroup(data), changedUnit) end
+  if frameMode then Display.RelinkFlowUnits(Display.FlowGroup(data), changedUnit, unitFramesByToken) end
   Private.StopProfileSystem("aura (modern) - units: relink")
   Private.StartProfileSystem("aura (modern) - units: levels")
   Display.UpdateDetachedFrameLevels(region)
@@ -3364,7 +3454,13 @@ local function QueueUnitFrameRescan(unit)
   C_Timer.After(0, function()
     unitFrameRescanQueued = false
     local LGF = LibStub and LibStub("LibGetFrame-1.0", true)
-    if LGF and LGF.ScanForUnitFrames then LGF.ScanForUnitFrames(false) end
+    if LGF and LGF.ScanForUnitFrames then
+      if LGF.GetScanProfile then
+        LGF.ScanForUnitFrames(false, "FA_UNIT_FRAME_ASSIGNED")
+      else
+        LGF.ScanForUnitFrames(false)
+      end
+    end
   end)
 end
 if CompactUnitFrame_SetUnit then hooksecurefunc("CompactUnitFrame_SetUnit", function(_, unit) QueueUnitFrameRescan(unit) end) end
@@ -3383,9 +3479,12 @@ function Display.UnitFramesChanged()
   -- LibGetFrame can report several frame changes together during a roster update.
   C_Timer.After(0, function()
     unitFrameRefreshPending = nil
+    local unitFramesByToken = {}
     for region in pairs(activeRegions) do
       local data = region.blizzardAuraDisplay.data
-      if region:IsShown() and (data.anchorFrameType == "UNITFRAME" or Display.FlowFrameMode(data) == "UNITFRAME") then RefreshUnits(region) end
+      if region:IsShown() and (data.anchorFrameType == "UNITFRAME" or Display.FlowFrameMode(data) == "UNITFRAME") then
+        RefreshUnits(region, nil, nil, nil, nil, unitFramesByToken)
+      end
     end
   end)
 end
@@ -5710,7 +5809,72 @@ do
   end
 end
 
+local QueueRaidFrameRoster, FlushRaidFrameRoster
+do
+  local waiting
+
+  local function RefreshMember(region, job, frames)
+    local native = region.blizzardAuraDisplay
+    if not activeRegions[region] or native ~= job.native or not native.active or native.data ~= job.data
+      or not region:IsShown() or IsPreview() or (pending[region] and not Restricted()) then return end
+    local trigger = Display.GetSavedTrigger(native.data)
+    if trigger and groupModes[trigger.unit] and Display.FlowFrameMode(native.data) == "UNITFRAME" then
+      RefreshUnits(region, nil, nil, true, nil, frames)
+    end
+  end
+
+  function FlushRaidFrameRoster()
+    if not waiting then return end
+    local jobs, frames = waiting, {}
+    waiting = nil
+    Private.StartProfileSystem("aura (modern) - raid frame roster")
+    Display.BeginFlowBatch()
+    for region, job in pairs(jobs) do
+      local ok = xpcall(RefreshMember, geterrorhandler(), region, job, frames)
+      if not ok and job.repeated then
+        -- A transient provider error used to get another try on the second event.
+        frames = {}
+        ok = xpcall(RefreshMember, geterrorhandler(), region, job, frames)
+      end
+      if not ok and activeRegions[region] and region.blizzardAuraDisplay == job.native and job.native.data == job.data then
+        lockedUnits[region] = true
+      end
+    end
+    xpcall(Display.EndFlowBatch, geterrorhandler(), frames)
+    Private.StopProfileSystem("aura (modern) - raid frame roster")
+  end
+
+  function QueueRaidFrameRoster(region)
+    local native = region.blizzardAuraDisplay
+    -- A protected frame may move on the last event before combat locks it.
+    -- Use that writable event immediately, as well as initial builds and repairs.
+    if not InCombatLockdown() or not native.active or native.instanceQueue or native.applying or pending[region] or lockedUnits[region]
+      or pendingTokens[region] or IsPreview() or Display.FlowFrameMode(native.data) ~= "UNITFRAME" then return false end
+    -- Both events can describe one roster transition. Read the actual roles,
+    -- units and frame assignments together after the event handlers finish.
+    if not waiting then
+      local jobs = {}
+      waiting = jobs
+      C_Timer.After(0, function() if waiting == jobs then FlushRaidFrameRoster() end end)
+    end
+    local job = waiting[region]
+    if not job or job.native ~= native or job.data ~= native.data then
+      waiting[region] = {native = native, data = native.data}
+    else
+      job.repeated = true
+    end
+    return true
+  end
+end
+
+local lastRosterRead
 events:SetScript("OnEvent", function(_, event, unit)
+  if event ~= "PLAYER_ROLES_ASSIGNED" then lastRosterRead = nil end
+  -- Pending combat work gets the first writable opportunity even if another
+  -- fight starts before the scheduled callback. Its timer expires harmlessly.
+  if event == "PLAYER_REGEN_ENABLED" or (event == "ADDON_RESTRICTION_STATE_CHANGED" and not InCombatLockdown()) then
+    FlushRaidFrameRoster()
+  end
   if event == "UI_SCALE_CHANGED" or event == "DISPLAY_SIZE_CHANGED" then
     for region in pairs(activeRegions) do pending[region] = region.blizzardAuraDisplay.data; if MarkRequest then MarkRequest(region) end end
     if buildTrace.Idle() then
@@ -5726,6 +5890,24 @@ events:SetScript("OnEvent", function(_, event, unit)
   if event == "UNIT_TARGET" and unit ~= "target" and unit ~= "focus" and unit ~= "pet" then return end
   -- Modern Aura Groups re-anchor once after all their displays rebound units.
   Display.BeginFlowBatch()
+  -- The roles event, a later name event or a frame provider can change the
+  -- answer again, even before the next frame. Share only inside this dispatch.
+  local unitFramesByToken
+  if event == "GROUP_ROSTER_UPDATE" or event == "PLAYER_ROLES_ASSIGNED" or event == "UNIT_NAME_UPDATE" then
+    unitFramesByToken = {}
+  end
+  local rosterRead
+  if event == "GROUP_ROSTER_UPDATE" and UnitGUID then
+    lastRosterRead = { at = GetTime(), combat = InCombatLockdown(), secret = C_Secrets and C_Secrets.ShouldAurasBeSecret(),
+      completed = setmetatable({}, {__mode = "k"}) }
+    rosterRead = { record = true, completed = lastRosterRead.completed, units = {} }
+  elseif event == "PLAYER_ROLES_ASSIGNED" then
+    if lastRosterRead and lastRosterRead.at == GetTime() and lastRosterRead.combat == InCombatLockdown()
+      and lastRosterRead.secret == (C_Secrets and C_Secrets.ShouldAurasBeSecret()) then
+      rosterRead = { completed = lastRosterRead.completed, units = {} }
+    end
+    lastRosterRead = nil
+  end
   -- An empty mode set has no unit bindings or sound eligibility to update.
   -- Combat and restriction changes still service all deferred work below.
   local modes = unitEvents[event]
@@ -5794,10 +5976,13 @@ events:SetScript("OnEvent", function(_, event, unit)
           local ok, outside = pcall(OutsideGroupNameplate, unit)
           outsideGroupPlate = ok and outside == true
         end
-        if not outsideGroupPlate then RefreshUnits(region, nil, nil, true) end
+        if not outsideGroupPlate then RefreshUnits(region, nil, nil, true, nil, unitFramesByToken) end
       elseif NeedsUnitRefresh(mode, event, unit, trigger) then
         if event == "PLAYER_TARGET_CHANGED" and mode == "target" and Display.BuildReporting and Display.BuildReporting() then CombatBuildReport(("%s: target changed, refreshing its units (restricted %s)"):format(tostring(region.id), tostring(Restricted()))) end
-        RefreshUnits(region, nil, nil, true)
+        if not ((event == "GROUP_ROSTER_UPDATE" or event == "PLAYER_ROLES_ASSIGNED")
+          and groupModes[mode] and QueueRaidFrameRoster(region)) then
+          RefreshUnits(region, nil, nil, true, nil, unitFramesByToken, rosterRead)
+        end
       end
       if not region:IsShown() then
         -- As above.
@@ -5811,7 +5996,7 @@ events:SetScript("OnEvent", function(_, event, unit)
       end
     end
   end
-  Display.EndFlowBatch()
+  Display.EndFlowBatch(unitFramesByToken)
   if Restricted() then return end
   if event == "PLAYER_REGEN_ENABLED" or event == "ADDON_RESTRICTION_STATE_CHANGED" or event == "PLAYER_ENTERING_WORLD" then
     for region in pairs(activeRegions) do Display.RefreshConditionAppearance(region) end
