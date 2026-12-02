@@ -185,17 +185,7 @@ local function StageVisibility()
   return saved, reasons
 end
 
--- ForeverAuras: another addon driving Blizzard's CDM. EllesmereUI's Cooldown
--- Manager module keeps the viewers Always visible on the player's own layout,
--- hides them and draws its own bars, so the "-FA" layout copy and the tooltip
--- setting would change nothing the player sees. Its enabled flag is read from
--- its profile; a disabled module leaves the setup to ForeverAuras.
-local function ExternalCDM()
-  local modules = EllesmereUI and EllesmereUI._ModuleNS
-  local module = modules and modules.EllesmereUICooldownManager
-  local profile = module and module.ECME and module.ECME.db and module.ECME.db.profile
-  if profile and profile.cdmBars and profile.cdmBars.enabled then return "EllesmereUI Cooldown Manager" end
-end
+local ExternalCDM = Private.ExternalCDM
 
 local function ApplySetup()
   local settings = CooldownViewerSettings
@@ -388,10 +378,12 @@ function RunSetup()
   end
 end
 
-function WeakAuras.SetupClassPackCDM(class)
+function WeakAuras.SetupClassPackCDM(class, helperId)
   -- Init also runs when inspecting auras whose Load conditions are unmet.
   local _, playerClass = UnitClass("player")
   if type(class) ~= "string" or class ~= playerClass then return false end
+  -- Pack helpers can offer a character-specific module choice when they load.
+  if helperId then Private.OfferClassPackCDMModule(class, helperId) end
   if needsReload then return true end
   -- Every explicit call can recheck the saved layout after a previous no-op.
   if not pending then attempts = 0 end

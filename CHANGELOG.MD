@@ -1,5 +1,15 @@
 # Changelog
 ## VERSIONS
+## 1.4.28
+- The background search for unit frames does less work between frames.
+
+## 1.4.27
+- Raid-frame auras do less repeated work on roster, role and name updates, and still follow players who change position
+- Textures that use a game atlas now draw correctly on Aura (Modern) displays
+
+## 1.4.26
+- Compatibility fix for EllesmereUI
+
 ## 1.4.25
 - Slightly less work when combat ends: combat-only auras are no longer asked to switch off more than once
 

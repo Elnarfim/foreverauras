@@ -437,9 +437,14 @@ function SlashCmdList.WeakAuras(input)
     -- independent-carriers state of a Modern Aura Group (SecretAuraFlow.lua).
     local id = input:match("^%s*%S+%s+(.-)%s*$")
     if Private.BlizzardAuraDisplay.PrintCarriers then Private.BlizzardAuraDisplay.PrintCarriers(id) end
+  elseif msg == "know" then
+    Private.TestKnownSpell(table.concat(args, " "))
   elseif msg == "spec" then
-    -- Specialization detection report (PlayerSpecialization.lua).
-    Private.PrintSpecialization()
+    if args[1] then
+      Private.SetTestSpecialization(table.concat(args, " "))
+    else
+      Private.PrintSpecialization()
+    end
   elseif msg == "repair" then
     StaticPopup_Show("WeakAuras_CONFIRM_REPAIR", nil, nil, {reason = "user"})
   elseif msg == "trackprint" then
