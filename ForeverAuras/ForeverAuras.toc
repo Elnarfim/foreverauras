@@ -2,7 +2,7 @@
 ## Interface: 16001
 ## Title: ForeverAuras
 ## Author: m33shoq, WeakAuras contributors
-## Version: 1.4.25
+## Version: 1.4.28
 ## X-License: GPL-2.0
 ## X-Copyright: ForeverAuras changes (C) 2026 ForeverAuras; WeakAuras (C) its contributors
 ## IconTexture: Interface\AddOns\ForeverAuras\Media\Textures\foreverauras_logo_64.tga
@@ -51,10 +51,12 @@ WandCooldown.lua
 SwingTimer.lua
 Types.lua
 PlayerSpecialization.lua
+SpecTestKnowledge.lua
 ItemStatus.lua
 ActionRange.lua
 CDMBackground.lua
 CDMSetup.lua
+CDMClassPackChoice.lua
 CooldownViewerCatalog.lua
 CooldownViewerTrigger.lua
 Prototypes.lua

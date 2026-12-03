@@ -202,6 +202,126 @@ function Private.ExecEnv.ForeverSpecialization()
   return specCache.value
 end
 
+-- These selections belong to the aura test only. Real talent detection and
+-- spellbook queries keep working if the character learns something mid-test.
+local testSpec
+local manualSpells
+
+local function ApplySpecTest(key, knowAll, manual)
+  local env = Private.ExecEnv
+  if key == testSpec and knowAll == (env.testSpecTalents ~= nil) and manual == manualSpells then return true end
+  local refreshKnowledge = env.testSpecSpells or knowAll or manual
+  local spells, talents
+  if knowAll then
+    spells, talents = Private.GetSpecTestKnowledge(key)
+    if not spells or not talents then return false end
+    if manual then
+      for id in pairs(manual) do spells[id] = true end
+    end
+  else
+    spells = manual
+  end
+  testSpec, manualSpells = key, manual
+  env.testSpecSpells, env.testSpecTalents = spells, talents
+  if refreshKnowledge then
+    Private.ScanForLoads(nil, "FA_TEST_SPELL_KNOWLEDGE")
+    Private.ScanEvents("FA_TEST_SPELL_KNOWLEDGE")
+  else
+    Private.ScanForLoads(nil, "FA_TEST_SPECIALIZATION")
+  end
+  return true
+end
+
+function Private.SetTestSpecialization(name)
+  local print = WeakAuras.prettyPrint or print
+  if not WeakAuras.IsLoginFinished() then
+    print("Try again once your auras have finished loading.")
+    return
+  end
+  if name == "off" then
+    ApplySpecTest(nil, false)
+    print("Spec and spell tests off. Auras use your real specialization and spells.")
+    return
+  end
+  if name == "knowall off" then
+    ApplySpecTest(testSpec, false, manualSpells)
+    print("Tree spell test off." .. (manualSpells and " Your /fa know spells are still set." or ""))
+    return
+  end
+  if name == "knowall" then
+    local key = testSpec or Private.ExecEnv.ForeverSpecialization()
+    if not key then
+      print("Choose a tree first with /fa spec <name>, then use /fa spec knowall.")
+    elseif ApplySpecTest(key, true, manualSpells) then
+      print(("Testing %s with its spells and talents learned for aura checks. Use /fa spec off or /reload to end the test."):format(byKey[key][3]))
+    else
+      print("There is no spell list for that tree.")
+    end
+    return
+  end
+
+  local _, class = UnitClass("player")
+  local trees = Readable(class) and treesByClass[class]
+  if not trees then
+    print("Could not read your class. Try /fa spec again in a moment.")
+    return
+  end
+  local choices = {}
+  for _, entry in ipairs(trees) do
+    if name == entry[3]:lower() then
+      local knowAll = Private.ExecEnv.testSpecTalents ~= nil
+      if not ApplySpecTest(entry[1], knowAll, manualSpells) then
+        print("There is no spell list for that tree. Use /fa spec knowall off first.")
+      elseif knowAll then
+        print(("Testing %s and its spells for aura checks until /fa spec off or /reload."):format(entry[3]))
+      else
+        print(("Testing %s for aura loading until /fa spec off or /reload."):format(entry[3]))
+      end
+      return
+    end
+    choices[#choices + 1] = entry[3]
+  end
+  print(("Use /fa spec <name>. Your choices are %s."):format(table.concat(choices, ", ")))
+end
+
+function Private.TestKnownSpell(input)
+  local print = WeakAuras.prettyPrint or print
+  if input == "" then
+    local ids = {}
+    if manualSpells then
+      for id in pairs(manualSpells) do ids[#ids + 1] = id end
+      table.sort(ids)
+    end
+    print("Spell IDs added for testing: " .. (#ids > 0 and table.concat(ids, ", ") or "none"))
+    print("Use /fa know <spell ID> to add one. /fa know off clears this list.")
+    return
+  end
+  if not WeakAuras.IsLoginFinished() then
+    print("Try again once your auras have finished loading.")
+    return
+  end
+  local knowAll = Private.ExecEnv.testSpecTalents ~= nil
+  if input == "off" then
+    ApplySpecTest(testSpec, knowAll, nil)
+    print("Cleared the spells added with /fa know." .. (knowAll and " The tree spell test is still on." or ""))
+    return
+  end
+  local id = input:match("^%d+$") and tonumber(input)
+  if not id or id < 1 or id >= 2^31 or not C_Spell.DoesSpellExist(id) then
+    print("Enter a spell ID that exists in this game, for example /fa know 2061.")
+    return
+  end
+  if not (manualSpells and manualSpells[id]) then
+    local updated = {}
+    if manualSpells then
+      for previous in pairs(manualSpells) do updated[previous] = true end
+    end
+    updated[id] = true
+    ApplySpecTest(testSpec, knowAll, updated)
+  end
+  print(("Testing spell %d as learned until /fa know off or /reload."):format(id))
+end
+
 -- "/fa spec": what the client reports per talent tab, and the tree chosen,
 -- for reports of a specialization not being recognised.
 function Private.PrintSpecialization()
@@ -236,18 +356,29 @@ function Private.PrintSpecialization()
     print("  points unreadable: falling back to known final talents")
   end
   print(("Specialization: %s"):format(tostring(Private.ExecEnv.ForeverSpecialization())))
+  if testSpec then
+    print(("Aura loading is testing %s until /fa spec off or /reload."):format(byKey[testSpec][3]))
+    if Private.ExecEnv.testSpecTalents then
+      print("Spell and talent checks are also in test mode. Use /fa spec knowall off to test the tree alone.")
+    else
+      print("Use /fa spec knowall to also test the tree's spells and talents.")
+    end
+  else
+    print("To test a different specialization for aura loading, use /fa spec <name>.")
+  end
+  if manualSpells then print("Individual spell IDs are also being tested. Use /fa know to list them.") end
 end
 
 function Private.ExecEnv.IsForeverSpecialization(key)
   local entry = byKey[key]
   if not entry then return false end
-  return Private.ExecEnv.ForeverSpecialization() == key
+  return (testSpec or Private.ExecEnv.ForeverSpecialization()) == key
 end
 
 -- Multi selection: green (true) trees load the aura, red (false) trees keep
 -- it from loading. With only red trees, every other tree loads.
 function Private.ExecEnv.ForeverSpecLoad(positive, negative)
-  local current = Private.ExecEnv.ForeverSpecialization()
+  local current = testSpec or Private.ExecEnv.ForeverSpecialization()
   if current and negative[current] then return false end
   if next(positive) then return current ~= nil and positive[current] == true end
   return next(negative) ~= nil
