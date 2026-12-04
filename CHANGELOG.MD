@@ -1,5 +1,10 @@
 # Changelog
 ## VERSIONS
+## 1.4.31
+- Smoother gameplay in battlegrounds and large groups
+- Less stutter when players join or leave your group
+- Less stutter when leaving combat
+
 ## 1.4.28
 - The background search for unit frames does less work between frames.
 
