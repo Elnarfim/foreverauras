@@ -155,12 +155,36 @@ end
 -- condition (UNIT_FLAGS scans run throughout combat: 46 ms and 17 MB per
 -- scan on a full UI). The answer is kept until talents can have changed.
 local specCache = {valid = false, value = nil}
+
+local function PublicUnitResult(query, ...)
+  local ok, value = pcall(query, ...)
+  if ok and not (issecretvalue and issecretvalue(value)) and type(value) == "boolean" then
+    return value
+  end
+end
+
+-- A raid slot can be the player. A missing slot or a restricted comparison
+-- leaves the event ambiguous, so player-only handlers still refresh.
+function Private.SpecializationEventUnit(unit)
+  if (issecretvalue and issecretvalue(unit)) or type(unit) ~= "string" then return "unknown" end
+  if unit == "player" then return "player" end
+  local same = PublicUnitResult(UnitIsUnit, unit, "player")
+  if same then return "player" end
+  if same == false and PublicUnitResult(UnitExists, unit) and PublicUnitResult(UnitExists, "player") then
+    return "other"
+  end
+  return "unknown"
+end
+
 local specEvents = CreateFrame("Frame")
 for _, event in ipairs({"SPELLS_CHANGED", "PLAYER_TALENT_UPDATE", "CHARACTER_POINTS_CHANGED", "PLAYER_ENTERING_WORLD",
   "TRAIT_CONFIG_UPDATED", "ACTIVE_COMBAT_CONFIG_CHANGED", "PLAYER_SPECIALIZATION_CHANGED", "PLAYER_REGEN_ENABLED"}) do
   pcall(specEvents.RegisterEvent, specEvents, event)
 end
-specEvents:SetScript("OnEvent", function() specCache.valid = false end)
+specEvents:SetScript("OnEvent", function(_, event, unit)
+  if event == "PLAYER_SPECIALIZATION_CHANGED" and Private.SpecializationEventUnit(unit) == "other" then return end
+  specCache.valid = false
+end)
 
 local function ComputeSpecialization()
   local _, class = UnitClass("player")

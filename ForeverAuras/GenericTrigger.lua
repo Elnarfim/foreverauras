@@ -2310,10 +2310,20 @@ do
   -- the Mage UI), which costs more than the unconditional refresh it replaces.
   local GCD_REFERENCE_SPELL = 61304
 
+  -- Only use this around a whole dispatch, timer or batch, never for each
+  -- watched spell in a loop. These callers do not consume a return value.
+  local function RunCooldownWork(kind, callback, ...)
+    local timing = Private.cooldownHitchTiming
+    if not timing then return callback(...) end
+    local started, accounted = timing.Begin()
+    callback(...)
+    timing.Finish(kind, started, accounted)
+  end
+
   local function CheckGCD(deferEvent)
     if C_Secrets.ShouldSpellCooldownBeSecret(GCD_REFERENCE_SPELL) then
       if deferEvent then return "GCD_UPDATE" end
-      if not WeakAuras.IsPaused() then Private.ScanEvents("GCD_UPDATE") end
+      if not WeakAuras.IsPaused() then RunCooldownWork("gcd", Private.ScanEvents, "GCD_UPDATE") end
       return
     end
     local event;
@@ -2331,7 +2341,7 @@ do
     -- A secret timer cannot be compared or scheduled: treat it like a restricted one.
     if hasanysecretvalues(startTime, duration, modRate) then
       if deferEvent then return "GCD_UPDATE" end
-      if not WeakAuras.IsPaused() then Private.ScanEvents("GCD_UPDATE") end
+      if not WeakAuras.IsPaused() then RunCooldownWork("gcd", Private.ScanEvents, "GCD_UPDATE") end
       return
     end
     if(duration and duration > 0) then
@@ -2357,7 +2367,7 @@ do
     -- Cooldown batches publish GCD changes after their per-spell caches are fresh.
     if deferEvent then return event end
     if(event and not WeakAuras.IsPaused()) then
-      Private.ScanEvents(event);
+      RunCooldownWork("gcd", Private.ScanEvents, event)
     end
   end
 
@@ -2372,9 +2382,9 @@ do
       -- returns, which re-ran every "Show GCD" icon on each expiry timer.
       local gcdEvent = CheckGCD(true)
       if gcdEvent and gcdEvent ~= "GCD_UPDATE" and not WeakAuras.IsPaused() then
-        Private.ScanEvents(gcdEvent)
+        RunCooldownWork("gcd", Private.ScanEvents, gcdEvent)
       end
-      Private.CheckSpellCooldown(id, GetRuneDuration())
+      RunCooldownWork("spells", Private.CheckSpellCooldown, id, GetRuneDuration())
     end,
     Schedule = function(self, expirationTime, id)
       if (not self.expirationTime[id] or expirationTime < self.expirationTime[id]) and expirationTime > 0 then
@@ -2547,6 +2557,9 @@ do
     self.elapsed = self.elapsed + elapsed
     if self.elapsed < SECRET_POLL_INTERVAL then return end
     self.elapsed = 0
+    local timing = Private.cooldownHitchTiming
+    local started, accounted
+    if timing then started, accounted = timing.Begin() end
     Private.StartProfileSystem("spell cooldown poll")
     SpellDetails.quietSecretCheck = true
     for id in pairs(secretPolled) do
@@ -2563,6 +2576,7 @@ do
     SpellDetails.quietSecretCheck = nil
     Private.StopProfileSystem("spell cooldown poll")
     if not next(secretPolled) then self:Hide() end
+    if timing then timing.Finish("spells", started, accounted) end
   end)
 
   --- @class PerSpellDetails
@@ -3017,6 +3031,9 @@ do
     end,
 
     SendEventsForSpell = function(self, effectiveSpellId, event, ...)
+      local timing = Private.cooldownHitchTiming
+      local started, accounted
+      if timing then started, accounted = timing.Begin() end
       local watchedSpells = self.data[effectiveSpellId] and self.data[effectiveSpellId].watched
       -- ForeverAuras (1.3.6-dev.18, Astra's allocation question): the triggers' reaction to a
       -- cooldown change, timed and measured apart from the checks themselves inside
@@ -3031,6 +3048,7 @@ do
         end
       end
       Private.StopProfileSystem("generictrigger cd tracking: trigger events")
+      if timing then timing.Finish("listeners", started, accounted) end
     end,
 
     GetSpellCharges = function(self, effectiveSpellId, ignoreSpellKnown)
@@ -3168,6 +3186,9 @@ do
       if event == "SPELL_UPDATE_USABLE" and C_Secrets.ShouldSpellCooldownBeSecret(61304) then return end
       local eventSpellId
       if event == "SPELL_UPDATE_COOLDOWN" then
+        local timing = Private.cooldownHitchTiming
+        local started, accounted
+        if timing then started, accounted = timing.Begin() end
         local spellId, baseSpellId = ...
         if not issecretvalue(spellId) and type(spellId) == "number" then eventSpellId = spellId end
         -- Read all watched spells once per frame. A later event for a particular
@@ -3185,6 +3206,7 @@ do
             Private.UpdateSpellCooldownGCD(baseSpellId)
           end
         end
+        if timing then timing.Finish("flags", started, accounted) end
       elseif event == "PLAYER_LEAVING_WORLD" then
         Private.ClearSpellCooldownGCD()
       end
@@ -3215,7 +3237,7 @@ do
         if mark_PLAYER_ENTERING_WORLD then
           SpellDetails:CheckSpellKnown()
           Private.CheckCooldownReady()
-          Private.CheckItemSlotCooldowns()
+          RunCooldownWork("items", Private.CheckItemSlotCooldowns)
           mark_PLAYER_ENTERING_WORLD = nil
           mark_ACTIONBAR_UPDATE_COOLDOWN = nil
           markQuiet = nil
@@ -3277,7 +3299,7 @@ do
         Private.CheckCooldownReady(spellId)
         if spellId then
           SpellDetails.quietSecretCheck = true
-          SpellDetails:CheckSecretCooldownsOnGCD(spellId)
+          RunCooldownWork("spells", SpellDetails.CheckSecretCooldownsOnGCD, SpellDetails, spellId)
           -- Spells sharing its cooldown (Earth and Flame Shock) get no event of
           -- their own: check every spell once, on the next frame.
           mark_ACTIONBAR_UPDATE_COOLDOWN = true
@@ -3305,12 +3327,12 @@ do
             gcdSpellName = name;
             gcdSpellIcon = icon;
             if not WeakAuras.IsPaused() then
-              Private.ScanEvents("GCD_UPDATE")
+              RunCooldownWork("gcd", Private.ScanEvents, "GCD_UPDATE")
             end
           end
         end
       elseif(event == "UNIT_INVENTORY_CHANGED" or event == "BAG_UPDATE_DELAYED" or event == "PLAYER_EQUIPMENT_CHANGED") then
-        Private.CheckItemSlotCooldowns();
+        RunCooldownWork("items", Private.CheckItemSlotCooldowns)
       end
       Private.StopProfileSystem("generictrigger cd tracking");
       if mark_PLAYER_ENTERING_WORLD == nil and mark_ACTIONBAR_UPDATE_COOLDOWN == nil then
@@ -3925,25 +3947,38 @@ do
   local pendingGcdEvent
   ---@type fun(spell: number|string?, skipItems: boolean?, budget: number?): boolean
   function Private.CheckCooldownReady(spell, skipItems, budget, maxSpells)
+    local timing = Private.cooldownHitchTiming
+    local readyStart, readyAccounted, started, accounted
+    if timing then readyStart, readyAccounted = timing.Begin() end
     -- Refresh the shared clock first, but do not let GCD listeners read the old
     -- per-spell cache and momentarily blank the swipe before this batch completes.
     local gcdEvent = CheckGCD(true);
     local runeDuration = Private.CheckRuneCooldown();
     if spell then
       if SpellDetails.data[spell] then
+        if timing then started, accounted = timing.Begin() end
         Private.HitchCount("cooldown single-check spell")   -- (dev.104) the hitch capture's counters
         SpellDetails:CheckSpellCooldown(spell, runeDuration)
+        if timing then timing.Finish("spells", started, accounted) end
       end
     else
       -- budget: milliseconds for this frame's share of the spells; the pass
       -- continues on the next call and nothing below runs before it is done.
       if gcdEvent then pendingGcdEvent = gcdEvent end
-      if not SpellDetails:CheckSpellCooldowns(runeDuration, budget, maxSpells) then return false end
+      if timing then started, accounted = timing.Begin() end
+      local complete = SpellDetails:CheckSpellCooldowns(runeDuration, budget, maxSpells)
+      if timing then timing.Finish("spells", started, accounted) end
+      if not complete then
+        if timing then timing.Finish("other", readyStart, readyAccounted) end
+        return false
+      end
       gcdEvent, pendingGcdEvent = pendingGcdEvent, nil
       -- skipItems: the batch held only spell usability events (see HandleEvent).
       if not skipItems then
+        if timing then started, accounted = timing.Begin() end
         Private.CheckItemCooldowns();
         Private.CheckItemSlotCooldowns();
+        if timing then timing.Finish("items", started, accounted) end
       end
     end
     -- Refresh watched GCD timers even when the shared GCD clock emits no event
@@ -3951,7 +3986,12 @@ do
     -- batch of usability events (mana changes) starts no global cooldown, and
     -- waking every icon that shows the GCD for it cost several milliseconds
     -- many times per fight.
-    if not WeakAuras.IsPaused() and (gcdEvent or not skipItems) then Private.ScanEvents(gcdEvent or "GCD_UPDATE") end
+    if not WeakAuras.IsPaused() and (gcdEvent or not skipItems) then
+      if timing then started, accounted = timing.Begin() end
+      Private.ScanEvents(gcdEvent or "GCD_UPDATE")
+      if timing then timing.Finish("gcd", started, accounted) end
+    end
+    if timing then timing.Finish("other", readyStart, readyAccounted) end
     return true
   end
 
@@ -3984,7 +4024,7 @@ do
         if issecretvalue(active) or active ~= true then
           gcdEndPoll:Cancel()
           gcdEndPoll = nil
-          if not WeakAuras.IsPaused() then Private.ScanEvents("FA_GCD_RECHECK") end
+          if not WeakAuras.IsPaused() then RunCooldownWork("gcd", Private.ScanEvents, "FA_GCD_RECHECK") end
         end
       end)
     end
@@ -5276,7 +5316,14 @@ do
 
   local function doScan(fireTime, event)
     scheduled_scans[event][fireTime] = nil;
-    Private.ScanEvents(event);
+    local timing = Private.cooldownHitchTiming
+    if timing and event == "FA_GCD_RECHECK" then
+      local started, accounted = timing.Begin()
+      Private.ScanEvents(event)
+      timing.Finish("gcd", started, accounted)
+    else
+      Private.ScanEvents(event)
+    end
   end
   function Private.ExecEnv.ScheduleScan(fireTime, event)
     event = event or "COOLDOWN_REMAINING_CHECK"

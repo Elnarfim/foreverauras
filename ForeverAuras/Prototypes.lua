@@ -777,7 +777,15 @@ do
     Private.StopProfileSystem("talent")
   end
 
-  talentCheckFrame:SetScript("OnEvent", Private.CheckTalentsForLoad)
+  talentCheckFrame:SetScript("OnEvent", function(_, event, unit)
+    if event == "PLAYER_SPECIALIZATION_CHANGED" then
+      local kind = Private.SpecializationEventUnit(unit)
+      local counts = Private.hitchSpecializationCounts
+      if counts then counts[kind] = counts[kind] + 1 end
+      if kind == "other" then return end
+    end
+    Private.CheckTalentsForLoad(event)
+  end)
 
   ---@param talentId integer
   ---@return string? spellName

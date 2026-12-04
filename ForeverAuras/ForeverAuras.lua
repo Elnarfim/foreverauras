@@ -2730,9 +2730,10 @@ do
 end
 
 function Private.RegisterLoadEvents()
-  loadFrame:SetScript("OnEvent", function(frame, ...)
+  loadFrame:SetScript("OnEvent", function(frame, event, ...)
+    if event == "PLAYER_SPECIALIZATION_CHANGED" and Private.SpecializationEventUnit(...) == "other" then return end
     Private.StartProfileSystem("load");
-    Private.ScanForLoads(nil, ...)
+    Private.ScanForLoads(nil, event, ...)
     Private.StopProfileSystem("load");
   end);
 

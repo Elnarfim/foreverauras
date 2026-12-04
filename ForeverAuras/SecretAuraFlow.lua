@@ -2667,7 +2667,9 @@ function Display.ResolveUnitFrame(unit, frames)
     else
       frame = WeakAuras.GetUnitFrame(unit)
     end
-    frames[unit] = frame
+    -- A provider can reassign a button while a combat-exit group is being placed.
+    -- Share the roster candidate list, but resolve the winning button live.
+    if not frames.recheckBindings then frames[unit] = frame end
   end
   return frame
 end
@@ -3950,11 +3952,16 @@ combatWatcher:SetScript("OnEvent", function(_, event)
   local groups = afterCombat
   afterCombat = {}
   local attempted = {}
+  local exitFrames
   for group in pairs(groups) do
     local current = WeakAuras.GetData(group.id)
     if current and current.regionType == "group" and current.blizzardFlow and not attempted[current] then
       attempted[current] = true
-      local ok, result = xpcall(Display.RechainFlow, geterrorhandler(), current)
+      if not exitFrames and event == "PLAYER_REGEN_ENABLED" and current.blizzardFlowFrames == "UNITFRAME"
+          and frameFinder and frameFinder.NewLiveRosterLookup then
+        exitFrames = frameFinder.NewLiveRosterLookup()
+      end
+      local ok, result = xpcall(Display.RechainFlow, geterrorhandler(), current, exitFrames)
       -- A held pass belongs to the normal queue; failed work stays owed.
       if not ok or result == false then afterCombat[current] = true end
     end
@@ -4307,7 +4314,7 @@ end
 
 local committingChains = false -- ForeverAuras (cell chain): a commit's own re-chain does not commit again
 local presenceRetries = setmetatable({}, {__mode = "k"})
-function Display.RechainFlow(group)
+function Display.RechainFlow(group, exitFrames)
   if not group then return end
   if loadScan > 0 then queued[group] = true; return end
   -- Profiling breakdown of a rechain (no cost unless profiling runs).
@@ -4351,7 +4358,7 @@ function Display.RechainFlow(group)
     else
       presenceRetries[group] = nil
     end
-    Display.RelinkFlowUnits(group)
+    Display.RelinkFlowUnits(group, nil, exitFrames)
     return
   end
   local combat = InCombatLockdown()
