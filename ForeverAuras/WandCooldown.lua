@@ -6,6 +6,8 @@ local _, Private = ...
 local CreateFrame, hooksecurefunc, TimedHookScript, C_Timer = Private.TimedAPI("WandCooldown")
 local expiryTimer, refreshQueued
 local snapshots, castAfterShot = {}, {}
+local publishedSnapshots = {}
+local canAssignSnapshot = true
 local lastCast = {}
 local shotAt, lastShotUpdate = -math.huge, -math.huge
 local window = 3
@@ -26,6 +28,7 @@ end
 
 local function Clear()
   wipe(snapshots)
+  wipe(publishedSnapshots)
   wipe(castAfterShot)
   shotAt, lastShotUpdate = -math.huge, -math.huge
   if expiryTimer then expiryTimer:Cancel(); expiryTimer = nil end
@@ -124,6 +127,17 @@ end
 -- object that became garbage at once.
 local snapshotFrame = {}
 
+local function StoreSnapshot(key, duration)
+  local snapshot = snapshots[key]
+  -- A display may still hold a returned timer. Only refill private copies.
+  if canAssignSnapshot and snapshot and not publishedSnapshots[key] and snapshot.Assign then
+    if pcall(snapshot.Assign, snapshot, duration) then return end
+    canAssignSnapshot = false
+  end
+  snapshots[key] = duration:Copy()
+  publishedSnapshots[key] = nil
+end
+
 function Private.GetWandCooldownDuration(spellID, duration, source)
   if not PublicSpell(spellID) or spellID == 5019 then return duration end
   local now = GetTime()
@@ -132,13 +146,15 @@ function Private.GetWandCooldownDuration(spellID, duration, source)
     -- A hold also applies when it has no earlier snapshot. The spell reader
     -- uses that third result to compare the live timer with Shoot.
     local bySpell = keys[source or "spell"]
-    local snapshot = bySpell and snapshots[bySpell[spellID]]
+    local key = bySpell and bySpell[spellID]
+    local snapshot = key and snapshots[key]
+    if snapshot then publishedSnapshots[key] = true end
     return snapshot or duration, snapshot ~= nil, true
   end
   if duration and duration.Copy and WandEquipped() then
     local key = Key(source, spellID)
     if snapshotFrame[key] ~= now then
-      snapshots[key] = duration:Copy()
+      StoreSnapshot(key, duration)
       snapshotFrame[key] = now
     end
   else
@@ -146,6 +162,7 @@ function Private.GetWandCooldownDuration(spellID, duration, source)
     local key = bySpell and bySpell[spellID]
     if key then
       snapshots[key] = nil
+      publishedSnapshots[key] = nil
       snapshotFrame[key] = nil
     end
   end

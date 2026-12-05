@@ -882,6 +882,7 @@ local function BuildCooldownViewerStates(allstates, selected, event, showGCD, tr
         state.cdmAuraSpellIDs = state.cdmBuff and (bindingIDs or (exactID and {exactID}) or selected.buffSpellIDs or entryIDs or {identity.spellID}) or nil
         do
         local applied = selected.useAppliedBuff and selected.useAppliedBuff[cooldownID]
+        local testCooldown
         state.cdmMappedAuraUnit = applied and applied.unit
         state.cdmTextPreview = event == "OPTIONS"
         -- Clear native fallback identity before selecting a fresh buff clone;
@@ -985,6 +986,8 @@ local function BuildCooldownViewerStates(allstates, selected, event, showGCD, tr
           FeedGCDFlag(spellID, event)
           local readerTrack = track == "charges" and "charges" or track == "cooldown" and "cooldown" or nil
           local cooldown = Private.GetSpellCooldownData(spellID, readerTrack, showGCD, false, cdmCooldownScratch)
+          testCooldown = cooldown and cooldown.testCooldown
+          if testCooldown then state.cdmHideGCDText = false end
           if cooldown then
             state.spellCount = IsReadable(cooldown.count) and type(cooldown.count) == "number" and cooldown.count or nil
           else
@@ -999,8 +1002,8 @@ local function BuildCooldownViewerStates(allstates, selected, event, showGCD, tr
           local native = Private.CDMGetNativeCooldown(frames[cooldownID], identity.spellID)
           state.cdmNativeRevision = native and native.revision
           state.cdmNativePaused = native and native.paused == true or false
-          if native then
-            state.inRange = native.inRange
+          if native then state.inRange = native.inRange end
+          if native and not testCooldown then
             state.stacks = native.charges
             if native.charges ~= nil then state.isReady = native.charges > 0 end
             if native.onGCD ~= nil then state.cdmGCDOnly = native.onGCD end
@@ -1083,7 +1086,7 @@ local function BuildCooldownViewerStates(allstates, selected, event, showGCD, tr
             state.progressType, state.duration, state.expirationTime = "timed", 0, 0
             state.value, state.total = nil, nil
           end
-          if hideGCDText then
+          if state.cdmHideGCDText then
             -- Always use the independently filtered source, including when the
             -- native GCD flag cannot be read. Do not fall back to the swipe timer.
             state.cdmTextDurationObject = textDuration
@@ -1106,7 +1109,7 @@ local function BuildCooldownViewerStates(allstates, selected, event, showGCD, tr
           -- These opt-in modes leave existing show modes and preview behavior unchanged.
           if showMode == "usable" then state.show = state.isUsable == true
           elseif showMode == "unusable" then state.show = state.isUsable == false end
-          if not ignoreSpellKnown and not state.cdmBuff and not Private.CDMEntryMatches({event = "Blizzard CDM Item"}, entry, info) then
+          if not ignoreSpellKnown and not testCooldown and not state.cdmBuff and not Private.CDMEntryMatches({event = "Blizzard CDM Item"}, entry, info) then
             local known = false
             for _, id in pairs({identity.spellID, info.spellID, info.overrideSpellID, info.linkedSpellID}) do
               if IsReadable(id) and type(id) == "number" and id > 0 and id < 2147483647
@@ -1266,6 +1269,9 @@ local function SettleTarget()
 end
 function Private.UpdateCooldownViewerStates(allstates, selected, event, ...)
   if event == "PLAYER_TARGET_CHANGED" then SettleTarget(); return false end
+  -- The test requests a complete picker read once. Reuse its usual output
+  -- store and avoid queuing a second refresh of the other viewer triggers.
+  if event == "FA_CDM_SPELL_COOLDOWN_TEST" then event = "FA_CDM_REFRESH" end
   return CommitStates(allstates, GetOutputs(selected, event, ...))
 end
 
@@ -1431,7 +1437,8 @@ local function BuildStandardSpellState(state, configured, exact, config, event, 
     return
   end
   -- Known: as the Spell trigger, unless the trigger ignores it.
-  if not config.ignoreSpellKnown and not WeakAuras.IsSpellKnownIncludingPet(spellID) then
+  if not config.ignoreSpellKnown and not WeakAuras.IsSpellKnownIncludingPet(spellID)
+    and not (Private.testSpellCooldown and Private.testSpellCooldown.id == spellID and config.track ~= "charges") then
     state.show = false
     return
   end
@@ -1450,6 +1457,7 @@ local function BuildStandardSpellState(state, configured, exact, config, event, 
   FeedGCDFlag(spellID, event)
   local readerTrack = config.track == "charges" and "charges" or config.track == "cooldown" and "cooldown" or nil
   local cooldown = Private.GetSpellCooldownData(spellID, readerTrack, config.showGCD, false, standardScratch)
+  if cooldown and cooldown.testCooldown then state.cdmHideGCDText = false end
   local duration, textDuration
   if cooldown then
     state.spellCount = IsReadable(cooldown.count) and type(cooldown.count) == "number" and cooldown.count or nil
@@ -1482,7 +1490,7 @@ local function BuildStandardSpellState(state, configured, exact, config, event, 
   else
     state.progressType, state.duration, state.expirationTime = "timed", 0, 0
   end
-  if config.hideGCDText then
+  if state.cdmHideGCDText then
     state.cdmTextDurationObject, state.cdmTextDurationRequired = textDuration, true
   end
   local showMode = config.showMode or "always"
@@ -1504,6 +1512,15 @@ function Private.ExecEnv.UpdateCDMStandardSpells(allstates, config, event)
   local queries = config.queries
   for index, query in ipairs(queries) do
     local configured = ConfiguredStandardSpell(query)
+    -- A name the player has never learned may have no spellbook answer.
+    -- Resolve it only for this draw so future watches still follow the game.
+    if not configured and Private.testSpellCooldown and config.track ~= "charges" then
+      local id = Private.testSpellCooldown.id
+      local spell = C_Spell.GetSpellInfo(id)
+      if tonumber(query.query) == id or (spell and IsReadable(spell.name) and spell.name and spell.name:lower() == query.query:lower()) then
+        configured = id
+      end
+    end
     if configured then
       -- ForeverAuras (Astra's dev.9 review, item 1): one state per query, not
       -- per configured ID: a name and an exact ID can share a configured ID
@@ -1744,18 +1761,25 @@ Private.CooldownViewerPrototype = {
   internal_events = function(trigger)
     -- A standard-path trigger is driven by the spell service (loadInternalEventFunc).
     if Private.CDMStandardSpellTrigger(trigger) then return {"FA_CDM_TARGET_SETTLED"} end
+    if trigger.event == "Blizzard Cooldown Manager" and trigger.cdmTrack ~= "charges" then
+      return {"FA_CDM_REFRESH", "FA_CDM_LAYOUT_CHANGED", "FA_CDM_TARGET_SETTLED", "FA_CDM_SPELL_COOLDOWN_TEST"}
+    end
     return {"FA_CDM_REFRESH", "FA_CDM_LAYOUT_CHANGED", "FA_CDM_TARGET_SETTLED"}
   end,
   loadInternalEventFunc = function(trigger)
     if not Private.CDMStandardSpellTrigger(trigger) then return {} end
     local events = {"FA_WAND_TEXT_REFRESH", "WA_DELAYED_PLAYER_ENTERING_WORLD", "WA_SPELL_RANGECHECK"}
+    local unresolved
     for _, query in ipairs(Private.CDMStandardSpellQueries(trigger)) do
       local id = Private.CDMResolveStandardSpell(query)
       if id then
         events[#events + 1] = "SPELL_COOLDOWN_CHANGED:" .. id
         events[#events + 1] = "COOLDOWN_REMAINING_CHECK:" .. id
+      else
+        unresolved = true
       end
     end
+    if unresolved and trigger.cdmTrack ~= "charges" then events[#events + 1] = "FA_CDM_SPELL_COOLDOWN_TEST" end
     if trigger.use_cdmShowGCD then
       for _, e in ipairs({"GCD_START", "GCD_CHANGE", "GCD_END", "GCD_UPDATE"}) do events[#events + 1] = e end
     end
