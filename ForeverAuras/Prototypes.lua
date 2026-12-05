@@ -777,7 +777,15 @@ do
     Private.StopProfileSystem("talent")
   end
 
-  talentCheckFrame:SetScript("OnEvent", Private.CheckTalentsForLoad)
+  talentCheckFrame:SetScript("OnEvent", function(_, event, unit)
+    if event == "PLAYER_SPECIALIZATION_CHANGED" then
+      local kind = Private.SpecializationEventUnit(unit)
+      local counts = Private.hitchSpecializationCounts
+      if counts then counts[kind] = counts[kind] + 1 end
+      if kind == "other" then return end
+    end
+    Private.CheckTalentsForLoad(event)
+  end)
 
   ---@param talentId integer
   ---@return string? spellName
@@ -4611,15 +4619,18 @@ Private.event_prototypes = {
         local track = %q
         local effectiveSpellId = Private.ExecEnv.GetEffectiveSpellId(spellname, useExact, followoverride)
         local name, _, icon = Private.ExecEnv.GetSpellInfo(effectiveSpellId)
-        local restricted = C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId)
-        local spellKnown = ignoreSpellKnown or WeakAuras.IsSpellKnownIncludingPet(effectiveSpellId)
+        local cooldownData = Private.ExecEnv.GetSpellCooldownData(effectiveSpellId, track, showgcd, showlossofcontrol, Private.ExecEnv.spellCooldownTriggerScratch)
+        local testCooldown = cooldownData and cooldownData.testCooldown
+        local restricted = not testCooldown and C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId)
+        local spellKnown = testCooldown or ignoreSpellKnown or WeakAuras.IsSpellKnownIncludingPet(effectiveSpellId)
         local startTime, duration, gcdCooldown, readyTime, modRate, paused
         local charges, maxCharges, spellCount, chargeGainTime, chargeLostTime
         if not restricted then
           startTime, duration, gcdCooldown, readyTime, modRate, paused = WeakAuras.GetSpellCooldown(effectiveSpellId, ignoreRuneCD, showgcd, ignoreSpellKnown, track)
-          charges, maxCharges, spellCount, chargeGainTime, chargeLostTime = WeakAuras.GetSpellCharges(effectiveSpellId, ignoreSpellKnown)
+          if not testCooldown then
+            charges, maxCharges, spellCount, chargeGainTime, chargeLostTime = WeakAuras.GetSpellCharges(effectiveSpellId, ignoreSpellKnown)
+          end
         end
-        local cooldownData = Private.ExecEnv.GetSpellCooldownData(effectiveSpellId, track, showgcd, showlossofcontrol, Private.ExecEnv.spellCooldownTriggerScratch)
         -- Every track stores the same native charge fields. Reuse this trigger's
         -- selected result when the numeric timing helpers would return no times.
         if restricted and spellKnown and cooldownData then
@@ -4636,7 +4647,7 @@ Private.event_prototypes = {
         end
         local durationObject = cooldownData and cooldownData.duration
         local isReady = cooldownData and cooldownData.ready
-        if showlossofcontrol and startTime and duration then
+        if showlossofcontrol and not testCooldown and startTime and duration then
           local locStart, locDuration = WeakAuras.GetSpellLossOfControlCooldown(spellname);
           if locStart and locDuration and not hasanysecretvalues(locStart, locDuration) and (locStart + locDuration) > (startTime + duration) then
             startTime = locStart
@@ -4805,7 +4816,7 @@ Private.event_prototypes = {
         -- ForeverAuras (1.4.6-dev.24): shown only on cooldown, the cooldown restricted, a wand hold on:
         -- the display's alpha follows the spell's own timer (RegionPrototype, SetRegionLockoutGate).
         state.secretLockoutGate = SHOW_ON_COOLDOWN and isSecret and not state.cdmTextPreview and cooldownData and cooldownData.lockoutGate or nil
-        state.cdmHideGCDText = %s and not state.cdmTextPreview
+        state.cdmHideGCDText = %s and not state.cdmTextPreview and not testCooldown
         state.cdmGCDOnly = cooldownData and cooldownData.gcdOnly or false
         state.cdmTextDurationRequired = state.cdmHideGCDText
         state.cdmTextDurationObject = state.cdmHideGCDText and cooldownData and cooldownData.textDuration or nil
@@ -6096,7 +6107,7 @@ Private.event_prototypes = {
         ret = ret .. [=[local active = Private.ExecEnv.IsUsableSpell(effectiveSpellId or "")]=]
       else
         ret = ret .. [=[
-        local startTime, duration, gcdCooldown, readyTime, _, paused = WeakAuras.GetSpellCooldown(effectiveSpellId, nil, nil, nil, nil)
+        local startTime, duration, gcdCooldown, readyTime, _, paused, testCooldown = WeakAuras.GetSpellCooldown(effectiveSpellId, nil, nil, nil, nil)
         local charges, maxCharges, spellCount, chargeGainTime, chargeLostTime = WeakAuras.GetSpellCharges(effectiveSpellId, nil)
         -- Restricted counts cannot participate in trigger comparisons or stored numeric conditions.
         if issecretvalue(charges) then charges = nil end
@@ -6106,7 +6117,9 @@ Private.event_prototypes = {
                        or spellCount and spellCount > 0 and spellCount
                        or nil
         local ready
-        if C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId) then
+        if testCooldown then
+          ready = false
+        elseif C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId) then
           local cooldownData = Private.ExecEnv.GetSpellCooldownData(effectiveSpellId)
           ready = cooldownData and cooldownData.ready == true
         else
@@ -7107,6 +7120,17 @@ local rangeState = inRange and "inRange" or (checksRange and "outOfRange") or "n
           itemName = itemId
         end
         local count = C_Item.GetItemCount(itemName or "", %s, %s, nil, %s);
+      ]];
+      return ret:format(
+        itemName,
+        trigger.use_exact_itemName and "true" or "nil",
+        trigger.use_includeBank and "true" or "nil",
+        trigger.use_includeCharges and "true" or "nil",
+        trigger.use_includeWarBandBank and "true" or "nil"
+      )
+    end,
+    -- Counts can change without a bag event. Read appearance only for a matching count.
+    initOnMatch = [[
         local reagentQuality, reagentQualityTexture
         if itemName then
           reagentQuality = C_TradeSkillUI.GetItemReagentQualityByItemInfo(itemName)
@@ -7119,15 +7143,9 @@ local rangeState = inRange and "inRange" or (checksRange and "outOfRange") or "n
             end
           end
         end
-      ]];
-      return ret:format(
-        itemName,
-        trigger.use_exact_itemName and "true" or "nil",
-        trigger.use_includeBank and "true" or "nil",
-        trigger.use_includeCharges and "true" or "nil",
-        trigger.use_includeWarBandBank and "true" or "nil"
-      )
-    end,
+        local icon = C_Item.GetItemIconByID(itemName or '')
+        local name = itemName and itemName ~= '' and C_Item.GetItemNameByID(itemName) or itemName
+    ]],
     args = {
       {
         name = "itemName",
@@ -7217,14 +7235,12 @@ local rangeState = inRange and "inRange" or (checksRange and "outOfRange") or "n
       },
       {
         name = "icon",
-        init = "C_Item.GetItemIconByID(itemName or '')",
         hidden = true,
         store = true,
         test = "true"
       },
       {
         name = "name",
-        init = "itemName and itemName ~= '' and C_Item.GetItemNameByID(itemName) or itemName",
         hidden = true,
         store = true,
         test = "true"

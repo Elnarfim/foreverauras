@@ -303,6 +303,7 @@ local pendingTokens = setmetatable({}, {__mode = "k"})
 local pendingSounds = {}
 local activeRegions = {}
 local plateObservers
+local statusObservers
 -- ForeverAuras: the active Modern displays, for the Missing veil across
 -- loading screens (SecretAuraSingle.lua, Display.SettleMissing).
 function Display.ActiveRegions() return pairs(activeRegions) end
@@ -445,6 +446,22 @@ function Display.IndexPlateObserver(region, data)
     end
   end
   plateObservers[region] = relevant and true or nil
+end
+
+-- A later progress-source switch can make any saved Modern trigger active.
+-- Group class filters also use status events to finish binding late arrivals.
+local function IndexStatusObserver(region, data)
+  if data and type(data.triggers) == "table" then
+    for _, entry in pairs(data.triggers) do
+      local trigger = type(entry) == "table" and entry.trigger
+      if type(trigger) == "table" and trigger.type == "secretAura" and (trigger.ignoreDead or trigger.ignoreDisconnected
+        or trigger.ignoreInvisible or (trigger.unit == "group" and trigger.useUnitClass)) then
+        statusObservers[region] = true
+        return
+      end
+    end
+  end
+  statusObservers[region] = nil
 end
 
 local function IsNameplateFilter(key)
@@ -778,7 +795,14 @@ local function ClassMatches(trigger, unit)
   if not (groupModes[trigger.unit] or Display.classUnits[trigger.unit]) then return true end
   unit = Controlling(unit)
   local ok, _, class = pcall(UnitClass, unit)
-  return ok and type(class) == "string" and not issecretvalue(class) and (trigger.unitClass or {})[class] == true
+  if not ok or issecretvalue(class) or type(class) ~= "string" then return false, true end
+  return (trigger.unitClass or {})[class] == true
+end
+
+local function ClassFilteredGroupFrame(data, trigger)
+  return trigger and trigger.unit == "group" and trigger.useUnitClass
+    and not (trigger.useUnitRoles or trigger.useUnitNames or trigger.ignoreSelf or Display.IncludesPets(trigger))
+    and Display.FlowFrameMode(data) == "UNITFRAME"
 end
 
 -- Ignore Self: the player's own token (its pet follows in a group, as pets
@@ -810,7 +834,7 @@ function Display.UsesUnitEligibility(trigger)
     or (trigger.ignoreSelf and Display.hostilityUnits[trigger.unit] == true)) or false
 end
 
-local function UnitTokens(trigger)
+local function UnitTokens(trigger, region)
   local unit = trigger.unit
   local result = {}
   if unit == "member" then
@@ -844,7 +868,9 @@ local function UnitTokens(trigger)
     local filtered = {}
     for _, token in ipairs(result) do
       local role = trigger.useUnitRoles and UnitGroupRolesAssigned(token)
-      if ClassMatches(trigger, token) and not IsSelf(trigger, token) and MatchesUnitName(trigger, token)
+      local matches, unknown = ClassMatches(trigger, token)
+      if region and unknown then Display.WaitForRosterClass(region, trigger, token) end
+      if matches and not IsSelf(trigger, token) and MatchesUnitName(trigger, token)
         and (not trigger.useUnitRoles or (not issecretvalue(role) and (trigger.unitRoles or {})[role])) then
         filtered[#filtered + 1] = token
       end
@@ -1780,6 +1806,8 @@ function Display.Release(region)
   pendingTokens[region] = nil
   local native = region.blizzardAuraDisplay
   if native then
+    native.rosterClassRetry = nil
+    native.unresolvedRosterClasses = nil
     native.active = false
     -- ForeverAuras (dev.36/37 reviews): a reserve attempt released mid-way
     -- leaves its unattached allocations to cleaning (ReconcileLedger). The
@@ -1796,6 +1824,7 @@ function Display.Release(region)
     end
     activeRegions[region] = nil
     if plateObservers then plateObservers[region] = nil end
+    if statusObservers then statusObservers[region] = nil end
     if Display.CancelPlateAdds then Display.CancelPlateAdds(region) end
     SyncSounds(region)
     -- The next display in a Modern Aura Group starts where this one did.
@@ -2925,7 +2954,7 @@ end
 
 -- unitChanged: the token may now name another unit. Every active part of
 -- the display must request content for that unit while retaining its layout.
-local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plateIndices, unitFramesByToken, rosterRead)
+local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plateIndices, unitFramesByToken, rosterRead, memberIndex)
   local native = region.blizzardAuraDisplay
   if not native or not native.active then return end
   if native.instanceQueue and not IsPreview() and Display.FlushInstanceQueue then Display.FlushInstanceQueue(region) end
@@ -2946,7 +2975,11 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
   end
   local units
   if trigger.unit ~= "nameplate" then plateIndices = nil end
-  if not plateIndex and not plateIndices then units = UnitTokens(trigger) end
+  if not memberIndex and not plateIndex and not plateIndices then
+    if not changedUnit and not removedUnit then native.unresolvedRosterClasses = nil end
+    if native.rosterClassRetry then wipe(native.rosterClassRetry.units) end
+    units = UnitTokens(trigger, region)
+  end
   Private.StopProfileSystem("aura (modern) - units: tokens")
   local growth = Display.Growth(data)
   local vertical = growth == "UP" or growth == "DOWN" or growth == "CENTER_VERTICAL"
@@ -2954,7 +2987,7 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
   -- nameplates itself (RelinkFlowUnits, below).
   local frameMode = Display.FlowFrameMode(data)
   if frameMode == "UNITFRAME" and groupModes[trigger.unit] and not IsPreview() then
-    units = KeepFrameSlots(units, native.instances)
+    if units then units = KeepFrameSlots(units, native.instances) end
   else
     rosterRead = nil
   end
@@ -2984,17 +3017,15 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
     Private.HitchCount(("units refresh %s: %s"):format(tostring(trigger.unit), what))
     Private.HitchCount("units refresh: " .. tostring(data.id))   -- (1.3.6-dev.17, diagnostic) the display
   end
-  for position, item in ipairs(plateIndices or native.instances) do
-    local index, instance = position, item
-    if plateIndices then
-      index, instance = item, native.instances[item]
-      if not instance then break end -- ascending public slots; later ones have not been built either
-    end
+  for position = memberIndex or 1, memberIndex or #(plateIndices or native.instances) do
+    local index = plateIndices and plateIndices[position] or position
+    local instance = native.instances[index]
+    if not instance then break end -- ascending public slots; later ones have not been built either
     local container = instance.container
     local unit
     if units then unit = units[index]
     elseif plateIndices then unit = "nameplate" .. index
-    elseif index == plateIndex then unit = changedUnit end
+    elseif memberIndex or index == plateIndex then unit = changedUnit end
     if changedUnit and not (tokenSet and unit ~= nil and tokenSet[unit] or unit == changedUnit) then
       -- not selected: nothing is asked of this instance
     elseif Locked(container) then
@@ -3113,7 +3144,8 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       -- token's slot is re-read in place instead (below).
       local oldParent = container:GetParent()
       local unchanged = instance.boundUnit == unit and (oldParent == parent or instance.retainedMuted)
-        and container.faEnabled == true and (instance.visible == true or instance.retainedMuted or instance.previewMuted) and not removedUnit and not changedUnit
+        and container.faEnabled == true and (instance.visible == true or instance.retainedMuted or instance.previewMuted)
+        and not removedUnit and (not changedUnit or memberIndex ~= nil)
       local reanchor = not unchanged or instance.anchoredTo ~= (anchorFrame or region) or not instance.anchored
       local unitChanged = unitChanged
       local guid
@@ -3431,6 +3463,62 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
 end
 Display.RefreshUnits = RefreshUnits
 
+local function ForgetRosterClass(native, unit)
+  if native.rosterClassRetry then native.rosterClassRetry.units[unit] = nil end
+  local unresolved = native.unresolvedRosterClasses
+  if unresolved then
+    unresolved[unit] = nil
+    if not next(unresolved) then native.unresolvedRosterClasses = nil end
+  end
+end
+
+-- A new member's class may arrive after the roster event. Give this batch two
+-- checks of its unresolved roster tokens if no member event settles them first.
+function Display.WaitForRosterClass(region, trigger, unit)
+  local native = region.blizzardAuraDisplay
+  if not ClassFilteredGroupFrame(native.data, trigger) or IsPreview() or not region:IsShown() then return end
+  -- The roster can announce a slot before UnitExists or UnitClass is ready.
+  -- Keep it eligible for member notifications after the two timer probes end.
+  native.unresolvedRosterClasses = native.unresolvedRosterClasses or {}
+  native.unresolvedRosterClasses[unit] = true
+  local exists = UnitExists(unit)
+  if issecretvalue(exists) or not exists then return end
+  local job = native.rosterClassRetry
+  if job and job.data == native.data then job.units[unit] = true; return end
+  job = {units = {[unit] = true}, data = native.data}
+  native.rosterClassRetry = job
+  local function retry()
+    local live = Display.GetSavedTrigger(native.data)
+    if region.blizzardAuraDisplay ~= native or not native.active or native.data ~= job.data or IsPreview()
+      or not region:IsShown() or not ClassFilteredGroupFrame(native.data, live) then return end
+    local admitted = false
+    for token in pairs(job.units) do
+      local present = UnitExists(token)
+      if not issecretvalue(present) and present then
+        local matches, unknown = ClassMatches(live, token)
+        if not unknown and not matches then ForgetRosterClass(native, token) end
+        if matches then admitted = true end
+      elseif not issecretvalue(present) then
+        job.units[token] = nil
+      end
+    end
+    if admitted then RefreshUnits(region, nil, nil, true); SyncSounds(region) end
+    return next(job.units) ~= nil
+  end
+  local function run(final)
+    if native.rosterClassRetry ~= job then return end
+    local ok, more = xpcall(retry, geterrorhandler())
+    if native.rosterClassRetry == job then
+      if ok and more and not final then
+        C_Timer.After(0.75, function() run(true) end)
+      else
+        native.rosterClassRetry = nil
+      end
+    end
+  end
+  C_Timer.After(0.25, function() run(false) end)
+end
+
 -- ForeverAuras (1.4.6-dev.12, Dan; Astra's delayed-finder build and review of the hook removal):
 -- Blizzard's frames announce it themselves when they are given their units
 -- (CompactUnitFrame_SetUnit for raid-style frames, UnitFrame_SetUnit for the party frames).
@@ -3690,12 +3778,15 @@ local function AbandonProbeBuild(region, data, why)
     -- (A probe build keeps its own allocation list, RetainAllocations below;
     -- the ordinary-reserve ledger does not exist for it.)
     native.instanceQueue, instanceQueues[region] = nil, nil
+    native.rosterClassRetry = nil
+    native.unresolvedRosterClasses = nil
     native.active = false
     native.probeBuild = nil
   end
   pendingTokens[region] = nil -- (1.3.6-dev.12) a stopped build owes no token work
   activeRegions[region] = nil
   if plateObservers then plateObservers[region] = nil end
+  if statusObservers then statusObservers[region] = nil end
   if Display.CancelPlateAdds then Display.CancelPlateAdds(region) end
   -- ForeverAuras (cell chain, dev.48 review): the settings the retry builds
   -- are the display's CURRENT ones. A newer saved table already queued for
@@ -4512,6 +4603,7 @@ function ApplyDisplay(region, data)
   if native.reapplyRequests and native.reapplyRequests.epoch ~= (native.settingsEpoch or 0) then native.reapplyRequests = nil end
   native.data = data
   if activeRegions[region] and plateObservers then Display.IndexPlateObserver(region, data) end
+  if activeRegions[region] and statusObservers then IndexStatusObserver(region, data) end
   -- ForeverAuras (cell chain): measured again by the first link of this
   -- apply; this apply's refusals and records past the batch are counted
   -- afresh (every record is styled again below). The display counts as
@@ -4701,6 +4793,7 @@ function ApplyDisplay(region, data)
   native.appliedTrigger = Display.GetSavedTrigger(data)
   activeRegions[region] = true
   if plateObservers then Display.IndexPlateObserver(region, data) end
+  if statusObservers then IndexStatusObserver(region, data) end
   Private.StartProfileSystem("aura (modern) - build: finish")
   if native.probeBuild then
     local okProbe, held = FinishProbeBuild(region, data)
@@ -4794,6 +4887,7 @@ function Display.Activate(region, data)
     native.active = true
     activeRegions[region] = true
     if plateObservers then Display.IndexPlateObserver(region, data) end
+    if statusObservers then IndexStatusObserver(region, data) end
     -- ForeverAuras (cell chain, dev.41/42 reviews): a display whose chain is
     -- incomplete (a refused link or end, chainFailure) is switched on as it
     -- is (quiet, one spot) and its bounded PACED repair is asked for again
@@ -4954,6 +5048,7 @@ function Display.Modify(region, data)
   local native = region and region.blizzardAuraDisplay
   if native then native.settingsEpoch = (native.settingsEpoch or 0) + 1 end
   if activeRegions[region] and plateObservers then Display.IndexPlateObserver(region, native.data) end
+  if activeRegions[region] and statusObservers then IndexStatusObserver(region, native.data) end
   -- ForeverAuras: a member's settings change is a new attempt for a Grid
   -- whose build the client refused (SecretAuraGrid.lua, GridSettingsChanged);
   -- visibility and condition changes do not come through here.
@@ -5075,6 +5170,76 @@ local function NeedsUnitRefresh(mode, event, unit, trigger)
   return modes == nil or modes[mode] == true
 end
 
+local function RosterSizeForMember(unit)
+  local inRaid = IsInRaid()
+  local index = tonumber(unit:match(inRaid and "^raid([1-9]%d*)$" or "^party([1-9]%d*)$"))
+  if not index and (inRaid or unit ~= "player") then return end
+  local size = inRaid and GetNumGroupMembers() or GetNumSubgroupMembers()
+  if not index or index <= size then
+    return inRaid and size or size + 1
+  end
+end
+
+-- A class-filtered Smart Group on unit frames already has a roster token for
+-- every player it tracks. Service that player's existing slot directly. A
+-- change in eligibility, incomplete build or uncertain token needs normal placement.
+function Display.RefreshNamedGroupFrame(region, trigger, unit, unitFramesByToken)
+  local native = region.blizzardAuraDisplay
+  if not issecretvalue(unit) and type(unit) == "string" and not IsPreview()
+    and not native.instanceQueue and not lockedUnits[region] then
+    if RosterSizeForMember(unit) then
+      local eligible, unknown = ClassMatches(trigger, unit)
+      if not unknown then ForgetRosterClass(native, unit) end
+      local boundSlot
+      for slot, instance in ipairs(native.instances) do
+        if instance.boundUnit == unit then
+          boundSlot = slot
+          break
+        end
+      end
+      if eligible and boundSlot then
+        RefreshUnits(region, nil, unit, true, nil, unitFramesByToken, nil, boundSlot)
+        return
+      elseif not eligible and not boundSlot then
+        if unknown then Display.WaitForRosterClass(region, trigger, unit) end
+        return
+      end
+    end
+  end
+  RefreshUnits(region, nil, nil, true, nil, unitFramesByToken)
+end
+
+-- Unit-frame rows have a separate position for each player. If all seats are
+-- prepared, one newly eligible member can take a free slot without rebinding peers.
+function Display.RefreshAvailableGroupMember(region, trigger, unit)
+  local native = region.blizzardAuraDisplay
+  if not native.active or not region:IsShown() or IsPreview()
+    or not ClassFilteredGroupFrame(native.data, trigger) then return end
+  local size = RosterSizeForMember(unit)
+  if not size then ForgetRosterClass(native, unit); return end
+  local exists = UnitExists(unit)
+  if issecretvalue(exists) or not exists then return end
+  local matches, unknown = ClassMatches(trigger, unit)
+  if unknown then return end
+  if not matches then ForgetRosterClass(native, unit); return end
+
+  local slot
+  if not (native.applying or native.instanceQueue or lockedUnits[region] or pendingTokens[region] or pending[region])
+    and #native.instances >= size then
+    for index, instance in ipairs(native.instances) do
+      if instance.boundUnit == unit then slot = index; break end
+      if not slot and not instance.boundUnit then slot = index end
+    end
+  end
+  if slot then
+    RefreshUnits(region, nil, unit, true, nil, nil, nil, slot)
+  else
+    RefreshUnits(region, nil, nil, true)
+  end
+  SyncSounds(region)
+  ForgetRosterClass(native, unit)
+end
+
 -- A nameplate may be another token for a group member or their pet.
 -- Skip its update only when both membership checks give a definite no.
 local function OutsideGroupNameplate(unit)
@@ -5160,10 +5325,24 @@ statusEvents:SetScript("OnEvent", function(_, event, unit)
   end
   local everyUnit = playerStatusEvents[event] == true   -- (1.2.10) the player's death, release or return
   if not everyUnit and type(unit) ~= "string" then return end
-  for region in pairs(activeRegions) do
+  local memberAvailable = (event == "PARTY_MEMBER_ENABLE" or event == "UNIT_FLAGS" or event == "PLAYER_FLAGS_CHANGED")
+    and not issecretvalue(unit)
+  if not statusObservers then
+    statusObservers = {}
+    for region in pairs(activeRegions) do IndexStatusObserver(region, region.blizzardAuraDisplay.data) end
+  end
+  for region in pairs(statusObservers) do
     local native = region.blizzardAuraDisplay
     -- Read only: the saved trigger, without the copy GetTrigger may make.
     local trigger = Display.GetSavedTrigger(native.data)
+    if memberAvailable and native.unresolvedRosterClasses and native.unresolvedRosterClasses[unit] then
+      local ok = xpcall(Display.RefreshAvailableGroupMember, geterrorhandler(), region, trigger, unit)
+      if not ok and region.blizzardAuraDisplay == native and native.active then
+        lockedUnits[region], pendingSounds[region] = true, true
+        native.unresolvedRosterClasses = native.unresolvedRosterClasses or {}
+        native.unresolvedRosterClasses[unit] = true
+      end
+    end
     -- ForeverAuras: hidden displays skip this too (see the event dispatch).
     if trigger and (trigger.ignoreDead or trigger.ignoreDisconnected or trigger.ignoreInvisible) and region:IsShown() then
       -- ForeverAuras: a grid member draws in the grid's container, not its own.
@@ -5944,9 +6123,12 @@ events:SetScript("OnEvent", function(_, event, unit)
     end
   elseif not modes or next(modes) then
     local outsideGroupPlate
+    local plateName = event == "UNIT_NAME_UPDATE" and not issecretvalue(unit) and type(unit) == "string" and unit:match("^nameplate%d+$")
     for region in pairs(activeRegions) do
-      local trigger = Display.GetSavedTrigger(region.blizzardAuraDisplay.data)
+      local data = region.blizzardAuraDisplay.data
+      local trigger = Display.GetSavedTrigger(data)
       local mode = trigger and trigger.unit
+      local classFrameName = event == "UNIT_NAME_UPDATE" and ClassFilteredGroupFrame(data, trigger)
       -- ForeverAuras: a hidden display (unloaded, or prepared ahead of its
       -- first load, PrewarmRegions) does no unit work on events; its OnShow
       -- refreshes its units and sounds when it is shown again (rc.50 review:
@@ -5968,6 +6150,8 @@ events:SetScript("OnEvent", function(_, event, unit)
         -- Rebuilt below; refreshing it first would be wasted.
         -- ForeverAuras 1.2.1 (Dan's stale target countdown, Astra's trace): said under /fa cells debug
         if event == "PLAYER_TARGET_CHANGED" and mode == "target" and Display.BuildReporting and Display.BuildReporting() then CombatBuildReport(("%s: target changed, a rebuild is pending (no refresh now)"):format(tostring(region.id))) end
+      elseif classFrameName then
+        if not plateName then Display.RefreshNamedGroupFrame(region, trigger, unit, unitFramesByToken) end
       elseif event == "UNIT_NAME_UPDATE" and groupModes[mode]
         and not (trigger.useUnitNames or trigger.useUnitClass or trigger.useUnitRoles or trigger.ignoreSelf) then
         -- Share this answer only within this event. A reused plate token may
@@ -5984,7 +6168,7 @@ events:SetScript("OnEvent", function(_, event, unit)
           RefreshUnits(region, nil, nil, true, nil, unitFramesByToken, rosterRead)
         end
       end
-      if not region:IsShown() then
+      if (classFrameName and plateName) or not region:IsShown() then
         -- As above.
       elseif trigger and (event == "GROUP_ROSTER_UPDATE" or event == "PLAYER_ROLES_ASSIGNED"
         or (event == "UNIT_NAME_UPDATE" and (trigger.useUnitNames or trigger.useUnitClass))) and unitEvents.GROUP_ROSTER_UPDATE[mode] then

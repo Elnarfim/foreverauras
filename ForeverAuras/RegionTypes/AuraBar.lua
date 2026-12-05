@@ -343,6 +343,10 @@ local flipPointY = {
   BOTTOMRIGHT = "TOPRIGHT"
 }
 
+local function OverlayStartPoint(flip, point)
+  return flip and flip[point] or point
+end
+
 local extraTextureWrapMode = "REPEAT";
 
 -- ForeverAuras (1.4.6-dev.22): the spark's alpha curves (UpdateSecretSpark), made on first use.
@@ -612,19 +616,18 @@ local barPrototype = {
 
           abar:ClearAllPoints();
           local flipStart = fromMax and (self.horizontal and flipPointX or flipPointY) or nil
-          local function StartPoint(point) return flipStart and flipStart[point] or point end
           if (self.orientation == "HORIZONTAL" and not effectiveReverseFill) or (self.orientation == "HORIZONTAL_INVERSE" and not effectiveReverseFill) then
-            abar:SetPoint("TOPLEFT", abar.offsetBar1:GetStatusBarTexture(), StartPoint("TOPRIGHT"));
+            abar:SetPoint("TOPLEFT", abar.offsetBar1:GetStatusBarTexture(), OverlayStartPoint(flipStart, "TOPRIGHT"));
             abar:SetPoint("BOTTOMRIGHT", abar.offsetBar2:GetStatusBarTexture(), "BOTTOMRIGHT");
           elseif (self.orientation == "HORIZONTAL_INVERSE" and effectiveReverseFill) or (self.orientation == "HORIZONTAL" and effectiveReverseFill) then
             abar:SetPoint("TOPLEFT", abar.offsetBar2:GetStatusBarTexture(), "TOPLEFT");
-            abar:SetPoint("BOTTOMRIGHT", abar.offsetBar1:GetStatusBarTexture(), StartPoint("BOTTOMLEFT"));
+            abar:SetPoint("BOTTOMRIGHT", abar.offsetBar1:GetStatusBarTexture(), OverlayStartPoint(flipStart, "BOTTOMLEFT"));
           elseif (self.orientation == "VERTICAL" and effectiveReverseFill) or (self.orientation == "VERTICAL_INVERSE" and effectiveReverseFill) then
-            abar:SetPoint("TOPLEFT", abar.offsetBar1:GetStatusBarTexture(), StartPoint("BOTTOMLEFT"));
+            abar:SetPoint("TOPLEFT", abar.offsetBar1:GetStatusBarTexture(), OverlayStartPoint(flipStart, "BOTTOMLEFT"));
             abar:SetPoint("BOTTOMRIGHT", abar.offsetBar2:GetStatusBarTexture(), "BOTTOMRIGHT");
           elseif (self.orientation == "VERTICAL_INVERSE" and not effectiveReverseFill) or (self.orientation == "VERTICAL" and not effectiveReverseFill) then
             abar:SetPoint("TOPLEFT", abar.offsetBar2:GetStatusBarTexture(), "TOPLEFT");
-            abar:SetPoint("BOTTOMRIGHT", abar.offsetBar1:GetStatusBarTexture(), StartPoint("TOPRIGHT"));
+            abar:SetPoint("BOTTOMRIGHT", abar.offsetBar1:GetStatusBarTexture(), OverlayStartPoint(flipStart, "TOPRIGHT"));
           end
 
           abar.offsetBar1:SetReverseFill(fromMax and not effectiveReverseFill or (not fromMax and effectiveReverseFill));

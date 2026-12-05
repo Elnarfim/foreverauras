@@ -1,5 +1,18 @@
 # Changelog
 ## VERSIONS
+## 1.4.33
+- Found original WeakAuras memory leaks, and improved them
+- Wand users: spell cooldown icons no longer redo their timers on nearly every update
+- Buff displays that ignore dead, offline or out-of-range players no longer make every other display react to health changes
+- Item count displays only look up their icon and name when they have something to show
+- Spell cooldown tracking makes fewer checks during the global cooldown
+- Custom events sent between auras use less memory
+
+## 1.4.31
+- Smoother gameplay in battlegrounds and large groups
+- Less stutter when players join or leave your group
+- Less stutter when leaving combat
+
 ## 1.4.28
 - The background search for unit frames does less work between frames.
 

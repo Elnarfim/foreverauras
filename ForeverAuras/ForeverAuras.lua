@@ -239,6 +239,7 @@ function Private.PrintHelp()
   print("/wa phitch [ms] - Toggle hitch capture: report every frame slower than ms (default 30) with the systems and auras that ran in it")
   print(L["/wa phitch login [ms] [seconds] - Run the hitch capture through the next reload and login, then print the load time and profile"])
   print(L["/wa repair - Repair tool"])
+  print("/fa cdtest <spell ID> <seconds> - Preview a spell cooldown. Use /fa cdtest off to stop.")
   print(L["/wa trackprint - Toggle the display of a hyperlink in the chat frame when an aura prints a message."])
 end
 
@@ -437,6 +438,28 @@ function SlashCmdList.WeakAuras(input)
     -- independent-carriers state of a Modern Aura Group (SecretAuraFlow.lua).
     local id = input:match("^%s*%S+%s+(.-)%s*$")
     if Private.BlizzardAuraDisplay.PrintCarriers then Private.BlizzardAuraDisplay.PrintCarriers(id) end
+  elseif msg == "cdtest" then
+    if not WeakAuras.IsLoginFinished() then
+      prettyPrint("Try again once your auras have finished loading.")
+    elseif #args == 1 and args[1] == "off" then
+      if Private.ClearTestSpellCooldown() then
+        prettyPrint("Cooldown test off. Auras use the real cooldown again.")
+      else
+        prettyPrint("No cooldown test is running.")
+      end
+    else
+      local id = args[1] and args[1]:match("^%d+$") and tonumber(args[1])
+      local seconds = args[2] and args[2]:match("^%d*%.?%d+$") and tonumber(args[2])
+      if #args ~= 2 or not id or not seconds or seconds <= 0 or seconds == math.huge then
+        prettyPrint("Use /fa cdtest <spell ID> <seconds>, for example /fa cdtest 8177 15.")
+      elseif id < 1 or id >= 2^31 or not C_Spell.DoesSpellExist(id) then
+        prettyPrint("Enter a spell ID that exists in this game.")
+      elseif Private.StartTestSpellCooldown(id, seconds) then
+        prettyPrint(("Testing a %s-second cooldown for spell %d. Use /fa cdtest off to stop."):format(seconds, id))
+      else
+        prettyPrint("Couldn't start that cooldown test. Your cooldowns are unchanged.")
+      end
+    end
   elseif msg == "know" then
     Private.TestKnownSpell(table.concat(args, " "))
   elseif msg == "spec" then
@@ -2730,9 +2753,10 @@ do
 end
 
 function Private.RegisterLoadEvents()
-  loadFrame:SetScript("OnEvent", function(frame, ...)
+  loadFrame:SetScript("OnEvent", function(frame, event, ...)
+    if event == "PLAYER_SPECIALIZATION_CHANGED" and Private.SpecializationEventUnit(...) == "other" then return end
     Private.StartProfileSystem("load");
-    Private.ScanForLoads(nil, ...)
+    Private.ScanForLoads(nil, event, ...)
     Private.StopProfileSystem("load");
   end);
 

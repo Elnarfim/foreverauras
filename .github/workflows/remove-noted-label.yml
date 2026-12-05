@@ -3,10 +3,15 @@ name: Remove Noted label when closed
 on:
   issues:
     types: [closed]
-  # Not "pull_request": pull requests from forks only get a read-only token there.
-  # This is safe because the workflow never checks out the pull request's code.
-  pull_request_target:
+  # Not "pull_request_target": GitHub blocks it on public repositories by default.
+  pull_request:
     types: [closed]
+  # Daily cleanup for what the triggers above miss: pull requests from forks
+  # (their token is read-only) and issues the stale bot closes (actions taken
+  # with the built-in token start no other workflows).
+  schedule:
+    - cron: "30 0 * * *"
+  workflow_dispatch:
 
 permissions:
   issues: write
@@ -15,11 +20,23 @@ permissions:
 jobs:
   remove-noted:
     runs-on: ubuntu-latest
-    if: contains(github.event.issue.labels.*.name, 'Noted') || contains(github.event.pull_request.labels.*.name, 'Noted')
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      contains(github.event.issue.labels.*.name, 'Noted') ||
+      (contains(github.event.pull_request.labels.*.name, 'Noted') &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: Remove the Noted label
+        if: github.event_name == 'issues' || github.event_name == 'pull_request'
         run: gh api --method DELETE "repos/$GH_REPO/issues/$NUMBER/labels/Noted"
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+      - name: Remove it from anything closed that still has it
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          for n in $(gh api -X GET search/issues -f q="repo:$GH_REPO label:Noted is:closed" -f per_page=100 --jq '.items[].number'); do
+            gh api --method DELETE "repos/$GH_REPO/issues/$n/labels/Noted"
+          done

@@ -120,7 +120,14 @@ local ReadSpellBase, FillSpellCooldownData
 
 -- Returns the data table for the spell and variant; it belongs to this cache
 -- and is refilled on a later frame, so callers that keep it pass `into`.
-function Private.GetSpellCooldownData(spellID, track, showGCD, showLossOfControl, into)
+function Private.GetSpellCooldownData(spellID, track, showGCD, showLossOfControl, into, realOnly)
+  local test = Private.testSpellCooldown
+  if test and test.id == spellID and track ~= "charges" and not realOnly then
+    if not into then return test.data end
+    wipe(into)
+    for key, value in pairs(test.data) do into[key] = value end
+    return into
+  end
   BeginCacheFrame()
   local variant = (track == "charges" and 1 or track == "cooldown" and 2 or 0) + (showGCD and 4 or 0) + (showLossOfControl and 8 or 0)
   local bySpell = cooldownCache[spellID]
@@ -334,7 +341,7 @@ Private.ExecEnv.spellCooldownTriggerScratch = {}
 local customStateScratch = {}
 function WeakAuras.SetSpellCooldownState(state, spellID, showGCD, showGCDText)
   local cooldown = Private.GetSpellCooldownData(spellID, nil, showGCD, nil, customStateScratch)
-  local hideGCDText = not showGCDText
+  local hideGCDText = not showGCDText and not (cooldown and cooldown.testCooldown)
   state.changed = true
   state.progressType = "durationObject"
   state.expirationTime, state.duration, state.modRate = nil, nil, nil

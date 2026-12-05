@@ -155,12 +155,36 @@ end
 -- condition (UNIT_FLAGS scans run throughout combat: 46 ms and 17 MB per
 -- scan on a full UI). The answer is kept until talents can have changed.
 local specCache = {valid = false, value = nil}
+
+local function PublicUnitResult(query, ...)
+  local ok, value = pcall(query, ...)
+  if ok and not (issecretvalue and issecretvalue(value)) and type(value) == "boolean" then
+    return value
+  end
+end
+
+-- A raid slot can be the player. A missing slot or a restricted comparison
+-- leaves the event ambiguous, so player-only handlers still refresh.
+function Private.SpecializationEventUnit(unit)
+  if (issecretvalue and issecretvalue(unit)) or type(unit) ~= "string" then return "unknown" end
+  if unit == "player" then return "player" end
+  local same = PublicUnitResult(UnitIsUnit, unit, "player")
+  if same then return "player" end
+  if same == false and PublicUnitResult(UnitExists, unit) and PublicUnitResult(UnitExists, "player") then
+    return "other"
+  end
+  return "unknown"
+end
+
 local specEvents = CreateFrame("Frame")
 for _, event in ipairs({"SPELLS_CHANGED", "PLAYER_TALENT_UPDATE", "CHARACTER_POINTS_CHANGED", "PLAYER_ENTERING_WORLD",
   "TRAIT_CONFIG_UPDATED", "ACTIVE_COMBAT_CONFIG_CHANGED", "PLAYER_SPECIALIZATION_CHANGED", "PLAYER_REGEN_ENABLED"}) do
   pcall(specEvents.RegisterEvent, specEvents, event)
 end
-specEvents:SetScript("OnEvent", function() specCache.valid = false end)
+specEvents:SetScript("OnEvent", function(_, event, unit)
+  if event == "PLAYER_SPECIALIZATION_CHANGED" and Private.SpecializationEventUnit(unit) == "other" then return end
+  specCache.valid = false
+end)
 
 local function ComputeSpecialization()
   local _, class = UnitClass("player")
@@ -240,12 +264,16 @@ function Private.SetTestSpecialization(name)
   end
   if name == "off" then
     ApplySpecTest(nil, false)
-    print("Spec and spell tests off. Auras use your real specialization and spells.")
+    if Private.ClearTestSpellCooldown and Private.ClearTestSpellCooldown() then
+      print("Spec, spell and cooldown tests off.")
+    else
+      print("Spec and spell tests off. Auras use your real specialization and spells.")
+    end
     return
   end
   if name == "knowall off" then
     ApplySpecTest(testSpec, false, manualSpells)
-    print("Tree spell test off." .. (manualSpells and " Your /fa know spells are still set." or ""))
+    print("Class spell and talent test off." .. (manualSpells and " Your /fa know spells are still set." or ""))
     return
   end
   if name == "knowall" then
@@ -253,7 +281,7 @@ function Private.SetTestSpecialization(name)
     if not key then
       print("Choose a tree first with /fa spec <name>, then use /fa spec knowall.")
     elseif ApplySpecTest(key, true, manualSpells) then
-      print(("Testing %s with its spells and talents learned for aura checks. Use /fa spec off or /reload to end the test."):format(byKey[key][3]))
+      print(("Testing %s with regular class spells and this tree's talents. Use /fa spec off or /reload to end the test."):format(byKey[key][3]))
     else
       print("There is no spell list for that tree.")
     end
@@ -273,7 +301,7 @@ function Private.SetTestSpecialization(name)
       if not ApplySpecTest(entry[1], knowAll, manualSpells) then
         print("There is no spell list for that tree. Use /fa spec knowall off first.")
       elseif knowAll then
-        print(("Testing %s and its spells for aura checks until /fa spec off or /reload."):format(entry[3]))
+        print(("Testing %s with regular class spells and this tree's talents until /fa spec off or /reload."):format(entry[3]))
       else
         print(("Testing %s for aura loading until /fa spec off or /reload."):format(entry[3]))
       end
@@ -303,7 +331,7 @@ function Private.TestKnownSpell(input)
   local knowAll = Private.ExecEnv.testSpecTalents ~= nil
   if input == "off" then
     ApplySpecTest(testSpec, knowAll, nil)
-    print("Cleared the spells added with /fa know." .. (knowAll and " The tree spell test is still on." or ""))
+    print("Cleared the spells added with /fa know." .. (knowAll and " The class spell and talent test is still on." or ""))
     return
   end
   local id = input:match("^%d+$") and tonumber(input)
@@ -361,7 +389,7 @@ function Private.PrintSpecialization()
     if Private.ExecEnv.testSpecTalents then
       print("Spell and talent checks are also in test mode. Use /fa spec knowall off to test the tree alone.")
     else
-      print("Use /fa spec knowall to also test the tree's spells and talents.")
+      print("Use /fa spec knowall to include regular class spells and this tree's talents.")
     end
   else
     print("To test a different specialization for aura loading, use /fa spec <name>.")
