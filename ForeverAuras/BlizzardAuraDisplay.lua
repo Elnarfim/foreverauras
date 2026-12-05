@@ -303,6 +303,7 @@ local pendingTokens = setmetatable({}, {__mode = "k"})
 local pendingSounds = {}
 local activeRegions = {}
 local plateObservers
+local statusObservers
 -- ForeverAuras: the active Modern displays, for the Missing veil across
 -- loading screens (SecretAuraSingle.lua, Display.SettleMissing).
 function Display.ActiveRegions() return pairs(activeRegions) end
@@ -445,6 +446,22 @@ function Display.IndexPlateObserver(region, data)
     end
   end
   plateObservers[region] = relevant and true or nil
+end
+
+-- A later progress-source switch can make any saved Modern trigger active.
+-- Group class filters also use status events to finish binding late arrivals.
+local function IndexStatusObserver(region, data)
+  if data and type(data.triggers) == "table" then
+    for _, entry in pairs(data.triggers) do
+      local trigger = type(entry) == "table" and entry.trigger
+      if type(trigger) == "table" and trigger.type == "secretAura" and (trigger.ignoreDead or trigger.ignoreDisconnected
+        or trigger.ignoreInvisible or (trigger.unit == "group" and trigger.useUnitClass)) then
+        statusObservers[region] = true
+        return
+      end
+    end
+  end
+  statusObservers[region] = nil
 end
 
 local function IsNameplateFilter(key)
@@ -1807,6 +1824,7 @@ function Display.Release(region)
     end
     activeRegions[region] = nil
     if plateObservers then plateObservers[region] = nil end
+    if statusObservers then statusObservers[region] = nil end
     if Display.CancelPlateAdds then Display.CancelPlateAdds(region) end
     SyncSounds(region)
     -- The next display in a Modern Aura Group starts where this one did.
@@ -3768,6 +3786,7 @@ local function AbandonProbeBuild(region, data, why)
   pendingTokens[region] = nil -- (1.3.6-dev.12) a stopped build owes no token work
   activeRegions[region] = nil
   if plateObservers then plateObservers[region] = nil end
+  if statusObservers then statusObservers[region] = nil end
   if Display.CancelPlateAdds then Display.CancelPlateAdds(region) end
   -- ForeverAuras (cell chain, dev.48 review): the settings the retry builds
   -- are the display's CURRENT ones. A newer saved table already queued for
@@ -4584,6 +4603,7 @@ function ApplyDisplay(region, data)
   if native.reapplyRequests and native.reapplyRequests.epoch ~= (native.settingsEpoch or 0) then native.reapplyRequests = nil end
   native.data = data
   if activeRegions[region] and plateObservers then Display.IndexPlateObserver(region, data) end
+  if activeRegions[region] and statusObservers then IndexStatusObserver(region, data) end
   -- ForeverAuras (cell chain): measured again by the first link of this
   -- apply; this apply's refusals and records past the batch are counted
   -- afresh (every record is styled again below). The display counts as
@@ -4773,6 +4793,7 @@ function ApplyDisplay(region, data)
   native.appliedTrigger = Display.GetSavedTrigger(data)
   activeRegions[region] = true
   if plateObservers then Display.IndexPlateObserver(region, data) end
+  if statusObservers then IndexStatusObserver(region, data) end
   Private.StartProfileSystem("aura (modern) - build: finish")
   if native.probeBuild then
     local okProbe, held = FinishProbeBuild(region, data)
@@ -4866,6 +4887,7 @@ function Display.Activate(region, data)
     native.active = true
     activeRegions[region] = true
     if plateObservers then Display.IndexPlateObserver(region, data) end
+    if statusObservers then IndexStatusObserver(region, data) end
     -- ForeverAuras (cell chain, dev.41/42 reviews): a display whose chain is
     -- incomplete (a refused link or end, chainFailure) is switched on as it
     -- is (quiet, one spot) and its bounded PACED repair is asked for again
@@ -5026,6 +5048,7 @@ function Display.Modify(region, data)
   local native = region and region.blizzardAuraDisplay
   if native then native.settingsEpoch = (native.settingsEpoch or 0) + 1 end
   if activeRegions[region] and plateObservers then Display.IndexPlateObserver(region, native.data) end
+  if activeRegions[region] and statusObservers then IndexStatusObserver(region, native.data) end
   -- ForeverAuras: a member's settings change is a new attempt for a Grid
   -- whose build the client refused (SecretAuraGrid.lua, GridSettingsChanged);
   -- visibility and condition changes do not come through here.
@@ -5304,7 +5327,11 @@ statusEvents:SetScript("OnEvent", function(_, event, unit)
   if not everyUnit and type(unit) ~= "string" then return end
   local memberAvailable = (event == "PARTY_MEMBER_ENABLE" or event == "UNIT_FLAGS" or event == "PLAYER_FLAGS_CHANGED")
     and not issecretvalue(unit)
-  for region in pairs(activeRegions) do
+  if not statusObservers then
+    statusObservers = {}
+    for region in pairs(activeRegions) do IndexStatusObserver(region, region.blizzardAuraDisplay.data) end
+  end
+  for region in pairs(statusObservers) do
     local native = region.blizzardAuraDisplay
     -- Read only: the saved trigger, without the copy GetTrigger may make.
     local trigger = Display.GetSavedTrigger(native.data)

@@ -9,3 +9,7 @@ https://creativecommons.org/licenses/by/4.0/
 Modified for ForeverAuras: retain beta spell IDs only; group by class and
 spell name, keeping named variants separate; omit tooltip text and other data.
 No endorsement by the source author or Blizzard is implied.
+
+The class spell lists for specialization testing also use the 2026-11-27
+snapshot from the same source under the same license. ForeverAuras matches
+its trainer and talent records to the Forever client and stores the spell IDs.

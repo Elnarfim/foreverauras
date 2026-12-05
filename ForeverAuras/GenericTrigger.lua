@@ -448,6 +448,10 @@ function ConstructFunction(prototype, trigger)
     table.insert("print('ret: true');\n")
   end
 
+  if prototype.initOnMatch then
+    table.insert(ret, prototype.initOnMatch)
+  end
+
   if (prototype.statesParameter == "all") then
     table.insert(ret, "  state[cloneId] = state[cloneId] or {}\n")
     table.insert(ret, "  state = state[cloneId]\n")
@@ -902,8 +906,8 @@ scannerFrame:Hide()
 scannerFrame:SetScript("OnUpdate", function(self)
   local todo = self.queue
   self.queue = {}
-  for _, event in ipairs(todo) do
-    event.func(unpack(event.args))
+  for index = 1, #todo, 2 do
+    todo[index](unpack(todo[index + 1]))
   end
   -- there's a chance that a joker dispatched an event in in trigger code,
   -- so the queue might already be populated
@@ -914,8 +918,11 @@ scannerFrame:SetScript("OnUpdate", function(self)
 end)
 
 function scannerFrame:Queue(func, ...)
-  tinsert(self.queue, {func = func, args = {...}})
-  self:Show()
+  -- Keep the callback beside its arguments; nested sends go into the next batch.
+  local index = #self.queue + 1
+  self.queue[index] = func
+  self.queue[index + 1] = {...}
+  if index == 1 then self:Show() end
 end
 
 function Private.ScanEventsByID(event, id, ...)
@@ -2418,7 +2425,8 @@ do
     local changed = false
     local nowReady = false
     if restricted then
-      local isReady = WeakAuras.IsSpellReady(id)
+      local cooldown = Private.GetSpellCooldownData(id, "cooldown", nil, nil, nil, true)
+      local isReady = cooldown and cooldown.ready
       changed = self.readyState[id] ~= isReady
       self.readyState[id] = isReady
       return changed, isReady
@@ -2564,9 +2572,14 @@ do
     SpellDetails.quietSecretCheck = true
     for id in pairs(secretPolled) do
       if SpellDetails.data[id] then
-        local info = C_Spell.GetSpellCooldown(id)
-        local active = info and info.isActive
-        if not info or issecretvalue(active) or active ~= true or Private.GetSpellCooldownGCDFlag(id) == true then
+        -- A known GCD already requires the full check, regardless of the live active flag.
+        local needsCheck = Private.GetSpellCooldownGCDFlag(id) == true
+        if not needsCheck then
+          local info = C_Spell.GetSpellCooldown(id)
+          local active = info and info.isActive
+          needsCheck = not info or issecretvalue(active) or active ~= true
+        end
+        if needsCheck then
           SpellDetails:CheckSpellCooldown(id)
         end
       else
@@ -2731,7 +2744,7 @@ do
 
                 -- We only send events for the userSpellId, since only those get remapped
                 Private.ScanEventsByID("SPELL_COOLDOWN_CHANGED", userSpellId, newEffectiveSpellId)
-                if nowReady then
+                if nowReady and not (Private.testSpellCooldown and Private.testSpellCooldown.id == newEffectiveSpellId) then
                   Private.ScanEventsByID("SPELL_COOLDOWN_READY", userSpellId, newEffectiveSpellId)
                 end
                 if chargesChanged ~= 0 then
@@ -2810,7 +2823,8 @@ do
     CheckSpellCooldown = function(self, effectiveSpellId, runeDuration)
       if C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId) then
         local detail = self.data[effectiveSpellId]
-        local cooldown = Private.GetSpellCooldownData(effectiveSpellId, "cooldown")
+        -- Real readiness keeps advancing even when the displayed timer is a test.
+        local cooldown = Private.GetSpellCooldownData(effectiveSpellId, "cooldown", nil, nil, nil, true)
         if not detail then return end
         if not cooldown then
           if not detail.cooldownDataMissing and not WeakAuras.IsPaused() then
@@ -3031,6 +3045,9 @@ do
     end,
 
     SendEventsForSpell = function(self, effectiveSpellId, event, ...)
+      if event == "SPELL_COOLDOWN_READY" and Private.testSpellCooldown and Private.testSpellCooldown.id == effectiveSpellId then
+        return
+      end
       local timing = Private.cooldownHitchTiming
       local started, accounted
       if timing then started, accounted = timing.Begin() end
@@ -3054,7 +3071,7 @@ do
     GetSpellCharges = function(self, effectiveSpellId, ignoreSpellKnown)
       if C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId) then
         if not ignoreSpellKnown and not WeakAuras.IsSpellKnownIncludingPet(effectiveSpellId) then return end
-        local cooldown = Private.GetSpellCooldownData(effectiveSpellId)
+        local cooldown = Private.GetSpellCooldownData(effectiveSpellId, nil, nil, nil, nil, true)
         if cooldown then return cooldown.charges, cooldown.maxCharges, cooldown.count end
         return
       end
@@ -3070,6 +3087,10 @@ do
     end,
 
     GetSpellCooldown = function(self, effectiveSpellId, ignoreRuneCD, showgcd, ignoreSpellKnown, track)
+      local test = Private.testSpellCooldown
+      if test and test.id == effectiveSpellId and track ~= "charges" then
+        return test.start, test.seconds, false, nil, 1, false, true
+      end
       if C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId) then return end
       if (not (self.data[effectiveSpellId] and self.data[effectiveSpellId].known) and not ignoreSpellKnown) then
         return;
@@ -3119,6 +3140,88 @@ do
   }
   SpellDetails.cdHandlers = {SpellDetails.spellCds, SpellDetails.spellCdsRune, SpellDetails.spellCdsOnlyCooldown,
     SpellDetails.spellCdsOnlyCooldownRune, SpellDetails.spellCdsCharges}
+
+  local function NotifyTestCooldown(id, event)
+    SpellDetails:SendEventsForSpell(id, event, id)
+  end
+
+  local function SyncRealCooldown(id)
+    Private.InvalidateSpellCooldownCache()
+    -- Settle a watched real spell while its ready notification is still masked.
+    -- This also restores numeric histories if the game and test ended together.
+    if SpellDetails.data[id] then
+      SpellDetails:CheckSpellCooldown(id, GetRuneDuration())
+    end
+  end
+
+  local function ReadyAfterTest(id)
+    -- Custom listeners need not watch the ID. An uncached read also avoids
+    -- keeping a cache entry for every spell someone tries at the command line.
+    local info = C_Spell.GetSpellCooldown(id)
+    if info then
+      if issecretvalue(info.isEnabled) or info.isEnabled ~= true then return false end
+      if not issecretvalue(info.isActive) and info.isActive == false then return true end
+    elseif WeakAuras.IsSpellKnownIncludingPet(id) then
+      return false
+    end
+    local duration = C_Spell.GetSpellCooldownDuration(id, true)
+    if not duration then return info == nil end
+    local empty = duration:IsZero()
+    return not issecretvalue(empty) and empty == true
+  end
+
+  local function EndTestCooldown(test, expired)
+    if Private.testSpellCooldown ~= test then return end
+    if not expired then test.timer:Cancel() end
+    SyncRealCooldown(test.id)
+    if Private.testSpellCooldown ~= test then return end
+    Private.testSpellCooldown = nil
+    if expired then
+      print(("Cooldown test ended for spell %d."):format(test.id))
+      if ReadyAfterTest(test.id) then NotifyTestCooldown(test.id, "SPELL_COOLDOWN_READY") end
+    end
+    NotifyTestCooldown(test.id, "SPELL_COOLDOWN_CHANGED")
+    Private.ScanEvents("FA_CDM_SPELL_COOLDOWN_TEST", test.id)
+  end
+
+  function Private.StartTestSpellCooldown(id, seconds)
+    local start = GetTime()
+    if not (C_DurationUtil and C_DurationUtil.CreateDuration) then return false end
+    local ok, duration = pcall(C_DurationUtil.CreateDuration)
+    if not ok or not duration or not pcall(duration.SetTimeFromStart, duration, start, seconds, 1) then return false end
+    local test = {id = id, start = start, seconds = seconds, data = {
+      testCooldown = true, cooldown = duration, duration = duration, textDuration = duration,
+      conditionDuration = duration, conditionOnCooldown = true, onCooldown = true,
+      ready = false, paused = false, gcdOnly = false,
+    }}
+    local scheduled, handle = pcall(C_Timer.NewTimer, seconds, function() EndTestCooldown(test, true) end)
+    if not scheduled or not handle then return false end
+    test.timer = handle
+    local previous = Private.testSpellCooldown
+    if previous then
+      if previous.id ~= id then SyncRealCooldown(previous.id) end
+      if Private.testSpellCooldown ~= previous then
+        handle:Cancel()
+        return false
+      end
+      previous.timer:Cancel()
+    end
+    Private.testSpellCooldown = test
+    if previous and previous.id ~= id then NotifyTestCooldown(previous.id, "SPELL_COOLDOWN_CHANGED") end
+    if Private.testSpellCooldown == test then
+      NotifyTestCooldown(id, "SPELL_COOLDOWN_CHANGED")
+      Private.ScanEvents("FA_CDM_SPELL_COOLDOWN_TEST", id, previous and previous.id)
+    end
+    return true
+  end
+
+  function Private.ClearTestSpellCooldown()
+    local test = Private.testSpellCooldown
+    if not test then return false end
+    EndTestCooldown(test, false)
+    return true
+  end
+
   function SpellDetails:CheckSecretCooldownsOnGCD(except)
     for id in pairs(secretPolled) do
       if id ~= except and self.data[id] and Private.GetSpellCooldownGCDFlag(id) == true then
@@ -3797,6 +3900,7 @@ do
   end
 
   function WeakAuras.IsSpellReadyFromDuration(id)
+    if Private.testSpellCooldown and Private.testSpellCooldown.id == id then return false end
     local durationObj = C_Spell.GetSpellCooldownDuration(id, true)
     if not durationObj then
       return nil
