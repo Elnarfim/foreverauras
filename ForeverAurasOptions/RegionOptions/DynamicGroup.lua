@@ -669,7 +669,9 @@ end
 local function modifyThumbnail(parent, frame, data)
   function frame:SetIcon(path)
     if not frame.icon then
-      local icon = frame:CreateTexture(nil, "OVERLAY")
+      -- FA: one level above the border, the same as a plain group (see Group.lua), so a group
+      -- icon always covers the border instead of sometimes sitting under it.
+      local icon = frame:CreateTexture(nil, "OVERLAY", nil, 1)
       icon:SetAllPoints(frame)
       frame.icon = icon
     end

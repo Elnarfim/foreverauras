@@ -49,6 +49,11 @@ local function TargetDebuffTrigger(data)
   end
 end
 
+local function BuffTriggerIndex(region)
+  if region.cdmBuffTriggerIndex == nil then return TargetDebuffTrigger(region.cdmProgressData) end
+  return region.cdmBuffTriggerIndex
+end
+
 -- In combat the viewer's unit and aura are secret, so NativeSource has no
 -- render source and the trigger cannot tell whether its debuff is up (its
 -- state is inactive with the Aura Active show mode, so the display may be
@@ -478,8 +483,7 @@ end
 -- The filters of the display's CDM Buff trigger that are drawn natively:
 -- {remaining = window, elapsed = window, stacks = {kind, n}}, or nil when
 -- none is set. (Total Duration stays a readable-only filter.)
-local function RemainingFilterWindow(data)
-  local index = TargetDebuffTrigger(data)
+local function RemainingFilterWindow(data, index)
   local entry = index and data.triggers[index]
   local trigger = entry and entry.trigger
   if not trigger then return end
@@ -937,12 +941,15 @@ function Display.Modify(region, data)
   if region.nativeShowGate and Private.SetRegionNativeShow then Private.SetRegionNativeShow(region, nil) end
   ApplyElementGates(region, nil, false)
   region.cdmProgressData = data
+  -- Trigger order changes when the display is configured. Reuse its buff trigger
+  -- index for progress and countdown text while the display is running.
+  region.cdmBuffTriggerIndex = TargetDebuffTrigger(data) or false
   region.cdmTextFallbackState, region.cdmTextFallbackIDs = nil, nil
   region.cdmNativeProgress = nil
   region.cdmInactiveDesaturate = region.regionType == "icon" and InactiveDesaturateTrigger(data) or nil
   region.cdmAuraLooks = region.regionType == "icon" and AuraActiveLooks(data) or nil
   region.cdmGlowGates = RemainingGlowGates(data)
-  region.cdmRemainingWindow = RemainingFilterWindow(data)
+  region.cdmRemainingWindow = RemainingFilterWindow(data, region.cdmBuffTriggerIndex)
   region.cdmProcGlow = nil
   if not region.cdmGlowGates and not region.cdmRemainingWindow and region.cdmAuraLooks then
     local index, _, cooldownRule = SecondaryProcGlow(data, region.cdmAuraLooks)
@@ -1189,13 +1196,13 @@ function Display.Update(region)
     -- and stacks are secret still needs the slot: its filters and gates are
     -- drawn natively (cdmNativeRemaining).
     local allowActive = source ~= nil and source.auraActive == true and (source.cdmNativeRemaining == true or (source.durationObject == nil and source.duration == nil))
-    unit, filter, ids, fallbackState = TargetDebuffFallback(region, TargetDebuffTrigger(data), allowActive)
+    unit, filter, ids, fallbackState = TargetDebuffFallback(region, BuffTriggerIndex(region), allowActive)
   end
   region.cdmTextFallbackState, region.cdmTextFallbackIDs = nil, nil
   if fallbackState and source == fallbackState and source.show and source.auraActive == true
       and source.progressType == "static"
       and unit == "target" and filter == "HARMFUL|PLAYER" then
-    local entry = data.triggers[source.triggernum or TargetDebuffTrigger(data)]
+    local entry = data.triggers[source.triggernum or BuffTriggerIndex(region)]
     local trigger = entry and entry.trigger
     if trigger and not trigger.cdmUseExactIDs and (not trigger.cdmUseNames or #(trigger.cdmNames or {}) == 1) then
       local label = source.cdmCountdownSource
@@ -1423,7 +1430,7 @@ function Display.UpdateText(parent, sub, config, kind, explicitTrigger)
   end
   if not unit and nativeKind and (explicitTrigger or not parent.cdmProcGlow or kind == "bp" or kind == "bs") then
     local fallbackState
-    unit, filter, ids, fallbackState = TargetDebuffFallback(parent, explicitTrigger or TargetDebuffTrigger(parent.cdmProgressData))
+    unit, filter, ids, fallbackState = TargetDebuffFallback(parent, explicitTrigger or BuffTriggerIndex(parent))
     if unit then state = fallbackState end
   end
   -- The options window's sample is formatted by the text element itself.

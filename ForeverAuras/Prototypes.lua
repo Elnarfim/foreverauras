@@ -4619,14 +4619,15 @@ Private.event_prototypes = {
         local track = %q
         local effectiveSpellId = Private.ExecEnv.GetEffectiveSpellId(spellname, useExact, followoverride)
         local name, _, icon = Private.ExecEnv.GetSpellInfo(effectiveSpellId)
-        local cooldownData = Private.ExecEnv.GetSpellCooldownData(effectiveSpellId, track, showgcd, showlossofcontrol, Private.ExecEnv.spellCooldownTriggerScratch)
+        local cooldownData, freshGeneration = Private.ExecEnv.GetSpellCooldownData(effectiveSpellId, track, showgcd, showlossofcontrol, Private.ExecEnv.spellCooldownTriggerScratch, nil, showgcd)
         local testCooldown = cooldownData and cooldownData.testCooldown
         local restricted = not testCooldown and C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId)
         local spellKnown = testCooldown or ignoreSpellKnown or WeakAuras.IsSpellKnownIncludingPet(effectiveSpellId)
         local startTime, duration, gcdCooldown, readyTime, modRate, paused
         local charges, maxCharges, spellCount, chargeGainTime, chargeLostTime
         if not restricted then
-          startTime, duration, gcdCooldown, readyTime, modRate, paused = WeakAuras.GetSpellCooldown(effectiveSpellId, ignoreRuneCD, showgcd, ignoreSpellKnown, track)
+          local marker = freshGeneration and Private.ExecEnv.spellCooldownReadMarker
+          startTime, duration, gcdCooldown, readyTime, modRate, paused = WeakAuras.GetSpellCooldown(effectiveSpellId, ignoreRuneCD, showgcd, ignoreSpellKnown, track, marker, freshGeneration)
           if not testCooldown then
             charges, maxCharges, spellCount, chargeGainTime, chargeLostTime = WeakAuras.GetSpellCharges(effectiveSpellId, ignoreSpellKnown)
           end

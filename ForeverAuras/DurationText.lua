@@ -151,6 +151,8 @@ end
 -- The text's own timer conditions, or nil. element: the sub text's settings
 -- (nil for a Text display); index: its position in the sub elements.
 function Private.DurationTextStyle(data, element, index)
+  local conditions = data.conditions
+  if type(conditions) ~= "table" or conditions[1] == nil then return end
   local colorProperty = index and ("sub." .. index .. ".text_color") or "color"
   local visibleProperty = index and ("sub." .. index .. ".text_visible")
   local text = element and element.text_text or data.displayText
@@ -159,20 +161,24 @@ function Private.DurationTextStyle(data, element, index)
   if not timerTrigger then return end
   -- Hiding only works when the remaining time is the whole text.
   local onlyTimer = (text:match("^%s*%%[%d%.]*p%s*$") or text:match("^%s*%%{[%d%.]*p}%s*$")) ~= nil
-  local conditions = type(data.conditions) == "table" and data.conditions or {}
   -- Any other condition changing the same color or visibility keeps it in the condition engine.
   local useColor, useVisible = true, onlyTimer and visibleProperty ~= nil
+  local hasTimerCondition = false
   for _, condition in ipairs(conditions) do
     local check = condition.check
     local own = check and not condition.linked and check.variable == "expirationTime" and check.trigger == timerTrigger
       and styleOps[check.op] and tonumber(check.value)
-    if not own then
+    if own then
+      hasTimerCondition = true
+    else
       for _, change in ipairs(type(condition.changes) == "table" and condition.changes or {}) do
         if change.property == colorProperty then useColor = false end
         if change.property == visibleProperty then useVisible = false end
       end
     end
   end
+  -- Most combat text and icon clones have no timer conditions to turn into a text style.
+  if not hasTimerCondition then return end
   local style = {conds = {}, baseVisible = not element or element.text_visible ~= false}
   local key = {}
   for _, condition in ipairs(conditions) do

@@ -4028,6 +4028,7 @@ function QueueRechain(region)
   -- could fall into combat, where a row with clickable copies cannot be moved,
   -- and leave a display where the row last put it until combat ends.
   if loadScan == 0 and not (WeakAuras.IsOptionsOpen() and lastFlush[group] == GetTime()) then FlushQueued() end
+  return group
 end
 
 function Display.BeginFlowLoad()
@@ -4049,8 +4050,15 @@ end
 function Display.WatchFlowVisibility(region)
   if region.flowVisibilityHooked then return end
   region.flowVisibilityHooked = true
-  TimedHookScript(region, "OnShow", QueueRechain)
-  TimedHookScript(region, "OnHide", QueueRechain)
+  TimedHookScript(region, "OnShow", function(self)
+    if self.flowNormal then self.flowNormal.hiddenGroup = nil end
+    QueueRechain(self)
+  end)
+  TimedHookScript(region, "OnHide", function(self)
+    local group = QueueRechain(self)
+    local normal = self.flowNormal
+    if normal and normal.active then normal.hiddenGroup = group and not self:IsShown() and group or nil end
+  end)
   TimedHookScript(region, "OnSizeChanged", function(self)
     -- Only a normal display's size moves the row (texts resize as they change).
     local normal = self.flowNormal
@@ -4135,6 +4143,60 @@ function PlaceNormalRegion(region, normal, origin, x, y, originPoint)
   region:SetAnchor(g.start, origin or normal.home, originPoint or g.start)
 end
 
+local function HideRetiredFlowPart(frame)
+  if not frame then return true end
+  if Busy(frame) then return false end
+  local shown = frame:IsShown()
+  if issecretvalue(shown) then return false end
+  if shown then frame:Hide() end
+  shown = frame:IsShown()
+  return not issecretvalue(shown) and shown == false
+end
+
+local function FinishCloneFlowRetirement(region, normal)
+  if not Display.FinishDetachedStands(region) then return false end
+  local stand = normal.stand
+  if stand then
+    if Display.StandLocked(normal) or Busy(stand.frame) then return false end
+    if not HideRetiredFlowPart(normal.flow.start) then return false end
+  end
+  if not HideRetiredFlowPart(normal.flow.shadowStart) then return false end
+  if stand then
+    Display.ReleaseStand(normal)
+    if next(stand.secure) or not Display.ClearRetiredStandActions(stand) then return false end
+    -- WoW retains created frames. Keep one dormant set of hidden copies with
+    -- its source region, so repeated clone retirements can reuse them.
+    stand.unread, stand.replays = nil, nil
+    normal.parkedStand, normal.stand = stand, nil
+  end
+  NormalWarning(normal, nil)
+  -- The ordinary hide before ReleaseClone has already queued (or completed)
+  -- this row with the hidden member excluded. Type changes and deferred
+  -- protected hides can reach retirement before that hook.
+  if normal.group and (normal.hiddenGroup ~= normal.group or region:IsShown()) then
+    Display.RechainFlow(normal.group)
+  end
+  normal.data, normal.group, normal.hiddenGroup, normal.retiring = nil, nil, nil, nil
+  return true
+end
+
+function Display.RetireCloneFlow(region)
+  local normal = region and region.flowNormal
+  if not normal then return true end
+  if not normal.active and not normal.retiring and not normal.stand then
+    -- A layout edit can detach a secure stand before the clone retires.
+    local ok, done = pcall(Display.FinishDetachedStands, region)
+    return ok and done
+  end
+  normal.retiring = true
+  normal.active = false
+  if normal.stand then normal.stand.active = false end
+  -- Keep the frame out of both clone pools until all privileged parts can
+  -- be released. A refused write leaves the same record available to retry.
+  local ok, done = pcall(FinishCloneFlowRetirement, region, normal)
+  return ok and done
+end
+
 function Display.AnchorFlowNormal(data, region, anchorParent, anchorPoint)
   local normal = region.flowNormal
   local group = Display.FlowNormal(data)
@@ -4160,6 +4222,7 @@ function Display.AnchorFlowNormal(data, region, anchorParent, anchorPoint)
     region.flowNormal = normal
   end
   normal.data, normal.group, normal.active = data, group, true
+  normal.hiddenGroup = nil
   if not InCombatLockdown() then
     local parent = region:GetParent() or UIParent
     if normal.home:GetParent() ~= parent then normal.home:SetParent(parent) end

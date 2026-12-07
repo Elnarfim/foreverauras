@@ -880,7 +880,9 @@ local function createThumbnail()
   border:SetTexture("Interface\\BUTTONS\\UI-Quickslot2.blp");
   border:SetTexCoord(0.2, 0.8, 0.2, 0.8);
 
-  local icon = thumbnail:CreateTexture(nil, "OVERLAY")
+  -- FA: the group icon is drawn one level above the border. Both were on the same level, so
+  -- which of the two ended up on top was left to chance and differed from group to group.
+  local icon = thumbnail:CreateTexture(nil, "OVERLAY", nil, 1)
   icon:SetAllPoints(thumbnail)
   thumbnail.icon = icon
 

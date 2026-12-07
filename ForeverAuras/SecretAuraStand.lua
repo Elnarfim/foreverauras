@@ -70,6 +70,8 @@ local BORDER = {"SetBackdrop", "SetBackdropBorderColor", "SetBackdropColor"}
 local SECURE = {"ClearAllPoints", "SetPoint", "SetAllPoints", "SetSize", "SetWidth", "SetHeight", "SetAlpha", "SetAttribute", "RegisterForClicks"}
 local ATTRIBUTES = {"type", "type1", "type2", "spell", "spell1", "spell2", "item", "item1", "item2", "macro", "macrotext", "macrotext1",
   "macrotext2", "action", "unit", "unit1", "unit2", "target-slot", "target-item", "target-bag", "useOnKeyDown", "checkselfcast", "checkfocuscast"}
+local baseAttribute = {}
+for _, name in ipairs(ATTRIBUTES) do baseAttribute[name] = true end
 local POINTS = {SetPoint = true, SetAllPoints = true}
 
 function Display.UsesStand(data)
@@ -90,15 +92,26 @@ local function Map(stand, value)
   return value
 end
 
+local function SetStandAttribute(copy, name, value)
+  if type(name) ~= "string" or issecretvalue(name) then return end
+  if pcall(copy.SetAttribute, copy, name, value) then
+    copy.faStandAttributes = copy.faStandAttributes or {}
+    copy.faStandAttributes[name] = true
+  end
+end
+
 local function Forward(source, method, ...)
   local link = source.faStand
-  if link and link.owner and link.owner:GetParent() ~= link.stand.region then return end
-  local copy = link and link.stand.active and link.stand.copies[source]
+  if not link or not link.stand.active then return end
+  if link.owner and link.owner:GetParent() ~= link.stand.region then return end
+  local copy = link.stand.copies[source]
   -- Icons mask SetDrawSwipe and draw the swipe through the original setter.
   if method == "SetDrawSwipeOrg" then method = "SetDrawSwipe" end
   if not copy or not copy[method] then return end
   if link.stand.secure[source] and InCombatLockdown() then return end
-  if POINTS[method] then
+  if method == "SetAttribute" and copy.faSecure then
+    SetStandAttribute(copy, ...)
+  elseif POINTS[method] then
     local stand = link.stand
     local a, b, c, d, e = ...
     if type(a) == "table" then a = Map(stand, a) end
@@ -371,12 +384,17 @@ end
 
 local function SecureSource(child)
   local okType, kind = pcall(child.GetObjectType, child)
-  if not okType or (kind ~= "Button" and kind ~= "CheckButton") then return false end
+  if not okType or issecretvalue(kind) or type(kind) ~= "string" then return false, false end
+  if kind ~= "Button" and kind ~= "CheckButton" then return false, true end
   local okProtected, protected = pcall(child.IsProtected, child)
-  if okProtected and protected then return true end
+  local knownProtection = okProtected and not issecretvalue(protected)
+  if knownProtection and protected then return true, true end
   local okAttribute, value = pcall(child.GetAttribute, child, "type")
-  return okAttribute and value ~= nil
+  if not okAttribute or issecretvalue(value) then return false, false end
+  if value ~= nil then return true, true end
+  return false, knownProtection
 end
+Display.IsStandButton = SecureSource
 
 local function LinkSecure(stand, region)
   if InCombatLockdown() or not region.GetChildren then return end
@@ -391,11 +409,31 @@ local function LinkSecure(stand, region)
         return button
       end)
       stand.secure[child] = copy
+      -- A source can set modifier-specific actions after construction. Remember
+      -- their names on that button so it can restore its own current values.
+      if child.SetAttribute and not child.faStandExtraAttributes then
+        child.faStandExtraAttributes = {}
+        hooksecurefunc(child, "SetAttribute", function(self, name, value)
+          if type(name) == "string" and not issecretvalue(name) and not baseAttribute[name] then
+            if not issecretvalue(value) and value == nil then
+              self.faStandExtraAttributes[name] = nil
+            else
+              self.faStandExtraAttributes[name] = true
+            end
+          end
+        end)
+      end
       Link(stand, child, copy, SECURE)
       Try(copy, "RegisterForClicks", "AnyUp", "AnyDown")
       for _, name in ipairs(ATTRIBUTES) do
         local ok, value = pcall(child.GetAttribute, child, name)
-        if ok then Try(copy, "SetAttribute", name, value) end
+        if ok then SetStandAttribute(copy, name, value) end
+      end
+      if child.faStandExtraAttributes then
+        for name in pairs(child.faStandExtraAttributes) do
+          local ok, value = pcall(child.GetAttribute, child, name)
+          if ok then SetStandAttribute(copy, name, value) end
+        end
       end
     end
   end
@@ -492,7 +530,8 @@ function Display.EnsureStand(region, normal)
   if not stand then
     -- ForeverAuras: in a group-owned row the copies draw in the content
     -- frame, which carries the display's own offset (SecretAuraFlow.lua).
-    stand = {frame = normal.flow.content or normal.flow.start, region = region, copies = {}, sources = {}, pool = {}, secure = {}}
+    stand = normal.parkedStand or {frame = normal.flow.content or normal.flow.start, region = region, copies = {}, sources = {}, pool = {}, secure = {}}
+    normal.parkedStand = nil
     normal.stand = stand
   end
   -- ForeverAuras: the chain frame was replaced after the client forbade it
@@ -1181,13 +1220,61 @@ function Display.EnsureStand(region, normal)
 end
 
 local pending = {}
+function Display.ClearRetiredStandActions(stand)
+  if stand.proxy then
+    local shown = stand.proxy:IsShown()
+    if issecretvalue(shown) or shown ~= false then return false end
+  end
+  for _, copy in pairs(stand.pool) do
+    if copy.faSecure and InCombatLockdown() then return false end
+    local shown = copy:IsShown()
+    if issecretvalue(shown) or shown ~= false then return false end
+    local names = copy.faStandAttributes
+    if names and next(names) then
+      if InCombatLockdown() then return false end
+      for name in pairs(names) do
+        copy:SetAttribute(name, nil)
+        local value = copy:GetAttribute(name)
+        if issecretvalue(value) or value ~= nil then return false end
+        names[name] = nil
+      end
+    end
+  end
+  return true
+end
+
+-- An earlier change of layout may already have detached a secure stand.
+-- Its release and the core's held-clone drain can run in either event order.
+local function FinishPendingStand(stand)
+  if stand.active then return true end
+  if InCombatLockdown() or (Display.Busy and Display.Busy(stand.frame)) then return false end
+  Unlink(stand)
+  if stand.proxy then
+    local shown = stand.proxy:IsShown()
+    if issecretvalue(shown) then return false end
+    if shown then stand.proxy:Hide() end
+  end
+  return Display.ClearRetiredStandActions(stand)
+end
+
+function Display.FinishDetachedStands(region)
+  for stand in pairs(pending) do
+    if stand.region == region then
+      if InCombatLockdown() then return false end
+      if not FinishPendingStand(stand) then return false end
+      pending[stand] = nil
+    end
+  end
+  return true
+end
 local releaser = CreateFrame("Frame")
 releaser:SetScript("OnEvent", function(self)
   self:UnregisterEvent("PLAYER_REGEN_ENABLED")
   for stand in pairs(pending) do
-    if not stand.active then Unlink(stand) end
+    local ok, done = pcall(FinishPendingStand, stand)
+    if ok and done then pending[stand] = nil end
   end
-  wipe(pending)
+  if next(pending) then self:RegisterEvent("PLAYER_REGEN_ENABLED") end
 end)
 
 function Display.ReleaseStand(normal)

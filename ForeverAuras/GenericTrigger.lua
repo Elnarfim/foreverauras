@@ -902,12 +902,20 @@ end
 
 local scannerFrame = CreateFrame("Frame")
 scannerFrame.queue = {}
+local spareEventQueue
 scannerFrame:Hide()
 scannerFrame:SetScript("OnUpdate", function(self)
   local todo = self.queue
-  self.queue = {}
-  for index = 1, #todo, 2 do
+  self.queue = spareEventQueue or {}
+  spareEventQueue = nil
+  local length = #todo
+  for index = 1, length, 2 do
     todo[index](unpack(todo[index + 1]))
+  end
+  -- Keep one ordinary-sized batch for the next frame, without holding its arguments.
+  if length <= 64 then
+    for index = 1, length do todo[index] = nil end
+    spareEventQueue = todo
   end
   -- there's a chance that a joker dispatched an event in in trigger code,
   -- so the queue might already be populated
@@ -2434,6 +2442,12 @@ do
       self.readyState[id] = nil
     end
 
+    -- An already-settled ready timer has no expiry to schedule or change to announce.
+    if startTime == 0 and duration == 0 and not paused
+      and self.expirationTime[id] == 0 and self.duration[id] == 0
+      and self.readyTime[id] and not self.remainingTime[id] and self.modRate[id] == modRate then
+      return false, false
+    end
     local time = GetTime()
     if self.expirationTime[id] and self.expirationTime[id] <= time and self.expirationTime[id] ~= 0 then
       self.readyTime[id] = self.expirationTime[id]
@@ -3086,7 +3100,7 @@ do
       return spellDetail.charges, spellDetail.chargesMax, spellDetail.count, spellDetail.chargeGainTime, spellDetail.chargeLostTime
     end,
 
-    GetSpellCooldown = function(self, effectiveSpellId, ignoreRuneCD, showgcd, ignoreSpellKnown, track)
+    GetSpellCooldown = function(self, effectiveSpellId, ignoreRuneCD, showgcd, ignoreSpellKnown, track, freshGeneration)
       local test = Private.testSpellCooldown
       if test and test.id == effectiveSpellId and track ~= "charges" then
         return test.start, test.seconds, false, nil, 1, false, true
@@ -3117,8 +3131,9 @@ do
       if (showgcd) then
         -- An explicitly requested GCD can use this spell's public timer when the
         -- shared GCD clock is unavailable. Do not replace a longer charge recharge.
-        if Private.IsSpellCooldownGCD(effectiveSpellId) == true then
-          local info = C_Spell.GetSpellCooldown(effectiveSpellId)
+        local onGCD, info = Private.IsSpellCooldownGCD(effectiveSpellId, freshGeneration)
+        if onGCD == true then
+          info = info or C_Spell.GetSpellCooldown(effectiveSpellId)
           if info and not hasanysecretvalues(info.startTime, info.duration, info.modRate)
              and info.startTime + info.duration > startTime + duration then
             gcdCooldown = startTime == 0
@@ -3588,8 +3603,11 @@ do
   ---@return number? readyTime
   ---@return number? modRate
   ---@return boolean? paused
-  function WeakAuras.GetSpellCooldown(id, ignoreRuneCD, showgcd, ignoreSpellKnown, track)
-    return SpellDetails:GetSpellCooldown(id, ignoreRuneCD, showgcd, ignoreSpellKnown, track)
+  function WeakAuras.GetSpellCooldown(id, ignoreRuneCD, showgcd, ignoreSpellKnown, track, marker, freshGeneration)
+    if type(marker) ~= "function" or issecretvalue(marker) or marker ~= Private.ExecEnv.spellCooldownReadMarker then
+      freshGeneration = nil
+    end
+    return SpellDetails:GetSpellCooldown(id, ignoreRuneCD, showgcd, ignoreSpellKnown, track, freshGeneration)
   end
 
   ---@param id string
@@ -4317,6 +4335,8 @@ function WeakAuras.WatchUnitChange(unit)
     ---@class UnitChangeFrame: FrameScriptObject
     watchUnitChange = CreateFrame("Frame");
     watchUnitChange.trackedUnits = {}
+    -- Most displays watch only the player and target. A target is outside the group slot list.
+    watchUnitChange.rosterUnits = {player = true}
     watchUnitChange.unitIdToGUID = {}
     -- Units whose GUID is currently secret (see unitUpdate).
     watchUnitChange.secretGUID = {}
@@ -4391,8 +4411,8 @@ function WeakAuras.WatchUnitChange(unit)
           end
         end
       end
-      -- update data
-      if oldGUID and watchUnitChange.GUIDToUnitIds[oldGUID] then
+      -- A member still in the same slot already has an entry in the reverse lookup.
+      if oldGUID and oldGUID ~= newGUID and watchUnitChange.GUIDToUnitIds[oldGUID] then
         watchUnitChange.GUIDToUnitIds[oldGUID][unitA] = nil
         if next(watchUnitChange.GUIDToUnitIds[oldGUID]) == nil then
           watchUnitChange.GUIDToUnitIds[oldGUID] = nil
@@ -4500,7 +4520,7 @@ function WeakAuras.WatchUnitChange(unit)
         end
       end,
       PLAYER_ROLES_ASSIGNED = function(_, eventsToSend)
-        for unit in pairs(Private.multiUnitUnits.group) do
+        for unit in pairs(watchUnitChange.rosterUnits) do
           handleUnit(unit, eventsToSend, roleUpdate)
         end
       end,
@@ -4508,13 +4528,13 @@ function WeakAuras.WatchUnitChange(unit)
         handleUnit(unit .. "target", eventsToSend, unitUpdate, reactionInit)
       end,
       GROUP_ROSTER_UPDATE = function(_, eventsToSend)
-        for unit in pairs(Private.multiUnitUnits.group) do
+        for unit in pairs(watchUnitChange.rosterUnits) do
           handleUnit(unit, eventsToSend, unitUpdate, reactionInit)
         end
         local inRaid = IsInRaid()
         local inRaidChanged = inRaid ~= watchUnitChange.inRaid
         if inRaidChanged then
-          for unit in pairs(Private.multiUnitUnits.group) do
+          for unit in pairs(watchUnitChange.rosterUnits) do
             if watchUnitChange.trackedUnits[unit] and (watchUnitChange.unitIdToGUID[unit] or watchUnitChange.secretGUID[unit]) then
               eventsToSend["UNIT_CHANGED_" .. unit] = unit
             end
@@ -4543,6 +4563,9 @@ function WeakAuras.WatchUnitChange(unit)
   end
   local guid = UnitGUID(unit)
   watchUnitChange.trackedUnits[unit] = true
+  if unit ~= "player" and Private.multiUnitUnits.group[unit] then
+    watchUnitChange.rosterUnits = Private.multiUnitUnits.group
+  end
   -- A secret GUID is not kept: later comparisons with it would stop every
   -- change report for this unit (see unitUpdate).
   local knownGUID = WeakAuras.UnitExistsFixed(unit) and UnitGUID(unit)
