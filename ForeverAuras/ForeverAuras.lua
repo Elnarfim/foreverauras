@@ -647,6 +647,7 @@ Private.clones = {};
 local clones = Private.clones;
 
 -- Unused regions that are kept around for clones
+local anchor_unitframe_monitor
 local clonePool = {}
 -- ForeverAuras: clones released while chained in a secure Modern Aura Group
 -- ForeverAuras (Astra's overlay-reuse review, dev.4 follow-up): clones whose
@@ -4633,18 +4634,9 @@ function Private.SetRegion(data, cloneId)
         region = clones[id][cloneId];
         if (not region or region.regionType ~= data.regionType) then
           if (region) then
-            clonePool[region.regionType] = clonePool[region.regionType] or {};
-            -- ForeverAuras (Astra's overlay-reuse review, dev.4 follow-up): custom
-            -- overlays leave a pooled frame (AuraOverlay.lua); a frame whose overlay
-            -- the client would not let go of yet is held back, not pooled.
-            if Private.ReleaseAuraOverlays and not Private.ReleaseAuraOverlays(region) then
-              Private.heldClones[region] = region.regionType
-            else
-              tinsert(clonePool[region.regionType], region);
-            end
-            region:Hide();
-            -- ForeverAuras: a clone of the old type goes back to the pool without its combat-hide driver.
-            Private.UpdateCombatHideDriver(region)
+            -- A type change retires the old frame before its replacement can use it.
+            clones[id][cloneId] = nil
+            Private.RetireCloneFrame(region, region.regionType, true)
           end
           if(clonePool[data.regionType] and clonePool[data.regionType][1]) then
             clones[id][cloneId] = tremove(clonePool[data.regionType]);
@@ -4690,6 +4682,14 @@ function Private.SetRegion(data, cloneId)
           parent = parentRegion
         else
           data.parent = nil;
+        end
+      end
+      local watch = anchor_unitframe_monitor and anchor_unitframe_monitor[region]
+      if watch then
+        if data.anchorFrameType == "UNITFRAME" and parent.regionType ~= "dynamicgroup" then
+          watch.data, watch.parent = data, parent
+        else
+          anchor_unitframe_monitor[region] = nil
         end
       end
       local loginFinished = WeakAuras.IsLoginFinished();
@@ -4844,62 +4844,107 @@ function Private.ReleaseClone(id, cloneId, regionType)
   -- ForeverAuras (1.4.6-dev.26, Astra's dev.24 review, P2): the wand lockout gate is retired with
   -- the clone, before the frame goes to any pool or is held, so its next owner cannot inherit a hide.
   if region and region.secretLockoutGate and Private.SetRegionLockoutGate then Private.SetRegionLockoutGate(region, nil) end
-  -- ForeverAuras (Astra's overlay-reuse review, dev.4 follow-up): overlays
-  -- custom code drew over this frame are retired before it goes back to the
-  -- shared pool, so the next display given the frame does not inherit them
-  -- (AuraOverlay.lua). A frame whose overlay the client refused to let go of
-  -- is held out of every pool until the restriction-end retry finishes it
-  -- (Private.PoolHeldClones); the clone bookkeeping above still happens.
-  if Private.ReleaseAuraOverlays and not Private.ReleaseAuraOverlays(region) then
-    Private.UpdateCombatHideDriver(region)
-    Private.heldClones[region] = regionType
-    return
-  end
-  -- ForeverAuras: a pooled clone may be reused by another aura; it drops its
-  -- secure combat-hide driver (RegionPrototype.lua) and gets one again on modify if wanted.
+  if region then Private.RetireCloneFrame(region, regionType) end
+end
+
+-- Keep the old frame out of both pools until its row, overlays and any
+-- deferred hide have all finished. Each clone enters this path only once.
+function Private.RetireCloneFrame(region, regionType, hide)
+  -- A later raid-frame notification must never move the frame's next owner.
+  if anchor_unitframe_monitor then anchor_unitframe_monitor[region] = nil end
+  local deferredHide = Private.TakeDeferredCloneVisibility(region)
+  local protected = region:IsProtected()
+  -- The row sets data when this owner joins it, and keeps it through an
+  -- early anchor change. Hidden artwork from a past owner is only a cache.
+  local normal = region.flowNormal
+  if normal and normal.data then normal.checkCloneChildren = true end
+  region.faRetiredCloneNeedsHide = hide or deferredHide or (protected and InCombatLockdown()) or nil
+  region.faRetiredCloneProtected = protected or nil
   Private.UpdateCombatHideDriver(region)
-  if region:IsProtected() then
-    -- ForeverAuras: a Modern Aura Group row that holds clickable displays is
-    -- secure, and every display chained in it (a clone of a plain icon
-    -- beside them, say) reports itself protected without having made a
-    -- secure frame of its own (see RegionPrototype.lua, inModernGroup). Such
-    -- a clone is not an error; it is kept out of the shared clone pool, as a
-    -- protected frame reused by an aura outside such a row would carry that
-    -- state, and goes to a pool of its own instead.
-    -- The row's protection reaches the clone through its anchors only; a
-    -- clone that holds a secure frame of its own (a SecureActionButton made
-    -- by the aura's code, say) has an explicitly protected child, and that
-    -- is the error WeakAuras warns about, in a Modern Aura Group as well.
-    local ownSecure = false
-    for _, child in ipairs({region:GetChildren()}) do
-      local okP, _, explicit = pcall(child.IsProtected, child)
-      if okP and explicit then ownSecure = true; break end
-    end
-    if not ownSecure and InModernGroup(WeakAuras.GetData(id)) then
-      securePool[regionType] = securePool[regionType] or {}
-      securePool[regionType][#securePool[regionType] + 1] = region
-    else
-      WeakAuras.prettyPrint(L["Error '%s' created a secure clone. We advise deleting the aura. For more information:\nhttps://github.com/WeakAuras/WeakAuras2/wiki/Protected-Frames"]:format(id))
-    end
-  else
-    clonePool[regionType][#clonePool[regionType] + 1] = region;
+  if not Private.FinishCloneRetirement(region, regionType) then
+    Private.heldClones[region] = regionType
   end
 end
 
--- ForeverAuras (Astra's overlay-reuse review, dev.4 follow-up): called from
--- the restriction-end drain (BlizzardAuraDisplay.lua) after the owed
--- overlay retirements were tried again; a held clone whose overlays are all
--- gone now goes to the plain clone pool (a protected one stays held, as a
--- protected frame must not reach an unrelated aura). Returns how many wait.
+-- Direct children that carry a secure action belong to the aura that made
+-- them. A frame protected only by its row can still use the Modern pool.
+function Private.CloneHasSecureChild(region)
+  local attachedAction = false
+  for _, child in ipairs({region:GetChildren()}) do
+    local _, explicit = child:IsProtected()
+    if explicit then return true end
+    if region.flowNormal then
+      if child.faStandExtraAttributes then
+        attachedAction = true
+      else
+        local action, readable = Private.BlizzardAuraDisplay.IsStandButton(child)
+        if not readable then return nil end
+        if action then attachedAction = true end
+      end
+    end
+  end
+  return false, attachedAction
+end
+
+function Private.FinishCloneRetirement(region, regionType)
+  local normal = region.flowNormal
+  local checkRow = normal and normal.checkCloneChildren
+  local rowReady = not (checkRow and normal.data) or Private.BlizzardAuraDisplay.RetireCloneFlow(region)
+  if rowReady and checkRow then normal.data = nil end
+  local overlaysReady = not Private.ReleaseAuraOverlays or Private.ReleaseAuraOverlays(region)
+  if not overlaysReady then region.faRetiredOverlayHeld = true end
+  if region.faRetiredCloneNeedsHide then
+    if region:IsProtected() and InCombatLockdown() then return false end
+    if not pcall(region.Hide, region) then return false end
+    local readable, shown = pcall(region.IsShown, region)
+    if not readable or issecretvalue(shown) or shown then return false end
+    region.faRetiredCloneNeedsHide = nil
+  end
+  if not rowReady or not overlaysReady then return false end
+
+  local protected, explicit = region:IsProtected()
+  if region.faRetiredOverlayHeld then
+    region.faRetiredOverlayHeld = nil
+    -- Overlay-held frames that are still protected were never lent again.
+    if protected then
+      if checkRow then normal.checkCloneChildren = nil end
+      region.faRetiredCloneProtected = nil
+      return true
+    end
+  end
+  protected = protected or region.faRetiredCloneProtected
+  local pool = clonePool
+  if protected or checkRow then
+    local ok, hasSecureChild, attachedAction = pcall(Private.CloneHasSecureChild, region)
+    if not ok or hasSecureChild == nil then return false end
+    -- Keep this owner marked through every refusal. The next ordinary
+    -- owner can skip the scan once the final check has succeeded.
+    if checkRow then normal.checkCloneChildren = nil end
+    if explicit or hasSecureChild or (protected and not InModernGroup(WeakAuras.GetData(region.id))) then
+      region.faRetiredCloneProtected = nil
+      WeakAuras.prettyPrint(L["Error '%s' created a secure clone. We advise deleting the aura. For more information:\nhttps://github.com/WeakAuras/WeakAuras2/wiki/Protected-Frames"]:format(region.id))
+      return true
+    end
+    -- This button still belongs to the old aura. Linking the frame into
+    -- another row would copy that button's action again.
+    if attachedAction then
+      region.faRetiredCloneProtected = nil
+      return true
+    end
+    if protected then pool = securePool end
+  end
+  region.faRetiredCloneProtected = nil
+  pool[regionType] = pool[regionType] or {}
+  pool[regionType][#pool[regionType] + 1] = region
+  return true
+end
+
+-- The restriction-end drain retries held frames through the same checks.
 function Private.PoolHeldClones()
   local waiting = 0
   for region, regionType in pairs(Private.heldClones) do
-    if Private.ReleaseAuraOverlays(region) then
+    if Private.FinishCloneRetirement(region, regionType) then
       Private.heldClones[region] = nil
-      if not region:IsProtected() then
-        clonePool[regionType] = clonePool[regionType] or {}
-        clonePool[regionType][#clonePool[regionType] + 1] = region
-      end
     else
       waiting = waiting + 1
     end
@@ -5056,7 +5101,6 @@ local function actionGlowStart(actions, frame, id)
 end
 
 local glow_frame_monitor
-local anchor_unitframe_monitor
 Private.dyngroup_unitframe_monitor = {}
 do
   local function frame_monitor_callback(event, frame, unit, previousUnit)
@@ -6317,58 +6361,63 @@ local function evaluateTriggerStateTriggers(id)
   return result;
 end
 
-local function ApplyStatesToRegions(id, activeTrigger, states)
-  -- Show new clones
-  local data = WeakAuras.GetData(id)
-  local parent
-  if data and data.parent then
-    parent = Private.EnsureRegion(data.parent)
-  end
-  if parent and parent.Suspend then
-    parent:Suspend()
-  end
-  -- ForeverAuras: protected, as the load scan is, so a failing display
-  -- cannot leave its group suspended: a group left suspended never sorts or
-  -- positions its children again until a reload, and the children that
-  -- change after that vanish or sit in the wrong place. The error, with the
-  -- traceback captured where it happened, is raised again once the group
-  -- has been resumed, so the caller still stops as it always did and the
-  -- failed update stays marked as changed for the next update to retry.
-  local ok, err = xpcall(function()
-  for cloneId, state in pairs(states) do
-    if (state.show) then
-      local region = Private.EnsureRegion(id, cloneId);
-      local applyChanges = not region.toShow or state.changed or region.state ~= state
-      region.state = state
-      region.states = region.states or {}
-      for triggernum = -1, triggerState[id].numTriggers do
-        local triggerState
-        if triggernum == activeTrigger then
-          triggerState = state
-        else
-          local triggerStates = WeakAuras.GetTriggerStateForTrigger(id, triggernum)
-          triggerState = triggerStates[cloneId] or triggerStates[""] or {}
-        end
-        if triggernum > 0 then
-          applyChanges = applyChanges or region.states[triggernum] ~= triggerState or (triggerState and triggerState.changed)
-                       or region.states[triggernum] ~= triggerState
-                       or (triggerState and triggerState.changed)
+local ApplyStatesToRegions
+do
+  local function ApplyShownStates(id, activeTrigger, states, data, parent)
+    for cloneId, state in pairs(states) do
+      if (state.show) then
+        local region = Private.EnsureRegion(id, cloneId);
+        local applyChanges = not region.toShow or state.changed or region.state ~= state
+        region.state = state
+        region.states = region.states or {}
+        for triggernum = -1, triggerState[id].numTriggers do
+          local triggerState
+          if triggernum == activeTrigger then
+            triggerState = state
+          else
+            local triggerStates = WeakAuras.GetTriggerStateForTrigger(id, triggernum)
+            triggerState = triggerStates[cloneId] or triggerStates[""] or {}
+          end
+          if triggernum > 0 then
+            applyChanges = applyChanges or region.states[triggernum] ~= triggerState or (triggerState and triggerState.changed)
+                         or region.states[triggernum] ~= triggerState
+                         or (triggerState and triggerState.changed)
+          end
+
+          region.states[triggernum] = triggerState
         end
 
-        region.states[triggernum] = triggerState
-      end
-
-      if (applyChanges) then
-        ApplyStateToRegion(id, cloneId, region, parent);
-        Private.RunConditions(region, data.uid, not state.show)
+        if (applyChanges) then
+          ApplyStateToRegion(id, cloneId, region, parent);
+          Private.RunConditions(region, data.uid, not state.show)
+        end
       end
     end
   end
-  end, Private.CaptureError)
-  if parent and parent.Resume then
-    parent:Resume()
+
+  function ApplyStatesToRegions(id, activeTrigger, states)
+    -- Show new clones
+    local data = WeakAuras.GetData(id)
+    local parent
+    if data and data.parent then
+      parent = Private.EnsureRegion(data.parent)
+    end
+    if parent and parent.Suspend then
+      parent:Suspend()
+    end
+    -- ForeverAuras: protected, as the load scan is, so a failing display
+    -- cannot leave its group suspended: a group left suspended never sorts or
+    -- positions its children again until a reload, and the children that
+    -- change after that vanish or sit in the wrong place. The error, with the
+    -- traceback captured where it happened, is raised again once the group
+    -- has been resumed, so the caller still stops as it always did and the
+    -- failed update stays marked as changed for the next update to retry.
+    local ok, err = xpcall(ApplyShownStates, Private.CaptureError, id, activeTrigger, states, data, parent)
+    if parent and parent.Resume then
+      parent:Resume()
+    end
+    if not ok then error(err, 0) end
   end
-  if not ok then error(err, 0) end
 end
 
 -- handle trigger updates that have been requested to be sent into custom

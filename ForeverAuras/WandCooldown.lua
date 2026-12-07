@@ -38,6 +38,11 @@ local function Holding()
   return GetTime() - shotAt < window
 end
 
+local function Expired()
+  expiryTimer = nil
+  Refresh()
+end
+
 local function NoteShot()
   local now = GetTime()
   local changed = not Holding()
@@ -47,12 +52,13 @@ local function NoteShot()
     if next(castAfterShot) then changed = true end
     wipe(castAfterShot)
   end
-  lastShotUpdate = now
-  if expiryTimer then expiryTimer:Cancel() end
-  expiryTimer = C_Timer.NewTimer(window, function()
-    expiryTimer = nil
-    Refresh()
-  end)
+  -- Cast and cooldown notifications can report the same shot in the same frame.
+  -- Its expiry is already scheduled for exactly this time.
+  if lastShotUpdate ~= now then
+    lastShotUpdate = now
+    if expiryTimer then expiryTimer:Cancel() end
+    expiryTimer = C_Timer.NewTimer(window, Expired)
+  end
   if changed then Refresh() end
 end
 

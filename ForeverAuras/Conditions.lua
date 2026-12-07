@@ -1795,6 +1795,48 @@ function Private.ExecEnv.SelectDesaturationByBoolean(active, yes, no)
   return no
 end
 
+-- Pure spell-icon rules may use a condition's result for its visible color while
+-- the cooldown appearance agrees with the public test. Custom checks/actions,
+-- other effects and rules drawing from multiple spells keep their evaluation order.
+local function PublicSpellDesaturationSource(data)
+  local source
+  local function Supported(check)
+    if not check then return false end
+    if check.trigger == -2 and (check.variable == "AND" or check.variable == "OR") then
+      if not check.checks or #check.checks == 0 then return false end
+      for _, child in ipairs(check.checks) do
+        if not Supported(child) then return false end
+      end
+      return true
+    end
+    local entry = data.triggers[check.trigger]
+    local trigger = entry and entry.trigger
+    if not trigger or trigger.type ~= "spell" or trigger.event ~= "Cooldown Progress (Spell)"
+        or (check.value ~= 1 and check.value ~= 0) then return false end
+    if check.variable == "onCooldown" then
+      if source and source ~= check.trigger then return false end
+      source = check.trigger
+      return true
+    end
+    return check.variable == "insufficientResources" or check.variable == "spellUsable" or check.variable == "spellInRange"
+  end
+  for _, condition in ipairs(data.conditions) do
+    if not Supported(condition.check) then return end
+    for _, change in ipairs(condition.changes or {}) do
+      if change.property ~= "color" and change.property ~= "desaturate" then return end
+    end
+  end
+  return source
+end
+
+function Private.ExecEnv.SpellDesaturationMatchesPublic(state)
+  if not state or not state.show then return true end
+  if state.wandAppearanceDuration then return false end
+  if state.progressType ~= "durationObject" then return true end
+  local appearance, logical = state.spellCooldownConditionOnCooldown, state.onCooldown
+  return not hasanysecretvalues(appearance, logical) and type(appearance) == "boolean" and appearance == logical
+end
+
 -- Compile a display-only selection for ordinary icon desaturation conditions.
 -- Nested AND/OR checks select color components instead of branching on restricted
 -- cooldown values. Other condition effects still use the normal public tests.
@@ -1873,7 +1915,23 @@ local function SpellCooldownDesaturationExpression(data, templates)
       end
     end
   end
-  if hasCooldownCheck then return table.concat(steps, "\n    ") end
+  if not hasCooldownCheck then return end
+  local source = PublicSpellDesaturationSource(data)
+  if source then
+    local public = {steps[1], "if Private.ExecEnv.SpellDesaturationMatchesPublic(state[" .. source .. "]) then"}
+    for index, condition in ipairs(data.conditions) do
+      for _, change in ipairs(condition.changes or {}) do
+        if change.property == "desaturate" then
+          public[#public + 1] = "  if newActiveConditions[" .. index .. "] then desaturation = " .. (change.value and "1" or "0") .. " end"
+        end
+      end
+    end
+    public[#public + 1] = "else"
+    for i = 2, #steps do public[#public + 1] = "  " .. steps[i] end
+    public[#public + 1] = "end"
+    return table.concat(public, "\n    ")
+  end
+  return table.concat(steps, "\n    ")
 end
 
 local function ConstructConditionFunction(data)
@@ -1922,11 +1980,13 @@ local function ConstructConditionFunction(data)
   table.insert(ret, table.concat(recheckCode))
   table.insert(ret, "  end\n")
 
-  table.insert(ret, "  if (recheckTime) then\n")
-  table.insert(ret, "    Private.ExecEnv.ScheduleConditionCheck(recheckTime, uid, cloneId);\n")
-  table.insert(ret, "  else\n")
-  table.insert(ret, "    Private.ExecEnv.CancelConditionCheck(uid, cloneId)")
-  table.insert(ret, "  end\n")
+  if #recheckCode > 0 then
+    table.insert(ret, "  if (recheckTime) then\n")
+    table.insert(ret, "    Private.ExecEnv.ScheduleConditionCheck(recheckTime, uid, cloneId);\n")
+    table.insert(ret, "  else\n")
+    table.insert(ret, "    Private.ExecEnv.CancelConditionCheck(uid, cloneId)")
+    table.insert(ret, "  end\n")
+  end
 
   local properties = Private.GetProperties(data)
 
@@ -2207,20 +2267,30 @@ local function EvaluateCheckForRegisterForGlobalConditions(uid, check, allCondit
   end
 end
 
+local function NeedsConditionTemplatesOnLoad(data)
+  if not data.conditions then return false end
+  if data.conditions[1] then return true end
+  -- A custom state updater can initialize its environment and supply variables on load.
+  for _, entry in ipairs(data.triggers) do
+    if entry.trigger.type == "custom" and entry.trigger.custom_type == "stateupdate" then return true end
+  end
+  return false
+end
+
 function Private.RegisterForGlobalConditions(uid)
   local data = Private.GetDataByUID(uid);
   for event, conditionFunctions in pairs(dynamicConditions) do
     conditionFunctions[uid] = nil;
   end
 
-  local register = {};
-  if (data.conditions) then
-    local allConditionsTemplate = Private.GetTriggerConditions(data);
-    allConditionsTemplate[-1] = Private.GetGlobalConditions(data);
+  if not NeedsConditionTemplatesOnLoad(data) then return end
 
-    for conditionNumber, condition in ipairs(data.conditions) do
-      EvaluateCheckForRegisterForGlobalConditions(uid, condition.check, allConditionsTemplate, register);
-    end
+  local register = {};
+  local allConditionsTemplate = Private.GetTriggerConditions(data);
+  allConditionsTemplate[-1] = Private.GetGlobalConditions(data);
+
+  for _, condition in ipairs(data.conditions) do
+    EvaluateCheckForRegisterForGlobalConditions(uid, condition.check, allConditionsTemplate, register);
   end
 
   if (next(register) and not dynamicConditionsFrame) then

@@ -677,8 +677,8 @@ local function FindBestMatchData(time, id, triggernum, triggerInfo, matchedUnits
       if remCheck then
         matchCount = matchCount + 1
         stackCount = stackCount + (not issecretvalue(auraData.stacks) and auraData.stacks or 0)
-        matchedUnits[unit] = true
         if not unitCounted then
+          if matchedUnits then matchedUnits[unit] = true end
           unitCount = unitCount + 1
           unitCounted = true
         end
@@ -1613,10 +1613,8 @@ local function UpdateTriggerState(time, id, triggernum)
   ---@type number?
   local totalStacks = 0
   local unitCount = 0
-  local auraDatas = {}
   local maxUnitCount = MaxUnitCount(triggerInfo)
-  local matchedUnits = {}
-  local matchCountPerUnit = {}
+  local matchedUnits = triggerInfo.useAffected and {}
 
   if triggerInfo.combineMode == "showOne" then
     local bestMatch
@@ -1656,6 +1654,8 @@ local function UpdateTriggerState(time, id, triggernum)
       updated = RemoveState(triggerStates, cloneId)
     end
   elseif triggerInfo.combineMode == "showClones" then
+    local auraDatas = {}
+    local matchCountPerUnit = {}
     if matchDataByTrigger[id] and matchDataByTrigger[id][triggernum] then
       for unit, unitData in pairs(matchDataByTrigger[id][triggernum]) do
         local unitCounted = false
@@ -1676,9 +1676,9 @@ local function UpdateTriggerState(time, id, triggernum)
             tinsert(auraDatas, auraData)
             matchCount = matchCount + 1
             totalStacks = totalStacks + (auraData.stacks or 0)
-            matchedUnits[unit] = true
             matchCountPerUnit[unit] = (matchCountPerUnit[unit] or 0) + 1
             if not unitCounted then
+              if matchedUnits then matchedUnits[unit] = true end
               unitCount = unitCount + 1
               unitCounted = true
             end
@@ -1737,6 +1737,7 @@ local function UpdateTriggerState(time, id, triggernum)
       end
     end
   elseif triggerInfo.combineMode == "showPerUnit" then
+    local matchCountPerUnit = {}
     local matches = {}
     if matchDataByTrigger[id] and matchDataByTrigger[id][triggernum] then
       for unit, unitData in pairs(matchDataByTrigger[id][triggernum]) do
@@ -1747,7 +1748,7 @@ local function UpdateTriggerState(time, id, triggernum)
           totalStacks = totalStacks + (stacks or 0)
           if bestMatch then
             unitCount = unitCount + 1
-            matchedUnits[unit] = true
+            if matchedUnits then matchedUnits[unit] = true end
           end
 
           if not nextCheck then

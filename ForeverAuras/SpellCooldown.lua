@@ -38,11 +38,20 @@ function Private.GetSpellCooldownGCDFlag(spellID)
 end
 
 -- Prefer the fresh filtered timer; the event-scoped flag may be stale.
-function Private.IsSpellCooldownGCD(spellID)
-  local duration = C_Spell.GetSpellCooldownDuration(spellID, true)
+function Private.IsSpellCooldownGCD(spellID, freshGeneration)
+  -- The built-in spell trigger may have read both answers in this invocation.
+  -- Discard its generation if another cooldown event or frame intervened.
+  local duration, info
+  if freshGeneration and freshGeneration == cacheGeneration and cooldownCacheFrame == GetTime() then
+    local base = baseCache[spellID]
+    if base and base.generation == freshGeneration then
+      duration, info = base.cooldown, base.info
+    end
+  end
+  duration = duration or C_Spell.GetSpellCooldownDuration(spellID, true)
   if duration then
     local zero = duration:IsZero()
-    if not issecretvalue(zero) then return zero end
+    if not issecretvalue(zero) then return zero, info end
     return nil
   end
   return gcdStates[spellID]
@@ -120,7 +129,7 @@ local ReadSpellBase, FillSpellCooldownData
 
 -- Returns the data table for the spell and variant; it belongs to this cache
 -- and is refilled on a later frame, so callers that keep it pass `into`.
-function Private.GetSpellCooldownData(spellID, track, showGCD, showLossOfControl, into, realOnly)
+function Private.GetSpellCooldownData(spellID, track, showGCD, showLossOfControl, into, realOnly, wantFreshGCD)
   local test = Private.testSpellCooldown
   if test and test.id == spellID and track ~= "charges" and not realOnly then
     if not into then return test.data end
@@ -134,9 +143,11 @@ function Private.GetSpellCooldownData(spellID, track, showGCD, showLossOfControl
   if not bySpell then bySpell = {}; cooldownCache[spellID] = bySpell end
   local entry = bySpell[variant]
   if not entry then entry = {generation = 0, data = {}, present = false}; bySpell[variant] = entry end
+  local freshGeneration
   if entry.generation ~= cacheGeneration then
     entry.generation = cacheGeneration
-    local base = ReadSpellBase(spellID)
+    local base
+    base, freshGeneration = ReadSpellBase(spellID, wantFreshGCD)
     entry.present = base ~= nil and FillSpellCooldownData(entry.data, base, spellID, track, showGCD, showLossOfControl)
   else
     Private.HitchCount("cooldown data reused")   -- (dev.104) a second request this frame, no client query
@@ -146,6 +157,7 @@ function Private.GetSpellCooldownData(spellID, track, showGCD, showLossOfControl
   if into then
     wipe(into)
     for _, key in ipairs(cooldownCacheFields) do into[key] = cached[key] end
+    if freshGeneration then return into, freshGeneration end
     return into
   end
   return cached
@@ -166,7 +178,7 @@ end
 -- The client's answers for a spell, read once per frame and shared by every
 -- variant: the cooldown info and charges tables, the filtered (GCD-free) and
 -- unfiltered duration objects, the charge duration and the cast count.
-function ReadSpellBase(spellID)
+function ReadSpellBase(spellID, wantFreshGCD)
   local base = baseCache[spellID]
   if base and base.generation == cacheGeneration then return base.valid and base or nil end
   if not base then base = {}; baseCache[spellID] = base end
@@ -203,6 +215,10 @@ function ReadSpellBase(spellID)
   base.zero = zero
   Private.HitchCount("cooldown spell read")
   Private.HitchCount("cooldown base query", charges and 3 or 2)
+  -- An earlier GCD sweep may predate the first swipe, even in this frame.
+  if wantFreshGCD and base.rawGeneration ~= cacheGeneration and info and base.cooldown then
+    return base, cacheGeneration
+  end
   return base
 end
 
@@ -337,6 +353,8 @@ end
 
 Private.ExecEnv.GetSpellCooldownData = Private.GetSpellCooldownData
 Private.ExecEnv.spellCooldownTriggerScratch = {}
+-- Identify the built-in caller without passing its mutable state to public hooks.
+Private.ExecEnv.spellCooldownReadMarker = function() end
 
 local customStateScratch = {}
 function WeakAuras.SetSpellCooldownState(state, spellID, showGCD, showGCDText)

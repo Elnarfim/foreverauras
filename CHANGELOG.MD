@@ -1,5 +1,23 @@
 # Changelog
 ## VERSIONS
+## 1.4.38
+- Group icons in the ForeverAuras list now always show the same way, instead of some being covered by a border.
+
+## 1.4.37
+- Optimizations
+
+## 1.4.36
+- Nameplate buff and debuff displays use less memory
+
+## 1.4.35
+- Further addon-wide optimizations.
+
+## 1.4.34
+- Fixed a stray icon appearing where another icon used to be after using the editor.
+- Fixed an icon that was hidden during combat sometimes being handed to another display while still on screen.
+- Spell icons that grey out when you lack mana, energy or rage do less work on each update.
+- Displays use less memory each time they update.
+
 ## 1.4.33
 - Found original WeakAuras memory leaks, and improved them
 - Wand users: spell cooldown icons no longer redo their timers on nearly every update

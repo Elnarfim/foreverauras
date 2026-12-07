@@ -870,6 +870,7 @@ Display.ClearSingleWarning = function(data) Warn(data) end
 -- display starts: one icon further on while the aura is missing
 -- (SecretAuraFlow.lua). It follows the Missing container's unit.
 local PRESENCE_GROUP = "FAPresence"
+local missingFollowerKeys = {"presence", "flowShadow"}
 local function SoloMissingOnUnitFrames(group, data)
   local children = group and group.blizzardFlowFrames == "UNITFRAME" and group.controlledChildren
   return children and children[1] == data.id and children[2] == nil
@@ -1256,7 +1257,7 @@ local function DisableMissing(single)
   missing.active = false
   -- (1.2.9) a disabled look's countdown is cancelled: inert at once, detached when the client lets it
   CancelListTimer(missing, nil, nil, single)
-  for _, key in ipairs({"presence", "flowShadow"}) do
+  for _, key in ipairs(missingFollowerKeys) do
     if missing[key] then
       missing[key]:SetEnabled(false)
       missing[key]:Hide()
@@ -3498,6 +3499,8 @@ function Display.SettleMissing(onlyPending)
   -- (an event, the unveil, or the timer itself).
   if settleTimer then settleTimer:Cancel() end
   settleTimer = nil
+  -- Combat exit only repairs refused alpha writes. Zone transitions still visit every Missing display.
+  if onlyPending and not Display.HasPendingStatusAlpha() then return end
   local retry = false
   for region in Display.ActiveRegions() do
     local native = region.blizzardAuraDisplay
@@ -3564,7 +3567,7 @@ function Display.RefreshSingleContent(instance, unit, shown, force)
   if not missing.erased then
     accepted, refused = Display.RequestBoundAuraRefresh(missing.container, missing.boundUnit, unit, shown, force)
   end
-  for _, key in ipairs({"presence", "flowShadow"}) do
+  for _, key in ipairs(missingFollowerKeys) do
     if missing[key] and missing[key .. "Active"] then
       local a, r = Display.RequestBoundAuraRefresh(missing[key], missing[key .. "BoundUnit"], unit, shown, force)
       accepted, refused = accepted + a, refused + r
@@ -3623,7 +3626,7 @@ function Display.RefreshSingle(instance, unit, shown, force)
   if enable then container:SetEnabled(shown) end
   -- The Modern Aura Group spacing and centring shadow follow the same unit.
   local deferred = false
-  for _, key in ipairs({"presence", "flowShadow"}) do
+  for _, key in ipairs(missingFollowerKeys) do
     if missing[key] and missing[key .. "Active"] and not RefreshFollower(missing, key, unit, shown, force) then
       deferred = true
     end
