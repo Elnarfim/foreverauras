@@ -2195,7 +2195,9 @@ local function RefreshPreview(region)
     -- ForeverAuras: the group's box follows the members still previewed;
     -- arranged again rather than restored, which threw it away whenever one
     -- member left the preview while the editor stayed open.
-    Display.HidePreview(region)
+    -- A protected sample may start its animations again if its parent becomes visible.
+    -- Skip this sweep only once every preview button was successfully hidden.
+    if not region.faPreviewSamplesHidden then Display.HidePreview(region) end
     local flowGroup = Display.FlowGroup(native.data)
     if flowGroup and WeakAuras.IsOptionsOpen() then Display.ArrangeFlowPreview(flowGroup) else Display.RestoreGroupPreview(flowGroup) end
   end
@@ -2394,7 +2396,7 @@ local function Layout(native, region, data)
   container:SetAuraGroupMaxFrameCount("Auras", Display.MaxAuras(data))
 end
 
-local function BuildButton(container, button, withBox, carrierFlow)
+local function BuildButton(container, button, withBox, carrierFlow, inFlow)
   local native = {container = container}
   native.button = button
   button:EnableMouse(false)
@@ -2443,10 +2445,13 @@ local function BuildButton(container, button, withBox, carrierFlow)
   -- drawn with blending disabled inside a frame buffer, it overwrites what is
   -- beneath the button with nothing while the button is shown. On the button
   -- itself, outside the gate clip, so it can reach past the icon.
-  native.eraser = button:CreateTexture(nil, "BACKGROUND", nil, -8)
-  native.eraser:SetColorTexture(0, 0, 0, 0)
-  native.eraser:SetBlendMode("DISABLE")
-  native.eraser:Hide()
+  -- Modern rows use a separate presence container. Changing row membership replaces this container.
+  if not inFlow then
+    native.eraser = button:CreateTexture(nil, "BACKGROUND", nil, -8)
+    native.eraser:SetColorTexture(0, 0, 0, 0)
+    native.eraser:SetBlendMode("DISABLE")
+    native.eraser:Hide()
+  end
   local base = ElementFrame(native, "sharedBase")
   native.icon = base:CreateTexture(nil, "ARTWORK")
   -- Placed like the icons of other displays (not rounded to whole pixels), so rows line up.
@@ -2637,7 +2642,7 @@ function CreateBody(display, container, inFlow, region, data)
     if display.styleEarly then
       -- A button that could not be built is counted; the failure stops the
       -- build (Apply). Other builds raise as before.
-      local okBuild, built = pcall(BuildButton, container, button, withBox, carrierFlow)
+      local okBuild, built = pcall(BuildButton, container, button, withBox, carrierFlow, inFlow)
       if not okBuild then
         display.earlyFailed = display.earlyFailed + 1
         display.styleError = display.styleError or tostring(built)
@@ -2653,7 +2658,7 @@ function CreateBody(display, container, inFlow, region, data)
       -- BuildButton, ten times over). It is left as the client made it and
       -- the display is applied again when the restrictions end, which
       -- builds and styles it (SecretAuraSingle.lua, TakePendingRelayout).
-      local okBuild, built = pcall(BuildButton, container, button, withBox, carrierFlow)
+      local okBuild, built = pcall(BuildButton, container, button, withBox, carrierFlow, inFlow)
       if not okBuild then
         -- The client never offers this frame again, so the re-apply must
         -- make new containers (ApplyDisplay, rebuildFresh): applied in
@@ -2675,7 +2680,7 @@ function CreateBody(display, container, inFlow, region, data)
       if firstPoint then
         pcall(button.SetPoint, button, firstPoint, container, firstPoint, firstX, firstY)
       end
-      local okBuild, built = pcall(BuildButton, container, button, withBox, carrierFlow)
+      local okBuild, built = pcall(BuildButton, container, button, withBox, carrierFlow, inFlow)
       if not okBuild then Count(phase, "failed", "build: " .. tostring(built)); error(built, 0) end
       native = built
     end
@@ -2874,6 +2879,9 @@ end
 -- A recorded refusal can outlive an unload. Weak keys keep that debt until
 -- the owner succeeds or is collected, without retaining its instance or clip.
 local pendingStatusAlpha = setmetatable({}, {__mode = "k"})
+function Display.HasPendingStatusAlpha()
+  return next(pendingStatusAlpha) ~= nil
+end
 function Display.SetStatusAlphaPending(owner, pending)
   if owner.statusAlphaPending ~= pending then
     owner.statusAlphaPending = pending
@@ -2904,6 +2912,10 @@ local function ApplyUnitStatus(instance, trigger)
   end
 end
 
+local function UpdateBoundAuraContainer(container)
+  container:UpdateAllAuras()
+end
+
 -- A protected layout can still accept the native content delegate. This is
 -- only a request: no aura state or secret geometry is read, and no frame
 -- configuration changes. Existing unit-refresh recovery owns any refusal.
@@ -2911,7 +2923,7 @@ end
 function Display.RequestBoundAuraRefresh(container, boundUnit, unit, shown, force)
   if not (container and force and shown and unit and boundUnit == unit and container.faEnabled == true) then return 0, 0 end
   Private.HitchOp("list refresh asked", container.faOwnerId, container.faRole)   -- (dev.10) before the call: a refused request is still a request
-  local ok = pcall(function() container:UpdateAllAuras() end)
+  local ok = pcall(UpdateBoundAuraContainer, container)
   if ok then Private.HitchCount("UpdateAllAuras"); Private.HitchOp("list refresh returned", container.faOwnerId, container.faRole); return 1, 0 end
   return 0, 1
 end
@@ -3186,6 +3198,12 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
           container:SetEnabled(false)
           if unit then container:SetUnit(unit); Private.HitchCount("container SetUnit") end
           instance.boundUnit = unit
+          -- A previous mode may still own a slot during a restricted rebind.
+          -- Once a nameplate or unreadable token was bound, keep checking this display.
+          if not native.statusMayHaveNameplates and (issecretvalue(unit)
+            or (type(unit) == "string" and unit:find("^nameplate%d+$"))) then
+            native.statusMayHaveNameplates = true
+          end
           oldParent = container:GetParent()
           if oldParent ~= parent then
             if instance.retryRaidParent then
@@ -5331,6 +5349,7 @@ statusEvents:SetScript("OnEvent", function(_, event, unit)
     statusObservers = {}
     for region in pairs(activeRegions) do IndexStatusObserver(region, region.blizzardAuraDisplay.data) end
   end
+  local nameplateEvent
   for region in pairs(statusObservers) do
     local native = region.blizzardAuraDisplay
     -- Read only: the saved trigger, without the copy GetTrigger may make.
@@ -5354,14 +5373,23 @@ statusEvents:SetScript("OnEvent", function(_, event, unit)
         end
       end
       local single = #native.instances == 1
-      for _, instance in ipairs(native.instances) do
-        local bound = instance.visible and instance.boundUnit
-        if bound and (everyUnit or bound == unit or (single and Private.ExecEnv.UnitIsUnit(bound, unit)))
-          and (UnitIgnored(trigger, bound) or nil) ~= instance.statusHidden then
-          ApplyUnitStatus(instance, trigger)
-          Display.RefreshSingleStatus(instance)
-          -- The unit-frame glow follows Ignore Dead / Ignore Disconnected too.
-          SyncGlowStatus(region, instance)
+      local checkSlots = true
+      if not everyUnit and not single and groupModes[trigger.unit] and not native.statusMayHaveNameplates then
+        if nameplateEvent == nil then
+          nameplateEvent = not issecretvalue(unit) and unit:find("^nameplate%d+$") ~= nil
+        end
+        checkSlots = not nameplateEvent
+      end
+      if checkSlots then
+        for _, instance in ipairs(native.instances) do
+          local bound = instance.visible and instance.boundUnit
+          if bound and (everyUnit or bound == unit or (single and Private.ExecEnv.UnitIsUnit(bound, unit)))
+            and (UnitIgnored(trigger, bound) or nil) ~= instance.statusHidden then
+            ApplyUnitStatus(instance, trigger)
+            Display.RefreshSingleStatus(instance)
+            -- The unit-frame glow follows Ignore Dead / Ignore Disconnected too.
+            SyncGlowStatus(region, instance)
+          end
         end
       end
     end
@@ -6153,7 +6181,8 @@ events:SetScript("OnEvent", function(_, event, unit)
       elseif classFrameName then
         if not plateName then Display.RefreshNamedGroupFrame(region, trigger, unit, unitFramesByToken) end
       elseif event == "UNIT_NAME_UPDATE" and groupModes[mode]
-        and not (trigger.useUnitNames or trigger.useUnitClass or trigger.useUnitRoles or trigger.ignoreSelf) then
+        and not (trigger.useUnitNames or trigger.useUnitClass or trigger.ignoreSelf) then
+        -- Assigned roles belong to roster members. An unrelated nameplate cannot change those roles.
         -- Share this answer only within this event. A reused plate token may
         -- describe someone else at the next update. An unavailable answer refreshes as usual.
         if outsideGroupPlate == nil then

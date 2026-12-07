@@ -183,7 +183,15 @@ end
 
 function Display.HidePreview(region)
   region.secretAuraSamplesActive = false
-  for _, sample in ipairs(region.secretAuraSamples or {}) do HideSample(sample.button) end
+  region.faPreviewSamplesHidden = nil
+  local hidden = true
+  if region.secretAuraSamples then
+    for _, sample in ipairs(region.secretAuraSamples) do
+      HideSample(sample.button)
+      if protectedHides[sample.button] then hidden = false end
+    end
+  end
+  region.faPreviewSamplesHidden = hidden and not region.secretAuraSamplesActive
 end
 
 -- ForeverAuras: one sample at its place in the display's own preview (not a
@@ -240,6 +248,7 @@ function Display.ShowPreview(region, data, StyleSample)
   -- (ArrangeFlowPreview moves it again afterwards).
   Display.RestorePreviewRegion(region)
   Display.HidePreview(region)
+  region.faPreviewSamplesHidden = nil
   region.secretAuraSamplesActive = true
   -- In a Modern Aura Group grouped by unit frame, one row per unit that has a
   -- frame, like a Dynamic Group's clones (the group lines them up).

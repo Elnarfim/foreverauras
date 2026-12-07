@@ -710,6 +710,11 @@ local function ReadWatchedCooldown(getter)
   return function(...)
     if current_aura_env and previewCooldownWatches[current_aura_env] then
       Private.ActivatePreviewCooldownWatches(current_aura_env.id)
+      -- Registering a preview watch can change the answer in this same frame.
+      if getter == "GetSpellCooldown" then
+        local id, ignoreRuneCD, showgcd, ignoreSpellKnown, track = ...
+        return WeakAuras.GetSpellCooldown(id, ignoreRuneCD, showgcd, ignoreSpellKnown, track)
+      end
     end
     return WeakAuras[getter](...)
   end

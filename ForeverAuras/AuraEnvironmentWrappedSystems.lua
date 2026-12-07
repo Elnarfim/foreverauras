@@ -65,41 +65,37 @@ Private.callbacks:RegisterCallback("Rename", OnRename)
 
 local WrapData = {
   C_Timer = {
-    { name = "After", arg = 2},
-    { name = "NewTimer", arg = 2},
-    { name = "NewTicker", arg = 2}
+    "After", "NewTimer", "NewTicker"
   }
 }
 
---- @type fun(id: auraId, cloneId: string, system: any, funcs: {name: string, arg: number}[])
+--- @type fun(id: auraId, cloneId: string, system: any, funcs: string[])
 --- @return table wrappedSystem
 local function Wrap(id, cloneId, system, funcs)
   local wrappedSystem = {}
-  for _, data in ipairs(funcs) do
-    wrappedSystem[data.name] = function(...)
-      local packed = SafePack(...)
-      local oldArg = select(data.arg, ...)
-      if type(oldArg) == "function" then
-        packed[data.arg] = function(...)
-          -- Timed as "aura <id> timer" while profiling runs. Both paths are
-          -- protected so the profiling system is always stopped.
-          local timing = Private.handlerTiming
-          local label = timing and ("aura " .. tostring(id) .. " timer")
-          if timing then Private.StartProfileSystem(label) end
-          local region = WeakAuras.GetRegion(id, cloneId)
-          if region then
-            Private.ActivateAuraEnvironmentForRegion(region)
-            xpcall(oldArg, Private.GetErrorHandlerId(id, L["Callback function"]), ...)
-            Private.ActivateAuraEnvironment()
-          elseif timing then
-            xpcall(oldArg, geterrorhandler(), ...)
-          else
-            oldArg(...)
-          end
-          if timing then Private.StopProfileSystem(label) end
+  for _, name in ipairs(funcs) do
+    wrappedSystem[name] = function(...)
+      local delay, oldArg = ...
+      if type(oldArg) ~= "function" then return system[name](...) end
+      local wrappedCallback = function(...)
+        -- Timed as "aura <id> timer" while profiling runs. Both paths are
+        -- protected so the profiling system is always stopped.
+        local timing = Private.handlerTiming
+        local label = timing and ("aura " .. tostring(id) .. " timer")
+        if timing then Private.StartProfileSystem(label) end
+        local region = WeakAuras.GetRegion(id, cloneId)
+        if region then
+          Private.ActivateAuraEnvironmentForRegion(region)
+          xpcall(oldArg, Private.GetErrorHandlerId(id, L["Callback function"]), ...)
+          Private.ActivateAuraEnvironment()
+        elseif timing then
+          xpcall(oldArg, geterrorhandler(), ...)
+        else
+          oldArg(...)
         end
+        if timing then Private.StopProfileSystem(label) end
       end
-      return system[data.name](SafeUnpack(packed))
+      return system[name](delay, wrappedCallback, select(3, ...))
     end
   end
   setmetatable(wrappedSystem, { __index = system, __metatable = false })
