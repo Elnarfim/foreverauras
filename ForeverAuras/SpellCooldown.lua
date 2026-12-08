@@ -19,7 +19,7 @@ local ReadSpellCooldownInfo
 
 -- isOnGCD is authoritative only while handling SPELL_UPDATE_COOLDOWN.
 function Private.UpdateSpellCooldownGCD(spellID)
-  local info = ReadSpellCooldownInfo(spellID)
+  local info = ReadSpellCooldownInfo(spellID, "cooldown info query (GCD flags)")
   local wasOnGCD = gcdStates[spellID] == true
   gcdStates[spellID] = nil
   -- Only cache an explicit public flag; an unavailable/secret value is unknown.
@@ -106,14 +106,24 @@ end
 -- restriction event since - each of those invalidates the cache, so a second
 -- event in the same frame reads afresh). The answer is stored as given, nil
 -- included; nothing in it is compared here. No update is delayed by this.
-function ReadSpellCooldownInfo(spellID)
+function ReadSpellCooldownInfo(spellID, counter)
   BeginCacheFrame()
   local base = baseCache[spellID]
   if not base then base = {}; baseCache[spellID] = base end
   local info = C_Spell.GetSpellCooldown(spellID)
   base.rawInfo, base.rawGeneration = info, cacheGeneration
-  Private.HitchCount("cooldown info query (GCD flags)")
+  Private.HitchCount(counter)
   return info
+end
+
+-- The immediate numeric check for the named spell can use this callback's raw answer.
+-- Full sweeps and independent public callers read the game again.
+function Private.NamedEventCooldownInfo(spellID)
+  local base = baseCache[spellID]
+  if cooldownCacheFrame == GetTime() and base and base.rawGeneration == cacheGeneration then
+    local info = base.rawInfo
+    if info and not hasanysecretvalues(info.startTime, info.duration, info.isEnabled, info.modRate) then return info end
+  end
 end
 
 -- Called when a cooldown event arrives: a cast finishing and the cooldown it
@@ -184,13 +194,15 @@ function ReadSpellBase(spellID, wantFreshGCD)
   if not base then base = {}; baseCache[spellID] = base end
   base.generation = cacheGeneration
   local info
-  if base.rawGeneration == cacheGeneration then
-    -- (1.3.6-cd.1) the GCD sweep read this spell in this generation: its answer is reused
+  local rawAvailable = base.rawGeneration == cacheGeneration
+  if rawAvailable then
+    -- The GCD sweep or the displayed wand comparison already read the raw clock.
     info = base.rawInfo
-    Private.HitchCount("cooldown info shared (GCD flags)")
+    Private.HitchCount("cooldown raw info shared")
     Private.HitchCount("cooldown base query", 1)
   else
     info = C_Spell.GetSpellCooldown(spellID)
+    if spellID == 5019 then base.rawInfo, base.rawGeneration = info, cacheGeneration end
     Private.HitchCount("cooldown base query", 2)
   end
   local charges = C_Spell.GetSpellCharges(spellID)
@@ -216,10 +228,25 @@ function ReadSpellBase(spellID, wantFreshGCD)
   Private.HitchCount("cooldown spell read")
   Private.HitchCount("cooldown base query", charges and 3 or 2)
   -- An earlier GCD sweep may predate the first swipe, even in this frame.
-  if wantFreshGCD and base.rawGeneration ~= cacheGeneration and info and base.cooldown then
+  if wantFreshGCD and not rawAvailable and info and base.cooldown then
     return base, cacheGeneration
   end
   return base
+end
+
+-- The wand comparison only uses Shoot's start and duration. Keep the same
+-- snapshot as other displayed cooldowns without fetching its charges, count
+-- and filtered duration. A configured Shoot icon still requests those itself.
+local function ReadShootCooldownInfo()
+  local base = baseCache[5019]
+  local info
+  if base and base.rawGeneration == cacheGeneration then
+    info = base.rawInfo
+  else
+    info = ReadSpellCooldownInfo(5019, "cooldown wand comparison query")
+  end
+  if not info then knownOnCooldown[5019] = nil end
+  return info
 end
 
 -- Fills `result` for one variant from the spell's base reads. Returns true
@@ -248,8 +275,7 @@ function FillSpellCooldownData(result, base, spellID, track, showGCD, showLossOf
   if info and info.isEnabled and holding then
     local start, length = info.startTime, info.duration
     if not issecretvalue(start) and not issecretvalue(length) and type(start) == "number" and type(length) == "number" and length > 0 then
-      local shootBase = ReadSpellBase(5019)
-      local shoot = shootBase and shootBase.info
+      local shoot = ReadShootCooldownInfo()
       if shoot and not issecretvalue(shoot.startTime) and not issecretvalue(shoot.duration)
          and shoot.startTime == start and shoot.duration == length then
         wandLockout = true

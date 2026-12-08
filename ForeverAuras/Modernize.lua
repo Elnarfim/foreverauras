@@ -2561,6 +2561,9 @@ function Private.Modernize(data, oldSnapshot)
   -- Migrate event aliases regardless of the imported schema version.
   for _, entry in ipairs(data.triggers or {}) do
     Private.MigrateCDMCooldownTrigger(entry.trigger)
+    if entry.trigger and entry.trigger.type == "secretAura" and (data.internalVersion < 94 or entry.trigger.secretGroupResult) then
+      Private.BlizzardAuraDisplay.InitializeGroupMatchOptions(data, entry.trigger, data.internalVersion < 94)
+    end
   end
 
   data.internalVersion = max(data.internalVersion or 0, WeakAuras.InternalVersion())

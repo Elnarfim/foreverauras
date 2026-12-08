@@ -2335,6 +2335,8 @@ do
     timing.Finish(kind, started, accounted)
   end
 
+  local ReadNamedSpellCooldown
+
   local function CheckGCD(deferEvent)
     if C_Secrets.ShouldSpellCooldownBeSecret(GCD_REFERENCE_SPELL) then
       if deferEvent then return "GCD_UPDATE" end
@@ -2834,7 +2836,7 @@ do
       return true
     end,
 
-    CheckSpellCooldown = function(self, effectiveSpellId, runeDuration)
+    CheckSpellCooldown = function(self, effectiveSpellId, runeDuration, namedEvent)
       if C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId) then
         local detail = self.data[effectiveSpellId]
         -- Real readiness keeps advancing even when the displayed timer is a test.
@@ -2949,10 +2951,11 @@ do
         return
       end
       secretPolled[effectiveSpellId] = nil
+      local readCooldown = namedEvent and ReadNamedSpellCooldown or WeakAuras.GetSpellCooldownUnified
       local charges, maxCharges, startTime, duration, unifiedCooldownBecauseRune,
         startTimeCooldown, durationCooldown, cooldownBecauseRune, startTimeCharges, durationCharges,
         spellCount, unifiedModRate, modRate, modRateCharges, paused
-        = WeakAuras.GetSpellCooldownUnified(effectiveSpellId, runeDuration);
+        = readCooldown(effectiveSpellId, runeDuration);
 
       local time = GetTime();
 
@@ -3414,7 +3417,10 @@ do
           return
         end
         SpellDetails.quietSecretCheck = quiet or nil
-        Private.CheckCooldownReady(spellId)
+        -- Rune checks can publish an event before the named spell is checked. A listener
+        -- may then see newer data, so that path keeps its independent public read.
+        local namedEvent = spellId and not next(runes)
+        Private.CheckCooldownReady(spellId, nil, nil, nil, namedEvent)
         if spellId then
           SpellDetails.quietSecretCheck = true
           RunCooldownWork("spells", SpellDetails.CheckSecretCooldownsOnGCD, SpellDetails, spellId)
@@ -3778,7 +3784,7 @@ do
 
   ---@param id string
   ---@param runeDuration? number
-  function WeakAuras.GetSpellCooldownUnified(id, runeDuration)
+  local function ReadSpellCooldownUnified(id, runeDuration, eventInfo)
     local startTimeCooldown, durationCooldown, enabled, modRate
     if GetSpellCooldown then
       startTimeCooldown, durationCooldown, enabled, modRate = GetSpellCooldown(id)
@@ -3786,7 +3792,7 @@ do
         enabled = enabled == 1 and true or false
       end
     else
-      local spellCooldownInfo = C_Spell.GetSpellCooldown(id);
+      local spellCooldownInfo = eventInfo or C_Spell.GetSpellCooldown(id)
       if spellCooldownInfo then
         startTimeCooldown = spellCooldownInfo.startTime
         durationCooldown = spellCooldownInfo.duration
@@ -3899,6 +3905,19 @@ do
     return charges, maxCharges, startTime, duration, unifiedCooldownBecauseRune,
            startTimeCooldown, durationCooldown, cooldownBecauseRune, startTimeCharges, durationCharges,
            count, unifiedModRate, modRate, modRateCharges, disabled
+  end
+
+  function WeakAuras.GetSpellCooldownUnified(id, runeDuration)
+    return ReadSpellCooldownUnified(id, runeDuration)
+  end
+
+  local publicCooldownReader = WeakAuras.GetSpellCooldownUnified
+  function ReadNamedSpellCooldown(id, runeDuration)
+    -- Custom hooks and the legacy tuple API keep their public entry point.
+    if WeakAuras.GetSpellCooldownUnified ~= publicCooldownReader or GetSpellCooldown then
+      return WeakAuras.GetSpellCooldownUnified(id, runeDuration)
+    end
+    return ReadSpellCooldownUnified(id, runeDuration, Private.NamedEventCooldownInfo(id))
   end
 
   ---@type fun(id): boolean|nil
@@ -4068,7 +4087,7 @@ do
   -- A GCD event found by a budgeted pass that did not finish; sent when it does.
   local pendingGcdEvent
   ---@type fun(spell: number|string?, skipItems: boolean?, budget: number?): boolean
-  function Private.CheckCooldownReady(spell, skipItems, budget, maxSpells)
+  function Private.CheckCooldownReady(spell, skipItems, budget, maxSpells, namedEvent)
     local timing = Private.cooldownHitchTiming
     local readyStart, readyAccounted, started, accounted
     if timing then readyStart, readyAccounted = timing.Begin() end
@@ -4080,7 +4099,7 @@ do
       if SpellDetails.data[spell] then
         if timing then started, accounted = timing.Begin() end
         Private.HitchCount("cooldown single-check spell")   -- (dev.104) the hitch capture's counters
-        SpellDetails:CheckSpellCooldown(spell, runeDuration)
+        SpellDetails:CheckSpellCooldown(spell, runeDuration, namedEvent)
         if timing then timing.Finish("spells", started, accounted) end
       end
     else
@@ -4525,7 +4544,7 @@ function WeakAuras.WatchUnitChange(unit)
         end
       end,
       UNIT_TARGET = function(unit, eventsToSend)
-        handleUnit(unit .. "target", eventsToSend, unitUpdate, reactionInit)
+        handleUnit(unit, eventsToSend, unitUpdate, reactionInit)
       end,
       GROUP_ROSTER_UPDATE = function(_, eventsToSend)
         for unit in pairs(watchUnitChange.rosterUnits) do
@@ -4545,6 +4564,11 @@ function WeakAuras.WatchUnitChange(unit)
     }
 
     watchUnitChange:SetScript("OnEvent", function(self, event, unit)
+      -- UNIT_TARGET names the unit whose target changed. Only its target token is watched here.
+      if event == "UNIT_TARGET" then
+        unit = unit .. "target"
+        if not self.trackedUnits[unit] then return end
+      end
       if (event == "NAME_PLATE_UNIT_ADDED" or event == "NAME_PLATE_UNIT_REMOVED" or event == "UNIT_FACTION")
         and not self.trackedUnits[unit] then return end
       Private.StartProfileSystem("generictrigger unit change");

@@ -3600,7 +3600,7 @@ Private.update_categories = {
   },
   {
     name = "trigger",
-    fields = {"triggers"},
+    fields = {"triggers", "alwaysClone", "flowOne"},
     default = true,
     label = L["Trigger"],
   },

@@ -45,8 +45,18 @@ function OptionsPrivate.ModernAuraLimitNotice(data, maximum)
     if maximum then return L["Aura(s) Missing limits this to 1. Choose Aura(s) Found to change it."] end
     return L["Auto-Clone is off for Aura(s) Missing. Choose Aura(s) Found to use it."]
   elseif showOn == "showAlways" then
-    if maximum then return L["Always limits this to 1. Choose Aura(s) Found to change it."] end
-    return L["Auto-Clone is off for Always. Choose Aura(s) Found to use it."]
+    if not display.IsSingleUnit(trigger) or display.UnitPlacedMissing(data, trigger) then
+      return L["Always shows one icon per unit in this layout."]
+    elseif display.StackFilter(trigger) or display.TotalFilter(trigger) == "=" or display.TotalFilter(trigger) == ">=" then
+      return L["Always shows one icon with this stack or duration filter."]
+    elseif not display.CanCloneAlways(data, trigger) then
+      return L["Always shows one icon in this group layout."]
+    elseif display.FlowLimit(data) == 1 then
+      return L["The group's maximum is one icon."]
+    elseif display.IsSingle(trigger, data) then
+      return L["Turn on Auto-Clone on the Trigger tab to show more matches."]
+    end
+    return ""
   elseif display.StackGate(data, trigger) then
     if maximum then return L["Locked at 1. Untick Stack Count to change it."] end
     return L["Auto-Clone is off. Untick Stack Count to use it."]
@@ -72,8 +82,12 @@ function OptionsPrivate.GetSecretAuraSettings(data)
   end
   local function Disabled() return not Display.Enabled(data) end
   local args = {__title = L["Aura (Modern) Settings"], __order = 8, __collapsed = true}
+  local function GroupResult()
+    local trigger = Display.GetSavedTrigger(data)
+    return Display.GroupMatchControls(data, trigger)
+  end
   args.sortMethod = {
-    type = "select", name = L["Sort by"], disabled = Disabled, values = Display.sortMethods,
+    type = "select", name = L["Sort by"], disabled = Disabled, hidden = GroupResult, values = Display.sortMethods,
     sorting = {"Default", "ExpirationOnly", "Expiration", "NameOnly", "Name", "ImportantOnly", "BigDefensive", "UnitFrameDebuff", "AuraInstanceIDOnly"},
     -- The saved trigger: GetTrigger returns a copy when a Blizzard
     -- classification is set, and a choice written there was lost.
@@ -90,7 +104,7 @@ function OptionsPrivate.GetSecretAuraSettings(data)
     end,
   }
   args.sortReverse = {
-    type = "toggle", name = L["Reverse Sort"], disabled = Disabled,
+    type = "toggle", name = L["Reverse Sort"], disabled = Disabled, hidden = GroupResult,
     desc = L["Reverse the selected order. For Remaining time, later expirations and permanent auras come first."],
     get = function() local trigger = Display.GetSavedTrigger(data); return trigger and trigger.sortReverse or false end,
     set = function(_, value)
@@ -140,9 +154,17 @@ function OptionsPrivate.GetSecretAuraSettings(data)
   args.maxIcons = {
     type = "range", name = L["Maximum icons"], order = 3.3, min = 1, softMax = 40, step = 1, disabled = Disabled,
     desc = L["Maximum auras per unit. Drag up to 40, or type a larger number."],
-    get = function() return Display.PreviewUsesOnePosition(data) and 1 or Settings().maxIcons or 10 end,
+    get = function()
+      if Display.PreviewUsesOnePosition(data) then return 1 end
+      if Display.RawShowOn(Display.GetSavedTrigger(data)) == "showAlways" then return data.alwaysMax or Settings().maxIcons or 10 end
+      return Settings().maxIcons or 10
+    end,
     set = function(_, value)
-      OptionsPrivate.SetModernAuraMaximum(data, value)
+      if Display.RawShowOn(Display.GetSavedTrigger(data)) == "showAlways" then
+        data.alwaysMax = value
+      else
+        OptionsPrivate.SetModernAuraMaximum(data, value)
+      end
       WeakAuras.Add(data)
     end,
   }
@@ -272,7 +294,10 @@ function OptionsPrivate.PrepareSecretDisplayOptions(data, groups)
             end
             option.values = points
           elseif key == "text_text" or key == "displayText" then
-            option.desc = L["Use %p for duration, %s for stacks or %n for the aura name. Each code needs its own text element. Literal text is also supported."]
+            local trigger = Display.GetSavedTrigger(data)
+            if not Display.GroupMatchControls(data, trigger) then
+              option.desc = L["Use %p for duration, %s for stacks or %n for the aura name. Each code needs its own text element. Literal text is also supported."]
+            end
           end
           local formatKey = key:match("^text_text_format_(.+)$") or key:match("^displayText_format_(.+)$")
           if formatKey and not timeFields[formatKey] and not formatKey:match("^footer") then

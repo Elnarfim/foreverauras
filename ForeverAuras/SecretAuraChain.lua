@@ -271,6 +271,9 @@ function Display.FlowChain(data)
   local why = ChainShapeProblem(data, trigger)
   if why == "group" then return nil end
   if not Display.ChainEnabled() then return nil, "switch" end
+  -- Editing a sibling can leave the old Always list awaiting its rebuild.
+  -- Its translated native edge must retire before the deep cell chain binds.
+  if not why and Display.FlowAlwaysBlocksChain and Display.FlowAlwaysBlocksChain(Display.FlowGroup(data), data) then return nil, "group" end
   -- ForeverAuras (dev.70): a display being built under aura restrictions
   -- takes its ordinary construction for now (BlizzardAuraDisplay.lua,
   -- native.chainDeferred); it is built again as chained when they end.
@@ -1751,6 +1754,7 @@ function Display.EnsureMeasureChain(region, data, native, instance, opts)
     local okA, made = pcall(Display.CreateAuraContainer, region, data)
     if not okA then return Fail("the measurement container: " .. tostring(made)) end
     instance[opts.containerKey], instance[opts.containerKey .. "Active"] = made, false
+    instance[opts.containerKey .. "Unit"] = nil
     made.faMeasureChain = mc
     mc.buttons = {}
     local okS, errS = pcall(function()

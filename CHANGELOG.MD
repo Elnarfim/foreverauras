@@ -1,5 +1,25 @@
 # Changelog
 ## VERSIONS
+## 1.4.44
+- Group Debuff rows on the screen no longer show slots for pets that don't exist
+
+## 1.4.43
+- Aura (Modern) buff icons can now watch your whole Smart Group, Party or Raid
+- Group buff icons follow the Ignore Self, class and name filters, and can include pets
+- Auto-Clone group icons can show who cast the buff
+- Group debuff rows on the screen can now use Aura(s) Missing and Always, with one slot per member
+- Debuff icons for group members can show the member's name with %unitName
+
+## 1.4.41
+- Fixed an Always display with Auto-Clone ticked showing only one icon because of an unused filter on a neighboring display
+- Fixed copying, pasting or updating an aura changing its Auto-Clone setting
+
+## 1.4.40
+- Auto-Clone now works with Show On: Always. Tick it to show every match, with a placeholder when there are none. It is off by default, so existing displays are unchanged.
+- Auto-Clone can be turned off for a single display inside a Modern Aura Group, so it shows one aura.
+- Debuff and buff lists with no spells selected now preview up to three icons with Auto-Clone on, and one with it off.
+- The Auto-Clone box is hidden when Show On is set to Aura(s) Missing.
+
 ## 1.4.38
 - Group icons in the ForeverAuras list now always show the same way, instead of some being covered by a border.
 

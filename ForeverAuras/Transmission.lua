@@ -656,6 +656,29 @@ local function ImportNow(data, children, target, linkedAuras, sender, callbackFu
   end
 end
 
+local function PrepareImport(data, children, version, target)
+  local parents = {}
+  if children then
+    if data.id then parents[data.id] = data end
+    if version < 2000 then data.controlledChildren = {} end
+    for _, child in ipairs(children) do
+      if child.id and child.controlledChildren then parents[child.id] = child end
+      if version < 2000 then
+        tinsert(data.controlledChildren, child.id)
+        child.parent = data.id
+      end
+    end
+  end
+  target = target or (data.uid and Private.GetDataByUID(data.uid))
+  local display = Private.BlizzardAuraDisplay
+  display.PrepareGroupImport(data, target and target.parent and WeakAuras.GetData(target.parent))
+  WeakAuras.PreAdd(data)
+  for _, child in ipairs(children or {}) do
+    display.PrepareGroupImport(child, parents[child.parent])
+    WeakAuras.PreAdd(child)
+  end
+end
+
 function WeakAuras.Import(inData, target, callbackFunc, linkedAuras)
   local data, children, version
   if type(inData) == 'string' then
@@ -694,16 +717,6 @@ function WeakAuras.Import(inData, target, callbackFunc, linkedAuras)
     return ImportNow(data, children, target, linkedAuras, nil, callbackFunc)
   end
 
-  if version < 2000 then
-    if children then
-      data.controlledChildren = {}
-      for i, child in ipairs(children) do
-        tinsert(data.controlledChildren, child.id)
-        child.parent = data.id
-      end
-    end
-  end
-
   if type(target) ~= 'nil' then
     local uid = type(target) == 'table' and target.uid or target
     local targetData = Private.GetDataByUID(uid)
@@ -716,12 +729,7 @@ function WeakAuras.Import(inData, target, callbackFunc, linkedAuras)
       return false, "Invalid update target, uids don't match."
     end
   end
-  WeakAuras.PreAdd(data)
-  if children then
-    for _, child in ipairs(children) do
-      WeakAuras.PreAdd(child)
-    end
-  end
+  PrepareImport(data, children, version, target)
 
   tooltipLoading = nil;
   return ImportNow(data, children, target, linkedAuras, nil, callbackFunc)
@@ -1012,21 +1020,7 @@ local function HandleComm(prefix, message, distribution, sender, channel)
     if(received.m == "d") then
       tooltipLoading = nil;
       local data, children, version = received.d, received.c, received.v
-      WeakAuras.PreAdd(data)
-      if children then
-        for _, child in ipairs(children) do
-          WeakAuras.PreAdd(child)
-        end
-      end
-      if version < 2000 then
-        if children then
-          data.controlledChildren = {}
-          for i, child in ipairs(children) do
-            tinsert(data.controlledChildren, child.id)
-            child.parent = data.id
-          end
-        end
-      end
+      PrepareImport(data, children, version)
 
       ItemRefTooltip:Hide()
       ImportNow(data, children, nil, nil, sender)
