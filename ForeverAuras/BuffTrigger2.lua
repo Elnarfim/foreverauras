@@ -2027,9 +2027,7 @@ do
           -- incremental
           if unitAuraUpdateInfo.addedAuras ~= nil then
             for _, aura in ipairs(unitAuraUpdateInfo.addedAuras) do
-              local isHelpful = not C_UnitAuras.IsAuraFilteredOutByInstanceID(unit, aura.auraInstanceID, "HELPFUL")
-              local isHarmful = not C_UnitAuras.IsAuraFilteredOutByInstanceID(unit, aura.auraInstanceID, "HARMFUL")
-              if (isHelpful and filter == "HELPFUL") or (isHarmful and filter == "HARMFUL") then
+              if not C_UnitAuras.IsAuraFilteredOutByInstanceID(unit, aura.auraInstanceID, filter) then
                 HandleAura(aura)
               end
             end
@@ -2037,9 +2035,7 @@ do
 
           if unitAuraUpdateInfo.updatedAuraInstanceIDs ~= nil then
             for _, auraInstanceID in ipairs(unitAuraUpdateInfo.updatedAuraInstanceIDs) do
-              local isHelpful = not C_UnitAuras.IsAuraFilteredOutByInstanceID(unit, auraInstanceID, "HELPFUL")
-              local isHarmful = not C_UnitAuras.IsAuraFilteredOutByInstanceID(unit, auraInstanceID, "HARMFUL")
-              if (isHelpful and filter == "HELPFUL") or (isHarmful and filter == "HARMFUL") then
+              if not C_UnitAuras.IsAuraFilteredOutByInstanceID(unit, auraInstanceID, filter) then
                 local aura = C_UnitAuras.GetAuraDataByAuraInstanceID(unit, auraInstanceID)
                 HandleAura(aura)
               end

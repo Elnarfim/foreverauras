@@ -249,7 +249,33 @@ function Trigger.GetName() return "Aura (Modern)" end
 function Trigger.CanHaveTooltip() return false end
 function Trigger.SetToolTip() return false end
 function Trigger.GetOverlayInfo() return {} end
-function Trigger.GetAdditionalProperties() return {} end
+function Trigger.GetAdditionalProperties(data, triggernum)
+  local trigger = data.triggers[triggernum].trigger
+  local mode = Display.GroupMatchMode and Display.GroupMatchMode(data, trigger)
+  if not mode then
+    if Display.SupportsDebuffRecipientText and Display.SupportsDebuffRecipientText(data, trigger) then
+      return {unitName = {display = L["Unit Name"]}}
+    end
+    return {}
+  end
+  local properties = {
+    matchCount = {display = L["Match Count"]},
+    matchCountPerUnit = {display = L["Match Count per Unit"]},
+    unitCount = {display = L["Units Affected"]},
+    maxUnitCount = {display = L["Total Units"]},
+  }
+  if mode == "clones" or mode == "perUnit" then
+    properties.unit = {display = L["Unit"], formatter = "Unit", formatterArgs = {color = "class"}}
+    properties.unitName = {display = L["Unit Name"]}
+    properties.role = {display = L["Assigned Role"]}
+    properties.roleIcon = {display = L["Assigned Role Icon"]}
+    properties.raidMark = {display = L["Raid Mark"]}
+    properties.casterName = {display = L["Caster Name"]}
+    properties.debuffClass = {display = L["Debuff Class"]}
+  end
+  return properties
+end
+Display.GetGroupMatchTextProperties = Trigger.GetAdditionalProperties
 function Trigger.GetProgressSources(data, triggernum, values)
   table.insert(values, {trigger = triggernum, property = "value", type = "number", display = L["Aura (Modern)"], total = "total"})
 end

@@ -47,6 +47,10 @@ end
 
 function OptionsPrivate.SaveAuraTrigger(data, triggernum)
   Editor.Resolve(data, triggernum)
+  local trigger = data.triggers[triggernum].trigger
+  if trigger.type == "secretAura" then
+    OptionsPrivate.Private.BlizzardAuraDisplay.InitializeGroupMatchOptions(data, trigger)
+  end
   WeakAuras.Add(data)
 end
 
@@ -122,7 +126,7 @@ function Editor.AddOptions(options, data, triggernum)
     -- everywhere; "=" and ">=" are drawn by a clip (Icons on screen). "=" also
     -- replaces every learned or described duration (glows).
     options.useTotal = {type = "toggle", name = L["Total Duration"], order = 10.05, width = WeakAuras.normalWidth,
-      desc = L["Choose = to match this duration and use it to time glows."],
+      descStyle = "none",
       hidden = function() return Gained() end,
       get = function() return trigger.secretUseTotal or false end,
       set = function(_, value)
@@ -131,11 +135,13 @@ function Editor.AddOptions(options, data, triggernum)
         Save()
       end}
     options.totalOperator = {type = "select", name = L["Operator"], order = 10.06, width = WeakAuras.halfWidth,
+      descStyle = "none",
       values = display.totalOperators, sorting = {"=", "<=", ">="},
       hidden = function() return Gained() or not trigger.secretUseTotal end,
       get = function() return trigger.secretTotalOperator or "=" end,
       set = function(_, value) trigger.secretTotalOperator = value; Save() end}
     options.total = {type = "input", name = L["Total Duration"], order = 10.07, width = WeakAuras.halfWidth,
+      descStyle = "none",
       hidden = function() return Gained() or not trigger.secretUseTotal end,
       validate = function(_, value) return ValidSeconds(value) end,
       get = function() return trigger.secretTotal and tostring(trigger.secretTotal) or "" end,
@@ -170,6 +176,11 @@ function Editor.AddOptions(options, data, triggernum)
       set = function(_, value) trigger.secretStacks = tonumber(value); Save() end}
     options.useStacksSpace = {type = "description", name = "", order = 10.088, width = WeakAuras.normalWidth,
       hidden = function() return Gained() or trigger.secretUseStacks end}
+    if display.GroupMatchControls(data, trigger) then
+      display.InitializeGroupMatchOptions(data, trigger)
+      OptionsPrivate.AddAuraShowOptions(options, data, triggernum, true)
+      return
+    end
     options.show_settings_header = {type = "header", name = L["Show and Clone Settings"], order = 69.91}
     -- Same label/selector pair and values as Aura (Legacy). Aura(s) Found keeps
     -- the list behaviour; Missing and Always draw one aura (SecretAuraSingle.lua).
@@ -224,18 +235,62 @@ function Editor.AddOptions(options, data, triggernum)
       end,
       get = function() return trigger.unitExists or false end,
       set = function(_, value) trigger.unitExists = value or nil; Save() end}
+    -- ForeverAuras (1.4.39-dev.2): Auto-Clone is no longer locked for every
+    -- member of a Modern Aura Group. On an ordinary list it switches that one
+    -- member between one aura and the group's limit (data.flowOne, read by
+    -- Display.RawMaxAuras). It stays locked, with the reason shown below it,
+    -- where a per-member count cannot be kept (Display.FlowOneProblem).
     local function CloneControlDisabled()
-      return display.GetSavedTrigger(data) ~= trigger or not display.Enabled(data)
-        or display.FlowGroup(data) ~= nil or display.PreviewUsesOnePosition(data)
+      if display.GetSavedTrigger(data) ~= trigger or not display.Enabled(data) then return true end
+      if display.RawShowOn(trigger) == "showAlways" then
+        return not display.CanCloneAlways(data, trigger) or display.FlowLimit(data) == 1
+      end
+      return (display.FlowGroup(data) ~= nil and display.FlowOneProblem(data) ~= nil)
+        or display.PreviewUsesOnePosition(data)
+    end
+    local function FlowOneProblem()
+      return display.FlowGroup(data) ~= nil and display.FlowOneProblem(data) or nil
     end
     options.showClones = {type = "toggle", name = L["Auto-Clone (Show All Matches)"], order = 72, width = "full",
+      -- ForeverAuras (1.4.39-dev.5, Dan's request): no Auto-Clone box with
+      -- Show On: Aura(s) Missing, as in Aura (Legacy). A missing aura is one
+      -- thing to show; there are no matches to clone.
+      hidden = function() return display.RawShowOn(trigger) == "showOnMissing" end,
       disabled = CloneControlDisabled,
       get = function()
+        if display.RawShowOn(trigger) == "showAlways" then
+          return display.GetSavedTrigger(data) == trigger and display.Enabled(data) and not display.IsSingle(trigger, data)
+        end
+        -- ForeverAuras (1.4.39-dev.2): in a group the tick shows the member's
+        -- own choice where it applies, and is on where it does not (a locked
+        -- row shows several whatever was saved).
+        if display.FlowGroup(data) then
+          return display.GetSavedTrigger(data) == trigger and display.Enabled(data)
+            and not display.PreviewUsesOnePosition(data)
+            and (not data.flowOne or FlowOneProblem() ~= nil)
+        end
         return display.GetSavedTrigger(data) == trigger and display.Enabled(data)
           and not display.PreviewUsesOnePosition(data) and display.MaxAuras(data) > 1
       end,
       set = function(_, value)
         if CloneControlDisabled() then return end
+        if display.RawShowOn(trigger) == "showAlways" then
+          data.alwaysClone = value == true or nil
+          local settings = data.blizzardAuraDisplay or {}
+          if value and not display.FlowGroup(data) and (data.alwaysMax or settings.maxIcons) == 1 then
+            data.alwaysMax = settings.previousMaxIcons and settings.previousMaxIcons > 1 and settings.previousMaxIcons or 10
+          end
+          Save()
+          return
+        end
+        -- ForeverAuras (1.4.39-dev.2): inside a Modern Aura Group only the
+        -- member's own choice changes. Maximum auras is left as saved, so the
+        -- display behaves as before once it is taken out of the group.
+        if display.FlowGroup(data) then
+          data.flowOne = (not value) or nil
+          Save()
+          return
+        end
         local settings = data.blizzardAuraDisplay or {}
         if value == ((settings.maxIcons or 10) > 1) then return end
         OptionsPrivate.SetModernAuraMaximum(data, value and (settings.previousMaxIcons or 10) or 1)
@@ -243,16 +298,25 @@ function Editor.AddOptions(options, data, triggernum)
       end}
     options.combineMode = {type = "select", name = L["Preferred Match"], order = 72.6, width = WeakAuras.normalWidth,
       values = OptionsPrivate.Private.bufftrigger_2_preferred_match_types, get = function() return trigger.combineMode or "showLowest" end, disabled = true}
-    options.nativeShowNotice = {type = "description", order = 72.1, width = "full", fontSize = "small",
-      name = function()
-        if display.GetSavedTrigger(data) ~= trigger or not display.Enabled(data) then
-          return L["Use Auto-Clone on the trigger selected under Display > Progress Source."]
-        elseif display.FlowGroup(data) then
-          return L["Auto-Clone is set by the group. Change the group's limit instead."]
-        elseif display.PreviewUsesOnePosition(data) then
-          return OptionsPrivate.ModernAuraLimitNotice(data, false)
+    options.showClones.desc = function()
+      if not CloneControlDisabled() then return end
+      if display.GetSavedTrigger(data) ~= trigger or not display.Enabled(data) then
+        return L["Use Auto-Clone on the trigger selected under Display > Progress Source."]
+      end
+      -- ForeverAuras (1.4.42-dev.6, Claude's dev.2 review): the two reasons a
+      -- Modern Aura Group keeps Auto-Clone on have no sentence in
+      -- ModernAuraLimitNotice, which answered "Auto-Clone is off. Untick
+      -- Remaining Time to use it." for a ticked box. The 1.4.39 sentences are
+      -- used here, as a tooltip only.
+      if display.RawShowOn(trigger) == "showOnActive" and not display.PreviewUsesOnePosition(data) then
+        local problem = FlowOneProblem()
+        if problem == "filter" then
+          return L["Auto-Clone stays on here: the stack or duration filter checks several auras first. The group's limit applies to what is shown."]
+        elseif problem == "sorted" then
+          return L["Auto-Clone stays on here: this group can sort matching displays together. The group's limit applies."]
         end
-        return L["Off shows the first match in your chosen order. On shows up to Maximum auras on the Display tab."]
-      end}
+      end
+      return OptionsPrivate.ModernAuraLimitNotice(data, false)
+    end
   end
 end

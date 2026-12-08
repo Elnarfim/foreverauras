@@ -8,7 +8,7 @@ local Private = select(2, ...)
 -- ForeverAuras (1.4.7-dev.5): 93, for the Aura (Modern) icon Inverse conversion (Modernize.lua). 92 is
 -- skipped on purpose: an export stamped 92 has been seen in a bug report, from a build that is not
 -- one of ours, so nothing may assume a "92" aura went through our conversion.
-local internalVersion = 93
+local internalVersion = 94
 
 -- Lua APIs
 local insert = table.insert

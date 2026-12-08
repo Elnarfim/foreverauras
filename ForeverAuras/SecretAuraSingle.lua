@@ -2,8 +2,8 @@
 -- Show On, Remaining Time and Total Duration for the Aura (Modern) trigger.
 --
 -- Aura(s) Found lists every matching aura in a native aura group. Aura(s)
--- Missing, Always and Remaining Time watch one unit and draw at most one aura
--- in the region's own rectangle (a "single" display).
+-- Missing and Remaining Time can draw a single aura. Always can draw a list
+-- of matches and a separate Missing look while that list is empty.
 --
 -- Nothing here reads aura state in combat; Blizzard's own bindings do the work:
 --   Missing: an invisible native group gives its container a width only while
@@ -71,7 +71,14 @@ end
 -- and use the gate instead (Display.RemainingGateRange). Without data it
 -- counts for every display type, which the gate conflict checks rely on.
 function Display.IsSingle(trigger, data)
-  if Display.ShowOn(trigger) ~= "showOnActive" then return true end
+  local showOn = Display.ShowOn(trigger)
+  if showOn == "showAlways" then
+    -- Always keeps its single placeholder and aura until this display explicitly enables cloning.
+    if not data or data.alwaysClone ~= true or not Display.CanCloneAlways(data, trigger) then return true end
+    local limit = Display.FlowLimit(data) or data.alwaysMax or (data.blizzardAuraDisplay and data.blizzardAuraDisplay.maxIcons)
+    return limit == 1
+  end
+  if showOn ~= "showOnActive" then return true end
   return UsesRemaining(trigger) and not (data and data.regionType ~= "icon")
 end
 
@@ -168,6 +175,36 @@ local function NeedsMissing(trigger)
 end
 Display.NeedsMissing = NeedsMissing
 
+-- A plain screen row can draw each eligible member with the ordinary native
+-- Missing clip. The member's identity is public. Blizzard alone controls how
+-- far each clip opens, including when aura values are restricted.
+function Display.ScreenMemberLayout(data, trigger)
+  if not data or data.regionType ~= "icon" or not trigger or trigger.type ~= "secretAura"
+    or trigger.debuffType ~= "HARMFUL" or not NeedsMissing(trigger)
+    or (trigger.unit ~= "group" and trigger.unit ~= "party" and trigger.unit ~= "raid")
+    or trigger.secretGained or trigger.useGroup_count or trigger.useMatch_count or trigger.useMatchPerUnit_count
+    or (Display.ShowOn(trigger) == "showAlways" and data.alwaysClone)
+    or Display.StackFilter(trigger) or Display.TotalFilter(trigger) then return nil end
+  local group = Display.FlowGroup(data)
+  local growth
+  if group then
+    if Display.FlowFrameMode(data) or Display.FlowGrid(group) or Display.MergesAcross(group)
+      or #(group.controlledChildren or {}) ~= 1 then return false end
+    growth = Display.FlowGrowthKey(group)
+  else
+    local settings = data.blizzardAuraDisplay
+    if data.anchorFrameType == "UNITFRAME" or Display.UsesNameplates(data) or Display.InDynamicGroup(data)
+      or (settings and tonumber(settings.perRow) and tonumber(settings.perRow) > 0) then return false end
+    growth = settings and settings.growth or "RIGHT"
+  end
+  if growth == "RIGHT" or growth == "LEFT" or growth == "UP" or growth == "DOWN" then return growth end
+  return false
+end
+
+function Display.ScreenMemberMissing(data, trigger)
+  return not not Display.ScreenMemberLayout(data, trigger)
+end
+
 -- Aura(s) Missing and Always on unit frames or nameplates: one Missing part per unit.
 function Display.UnitPlacedMissing(data, trigger)
   trigger = trigger or (data and Display.GetTrigger(data))
@@ -175,6 +212,17 @@ function Display.UnitPlacedMissing(data, trigger)
   local mode = Display.FrameAnchorType(data)
   if mode == "UNITFRAME" or mode == "NAMEPLATE" then return true end
   return not Display.FlowGroup(data) and Display.UsesNameplates(data)
+end
+
+-- Always uses a native list plus one independent presence group on a single
+-- unit. Per-unit and shared layouts need their own ownership of that space.
+function Display.CanCloneAlways(data, trigger)
+  if not data or not missingTypes[data.regionType] or Display.ShowOn(trigger) ~= "showAlways"
+    or not Display.IsSingleUnit(trigger) or Display.UnitPlacedMissing(data, trigger) then return false end
+  local total = Display.TotalFilter(trigger)
+  if total == "=" or total == ">=" or Display.StackFilter(trigger) then return false end
+  local group = Display.FlowGroup(data)
+  return not group or (Display.FlowCanCloneAlways and Display.FlowCanCloneAlways(data, group)) == true
 end
 
 -- A single aura is one aura at the region's corner.
@@ -187,7 +235,7 @@ function Display.Growth(data)
   -- A Modern Aura Group sets the growth of all its displays.
   local flowGrowth = Display.FlowGrowth(data)
   if flowGrowth then return Display.VisibleGrowth(flowGrowth) end
-  if DrawsOne(data) then return "RIGHT" end
+  if DrawsOne(data) and not Display.ScreenMemberMissing(data, Display.GetTrigger(data)) then return "RIGHT" end
   return data.blizzardAuraDisplay and data.blizzardAuraDisplay.growth or "RIGHT"
 end
 
@@ -204,7 +252,19 @@ function Display.RawMaxAuras(data)
   if DrawsOne(data) then return 1 end
   -- A Modern Aura Group sets the limit for all its displays.
   local limit = Display.FlowLimit(data)
-  if limit then return limit end
+  -- ForeverAuras (1.4.39-dev.2, Dan's request; Astra's dev.1 review): a member
+  -- whose Auto-Clone is unticked inside the group (data.flowOne) shows one
+  -- aura, the first in its own order; the group's limit rules every other
+  -- member. Only an ordinary list honours it: Display.FlowOneProblem names the
+  -- rows that cannot (sorted together with others, or filtered by stacks or
+  -- duration), and there the saved choice is kept but not applied. A member's
+  -- saved Maximum auras has never counted inside a group and still does not.
+  if limit then
+    if data.flowOne and Display.ShowOn(Display.GetTrigger(data)) == "showOnActive"
+      and Display.FlowOneProblem and not Display.FlowOneProblem(data) then return 1 end
+    return limit
+  end
+  if data.alwaysMax and Display.ShowOn(Display.GetTrigger(data)) == "showAlways" then return data.alwaysMax end
   return data.blizzardAuraDisplay and data.blizzardAuraDisplay.maxIcons or 10
 end
 
@@ -374,6 +434,11 @@ end
 
 -- Problems specific to the single-aura settings; nil when they can be drawn.
 function Display.ValidateSingle(data, trigger)
+  local mode = Display.GroupMatchMode and Display.GroupMatchMode(data, trigger)
+  if mode then
+    return (mode == "aggregate" and Display.GroupResultAppearanceProblem and Display.GroupResultAppearanceProblem(data, trigger))
+      or Display.GroupResultCountProblem(trigger)
+  end
   local totalProblem = Display.TotalFilterProblem(data, trigger)
   if totalProblem then return totalProblem end
   local stackProblem = Display.StackFilterProblem(data, trigger)
@@ -382,8 +447,17 @@ function Display.ValidateSingle(data, trigger)
   if remainingProblem then return remainingProblem end
   local fallbackProblem = Display.FallbackProblem(data)
   if fallbackProblem then return fallbackProblem end
-  if not Display.IsSingle(trigger, data) then return end
-  if not Display.IsSingleUnit(trigger) and not Display.UnitPlacedMissing(data, trigger) then
+  if not NeedsMissing(trigger) and not Display.IsSingle(trigger, data) then return end
+  local screenMembers = Display.ScreenMemberMissing(data, trigger)
+  if screenMembers then
+    local severity, reason = Display.SpellIDFilterNote(trigger)
+    if severity == "error" then return reason end
+  end
+  if not Display.IsSingleUnit(trigger) and not Display.UnitPlacedMissing(data, trigger) and not screenMembers then
+    if NeedsMissing(trigger) and trigger.debuffType == "HARMFUL"
+      and (trigger.unit == "group" or trigger.unit == "party" or trigger.unit == "raid") then
+      return L["This screen layout cannot draw a separate debuff reminder for each member."]
+    end
     return L["On the screen, Aura(s) Missing, Always and Remaining Time watch one unit: choose Player, Target, Focus, Pet, Target of Target, Target of Focus, Pet Target or a Specific Unit. Anchored to unit frames or nameplates, Missing and Always work for every unit."]
   end
   local showOn = Display.ShowOn(trigger)
@@ -480,6 +554,7 @@ local function ListTimerText(remaining, element)
   if element and element.text_text_format_p_time_legacy_floor then return tostring(math.floor(remaining)) end
   return tostring(math.ceil(remaining))
 end
+Display.GroupResultTimeText = ListTimerText
 
 -- A spell list may carry a plain timer (SetAuraSpellList: expirationTime and
 -- duration, ordinary numbers the aura read itself, e.g. a weapon enchant's
@@ -905,21 +980,35 @@ local function RefreshFollower(missing, key, unit, shown, force)
   return true
 end
 
-local function EnsurePresence(missing, region, data, filter, candidates, perUnit)
+local function RestrictionsActive()
+  return InCombatLockdown() or (C_Secrets and C_Secrets.ShouldAurasBeSecret())
+end
+
+local function EnsurePresence(missing, region, data, filter, candidates, perUnit, screenMode)
   missing.presenceActive = false
   local group = Display.FlowGroup(data)
-  if not group then
+  if (not group and not screenMode) or screenMode == "showAlways" then
     if missing.presence then missing.presence:SetEnabled(false); missing.presence:Hide() end
     return
   end
-  if missing.presenceFailed then return end
+  if missing.presenceFailed then
+    if not (screenMode and missing.retryPresence and not RestrictionsActive()) then return end
+    -- AddAuraGroup can raise after it has registered the key. Its partial
+    -- registration cannot be completed by adding the same group a second time.
+    local failed = missing.retryPresence
+    missing.retryPresence = nil
+    Display.RetireFrame(failed)
+    missing.presenceFailed = nil
+  end
   local presence = missing.presence
   if not presence then
-    presence = Display.CreateAuraContainer(region, data, nil, "presence")
+    presence = Display.CreateAuraContainer(region, data, screenMode and true, "presence")
     presence:SetEnabled(false)
     presence:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
     -- Placed on the region first, like every aura container; moved below.
-    presence:SetPoint("TOPLEFT", region, "TOPLEFT")
+    local point = screenMode and Display.GROWTH[Display.Growth(data)].far or "TOPLEFT"
+    presence:SetPoint(point, region, point)
+    presence.faPoint = point
     local layout = Display.FlowPresenceSize(data)
     local ok, err = pcall(presence.AddAuraGroup, presence, PRESENCE_GROUP, filter, {
       candidateFilters = candidates,
@@ -935,6 +1024,10 @@ local function EnsurePresence(missing, region, data, filter, candidates, perUnit
     if not ok then
       presence:Hide()
       missing.presenceFailed = true
+      if screenMode and RestrictionsActive() then
+        missing.retryPresence = presence
+        Display.NotePendingRelayout(region)
+      end
       Warn(data, L["Blizzard could not create the Modern Aura Group spacing: %s"]:format(tostring(err)))
       return
     end
@@ -947,6 +1040,10 @@ local function EnsurePresence(missing, region, data, filter, candidates, perUnit
     presence:SetAuraGroupEnabled(PRESENCE_GROUP, true)
   end
   missing.presenceBoundUnit = nil
+  if screenMode then
+    missing.presenceActive = true
+    return
+  end
   if perUnit then
     -- Keep the configured helper available for a second child added during
     -- play. A single child has no following icon to place on its unit frame.
@@ -1018,7 +1115,8 @@ end
 local FRAME_BUFFER = UIParent ~= nil and UIParent.SetIsFrameBuffer ~= nil and UIParent.SetFlattensRenderLayers ~= nil
 function Display.ErasedMissing(data, trigger, perUnit)
   return FRAME_BUFFER and data.regionType == "icon" and not perUnit and not Display.FlowGroup(data)
-    and Display.ShowOn(trigger) == "showAlways"
+    and Display.ShowOn(trigger) == "showAlways" and Display.IsSingle(trigger, data)
+    and not Display.ScreenMemberMissing(data, trigger)
 end
 
 -- The stage of a display whose Missing look is erased, for RefreshUnits:
@@ -1064,8 +1162,15 @@ local function EnsureMissing(single, region, data, trigger, instance)
   -- A container Blizzard refused is kept aside rather than recreated on every
   -- Apply; the warning stays until the next /reload.
   if single.missingFailed then
-    Warn(data, single.missingFailed)
-    return
+    if region.blizzardAuraDisplay.screenMemberMode and single.retryMissing and not RestrictionsActive() then
+      local failed = single.retryMissing
+      single.retryMissing = nil
+      Display.RetireFrame(failed)
+      single.missingFailed = nil
+    else
+      Warn(data, single.missingFailed)
+      return
+    end
   end
   local missing = single.missing
   local perUnit = instance ~= nil
@@ -1094,6 +1199,10 @@ local function EnsureMissing(single, region, data, trigger, instance)
     if not ok then
       container:Hide()
       single.missingFailed = L["Blizzard could not create the Aura(s) Missing display: %s"]:format(tostring(err))
+      if region.blizzardAuraDisplay.screenMemberMode and RestrictionsActive() then
+        single.retryMissing = container
+        Display.NotePendingRelayout(region)
+      end
       Warn(data, single.missingFailed)
       return
     end
@@ -1216,7 +1325,14 @@ local function EnsureMissing(single, region, data, trigger, instance)
     AnchorClip(0)
     clip:SetFrameLevel(region:GetFrameLevel() + 1)
   end
-  EnsurePresence(missing, region, data, filter, candidates, perUnit)
+  EnsurePresence(missing, region, data, filter, candidates, perUnit, region.blizzardAuraDisplay.screenMemberMode)
+  if region.blizzardAuraDisplay.screenMemberMode == "showOnMissing" and not missing.presenceActive then
+    missing.active = false
+    missing.clip:Hide()
+    return
+  end
+  missing.native.recipientInstance = region.blizzardAuraDisplay.recipientTextFields and instance or nil
+  missing.native.recipientFields = missing.native.recipientInstance and region.blizzardAuraDisplay.recipientTextFields or nil
   missing.container:SetFrameLevel(region:GetFrameLevel() + 1)
   -- (1.4.7-dev.11, Astra's dev.8 review, P2) the sample's own look: no followed source. Dropped before
   -- the styling below, which applies an active Inverse condition and would otherwise turn the swipe
@@ -1268,6 +1384,9 @@ local function DisableMissing(single)
   pcall(missing.container.SetAuraGroupEnabled, missing.container, MISSING_GROUP, false)
   missing.clip:Hide()
   missing.boundUnit = nil
+  if missing.native and missing.native.recipientInstance then
+    missing.native.recipientInstance, missing.native.recipientFields, missing.native.recipientName = nil, nil, nil
+  end
   if single.stage then single.hideUnusedStage = true end
 end
 
@@ -3298,14 +3417,42 @@ function Display.MigrateTotal(trigger)
   trigger.secretDuration = nil
 end
 
+-- Provision a later public roster slot through the same initializer as an
+-- initially eligible slot. Retry a refused construction once the normal
+-- restriction-end relayout re-applies the display.
+function Display.EnsureMemberMissing(region, data, trigger, instance)
+  local single = instance.single
+  if not single then return false end
+  if single.missing and single.missing.active then return true end
+  if instance.screenMissingRefused or single.missingFailed or (single.missing and single.missing.presenceFailed) then
+    -- This display may have been unloaded as combat ended. Its per-slot debt
+    -- survives that transition and is settled on its next unrestricted use.
+    local owed = single.retryMissing or (single.missing and single.missing.retryPresence) or instance.screenMissingRetry
+    if not owed or RestrictionsActive() then return false end
+    instance.screenMissingRefused, instance.screenMissingRetry = nil, nil
+  end
+  local ok, err = pcall(EnsureMissing, single, region, data, trigger, instance)
+  if ok and single.missing and single.missing.active then return true end
+  instance.screenMissingRefused = true
+  if not ok then
+    Display.NoteSlotFailure(instance, "member placeholder", err)
+    if RestrictionsActive() then
+      instance.screenMissingRetry = true
+      Display.NotePendingRelayout(region)
+    end
+  end
+  return false
+end
+
 -- Called from Display.Apply for every instance at safe time, after the list is
 -- configured and before units are bound. The single-aura parts use the first
 -- instance only; containers left from an earlier multi-unit list are retired.
 function Display.ConfigureSingle(instance, region, data, index)
   local trigger = Display.GetTrigger(data)
-  local perUnit = Display.UnitPlacedMissing(data, trigger)
+  local perUnit = region.blizzardAuraDisplay.screenMemberMode or Display.UnitPlacedMissing(data, trigger)
   local valid = (index == 1 or perUnit) and Display.ValidateSingle(data, trigger) == nil
   local isSingle = valid and Display.IsSingle(trigger, data)
+  local wantsMissing = valid and NeedsMissing(trigger)
   if valid and index == 1 then
     local lateX = Display.LateGlowSpec(data, trigger)
     Display.WatchAuraLearning(region, data, trigger, lateX)
@@ -3313,14 +3460,20 @@ function Display.ConfigureSingle(instance, region, data, index)
     Display.ReleaseAuraLearning(region)
   end
   local foundFollow = valid and not isSingle and Display.FoundFollow(data, trigger) ~= nil
-  if not isSingle and not foundFollow and not instance.single then return end
+  if not isSingle and not wantsMissing and not foundFollow and not instance.single then return end
   local single = instance.single or {}
   instance.single = single
   for _, slot in pairs(single.slots or {}) do slot.used = false end
   single.foundMode = foundFollow
-  if (isSingle and NeedsMissing(trigger)) or foundFollow then
+  if wantsMissing or foundFollow then
     single.hideUnusedStage = nil
-    EnsureMissing(single, region, data, trigger, perUnit and instance or nil)
+    -- Unbound reserves only need their native main list. Each additional
+    -- Missing/Always look is created when a real eligible member takes it.
+    if not region.blizzardAuraDisplay.screenMemberMode or single.missing
+      or index <= region.blizzardAuraDisplay.screenMemberSlots then
+      EnsureMissing(single, region, data, trigger, perUnit and instance or nil)
+    end
+    instance.screenMissingRefused, instance.screenMissingRetry = nil, nil
   else
     DisableMissing(single)
   end
@@ -3609,6 +3762,7 @@ function Display.RefreshSingle(instance, unit, shown, force)
     container:SetEnabled(false)
     container:SetUnit(unit)
     missing.boundUnit = unit
+    if missing.native and missing.native.recipientInstance then Display.RefreshMissingRecipient(instance) end
   end
   shown = shown and unit ~= nil
   -- Containers remember their enabled state (faEnabled, SecretAuraFlow.lua).

@@ -10,7 +10,7 @@ local tinsert, tremove = table.insert, table.remove
 local select, pairs, type, unpack = select, pairs, type, unpack
 local error = error
 
-local Type, Version = "WeakAurasDisplayButton", 64
+local Type, Version = "WeakAurasDisplayButton", 65
 local AceGUI = LibStub and LibStub("AceGUI-3.0", true)
 if not AceGUI or (AceGUI:GetWidgetVersion(Type) or 0) >= Version then return end
 local LibDD = LibStub:GetLibrary("LibUIDropDownMenu-4.0")
@@ -25,6 +25,9 @@ end
 
 local ignoreForCopyingDisplay = {
   triggers = true,
+  alwaysClone = true,
+  alwaysMax = true,
+  flowOne = true,
   conditions = true,
   load = true,
   actions = true,
@@ -108,7 +111,7 @@ local function FitDisplayToNativeAura(destination)
       removed = removed + 1
     else
       if element.type == "subtext" and element.text_visible ~= false and element.secretAuraDetached ~= true then
-        local kind = Display.TextKind(element.text_text)
+        local kind = Display.TextKind(element.text_text, destination)
         if not kind or (kind ~= "literal" and used[kind]) then
           element.text_visible = false
           hidden = hidden + 1
@@ -178,8 +181,14 @@ local function copyAuraPart(source, destination, part)
       if from and to then to.sortMethod, to.sortReverse = from.sortMethod, from.sortReverse end
     end
   end
+  if all or (part == "display" and sourceKind == "aura" and destinationKind == "aura") then
+    destination.alwaysMax = source.alwaysMax
+  end
   if (part == "trigger" or all) and not IsRegionAGroup(source) then
     destination.triggers = CopyTable(source.triggers);
+    -- The two Trigger-tab checkboxes are saved on the display. An absent value is a choice too.
+    destination.alwaysClone = source.alwaysClone
+    destination.flowOne = source.flowOne
   end
   if (part == "condition" or all) and not IsRegionAGroup(source) then
     destination.conditions = CopyTable(source.conditions);

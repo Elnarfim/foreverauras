@@ -1808,7 +1808,19 @@ local methods = {
       self:UpdatePhase1(structureUidMap, structureUidMap:GetRootUID(), GetPhase1Data, phase2Order)
       self:SetMinimumProgress(16 * onePhaseProgress)
       coroutine.yield(10, " phase 1 done")
-      self:UpdatePhase2(structureUidMap, GetPhase2Data, phase2Order, copies)
+      local function FinalizePlacement(uid, data)
+        local incoming = matchInfo.newUidMap
+        if structureUidMap ~= incoming then uid = structureUidMap:GetUIDMatch(uid) end
+        if not uid or not incoming:Contains(uid) then return end
+        local source = incoming:GetRawData(uid)
+        local oldUid = incoming:GetUIDMatch(uid)
+        -- A child newly inserted into the retained arrangement shares the raw
+        -- incoming record across both maps, even when its UID had to change.
+        if userChoices.activeCategories.trigger or not oldUid or matchInfo.oldUidMap:GetRawData(oldUid) == source then
+          OptionsPrivate.Private.BlizzardAuraDisplay.FinalizeGroupImport(data, source)
+        end
+      end
+      self:UpdatePhase2(structureUidMap, GetPhase2Data, phase2Order, copies, FinalizePlacement)
 
       self:SetMinimumProgress(26 * onePhaseProgress)
       coroutine.yield(10, " phase 2 done")
@@ -2044,10 +2056,11 @@ local methods = {
       structureUidMap:SetParentIsDynamicGroup(childUid, parentIsDynamicGroup)
     end
   end,
-  UpdatePhase2 = function(self, structureUidMap, GetPhase2Data, phase2Order, copies)
+  UpdatePhase2 = function(self, structureUidMap, GetPhase2Data, phase2Order, copies, FinalizePlacement)
     for i = #phase2Order, 1, -1 do
       local uid = phase2Order[i]
       local data = GetPhase2Data(uid)
+      FinalizePlacement(uid, data)
       data.preferToUpdate = true
       data.authorMode = nil
       WeakAuras.Add(data)
@@ -2109,6 +2122,7 @@ local methods = {
     for i = #phase2Order, 1, -1 do
       local uid = phase2Order[i]
       local data = uidMap:GetPhase2Data(uid)
+      OptionsPrivate.Private.BlizzardAuraDisplay.FinalizeGroupImport(data, uidMap:GetRawData(uid))
       data.preferToUpdate = false
       data.authorMode = nil
       WeakAuras.Add(data)

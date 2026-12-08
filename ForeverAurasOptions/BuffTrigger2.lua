@@ -329,27 +329,10 @@ end
 -- Shared selector: keep icon previews, resolved labels and row geometry identical.
 OptionsPrivate.CreateAuraSpellOptions = CreateNameOptions
 
-local function GetBuffTriggerOptions(data, triggernum)
+local function AuraFilterOptions(data, triggernum)
   local trigger = data.triggers[triggernum].trigger
-
-  local function HasMatchCount(trigger)
-    if IsGroupTrigger(trigger) then
-      return trigger.useMatch_count
-    else
-      return trigger.matchesShowOn == "showOnMatches"
-    end
-  end
-
-  local function HasMatchPerUnitCount(trigger)
-    if trigger.type == "aura2" and IsGroupTrigger(trigger)
-      and trigger.showClones and trigger.combinePerUnit and trigger.perUnitMode ~= "unaffected"
-    then
-      return trigger.useMatchPerUnit_count
-    end
-  end
-
   local ValidateNumeric = WeakAuras.ValidateNumeric
-  local aura_options = {
+  return {
     useUnit = {
       type = "toggle",
       width = WeakAuras.normalWidth,
@@ -1221,7 +1204,33 @@ local function GetBuffTriggerOptions(data, triggernum)
       width = WeakAuras.doubleWidth,
       hidden = function() return not (trigger.type == "aura2" and (trigger.unit == "group" or trigger.unit == "raid" or trigger.unit == "party")) end
     },
+  }
+end
 
+-- The two trigger engines share the original show/clone controls and stored keys.
+function OptionsPrivate.AddAuraShowOptions(options, data, triggernum, modernGroup)
+  local trigger = data.triggers[triggernum].trigger
+  local function HasShowOptions()
+    return trigger.type == "aura2" or (modernGroup and trigger.type == "secretAura")
+  end
+  local function HasMatchCount(trigger)
+    if IsGroupTrigger(trigger) then
+      return trigger.useMatch_count
+    else
+      return trigger.matchesShowOn == "showOnMatches"
+    end
+  end
+
+  local function HasMatchPerUnitCount(trigger)
+    if HasShowOptions() and IsGroupTrigger(trigger)
+      and trigger.showClones and trigger.combinePerUnit and trigger.perUnitMode ~= "unaffected"
+    then
+      return trigger.useMatchPerUnit_count
+    end
+  end
+
+  local ValidateNumeric = WeakAuras.ValidateNumeric
+  local settings = {
     show_settings_header = {
       type = "header",
       name = L["Show and Clone Settings"],
@@ -1231,14 +1240,14 @@ local function GetBuffTriggerOptions(data, triggernum)
       type = "description",
       order = 69.92,
       width = WeakAuras.doubleWidth,
-      hidden = function() return not (trigger.type == "aura2" and IsGroupTrigger(trigger)) end,
+      hidden = function() return not (HasShowOptions() and IsGroupTrigger(trigger)) end,
       name = L["|cff999999Triggers tracking multiple units will default to being active even while no affected units are found without a Unit Count or Match Count setting applied.|r"],
     },
     useGroup_count = {
       type = "toggle",
       width = WeakAuras.normalWidth,
       name = L["Unit Count"],
-      hidden = function() return not (trigger.type == "aura2" and IsGroupTrigger(trigger)) end,
+      hidden = function() return not (HasShowOptions() and IsGroupTrigger(trigger)) end,
       order = 70
     },
     useGroup_countSpace = {
@@ -1246,7 +1255,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       name = "",
       order = 70.1,
       width = WeakAuras.normalWidth,
-      hidden = function() return not (trigger.type == "aura2" and IsGroupTrigger(trigger) and not trigger.useGroup_count) end
+      hidden = function() return not (HasShowOptions() and IsGroupTrigger(trigger) and not trigger.useGroup_count) end
     },
     group_countOperator = {
       type = "select",
@@ -1262,7 +1271,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       order = 70.2,
       width = WeakAuras.halfWidth,
       values = OptionsPrivate.Private.operator_types,
-      hidden = function() return not (trigger.type == "aura2" and IsGroupTrigger(trigger) and trigger.useGroup_count) end,
+      hidden = function() return not (HasShowOptions() and IsGroupTrigger(trigger) and trigger.useGroup_count) end,
       get = function() return trigger.group_countOperator end
     },
     group_count = {
@@ -1278,7 +1287,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       end,
       order = 70.3,
       width = WeakAuras.halfWidth,
-      hidden = function() return not (trigger.type == "aura2" and IsGroupTrigger(trigger) and trigger.useGroup_count) end,
+      hidden = function() return not (HasShowOptions() and IsGroupTrigger(trigger) and trigger.useGroup_count) end,
     },
 
     use_matchesShowOn = {
@@ -1286,7 +1295,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       width = WeakAuras.normalWidth,
       name = L["Show On"],
       order = 71,
-      hidden = function() return not (trigger.type == "aura2" and not IsGroupTrigger(trigger)) end,
+      hidden = function() return not (HasShowOptions() and not IsGroupTrigger(trigger)) end,
       get = function() return true end,
       disabled = true
     },
@@ -1296,7 +1305,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       name = L["Show On"],
       values = OptionsPrivate.Private.bufftrigger_2_progress_behavior_types,
       order = 71.1,
-      hidden = function() return not (trigger.type == "aura2" and not IsGroupTrigger(trigger)) end,
+      hidden = function() return not (HasShowOptions() and not IsGroupTrigger(trigger)) end,
       get = function()
         return trigger.matchesShowOn or "showOnActive"
       end
@@ -1305,7 +1314,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       type = "toggle",
       width = WeakAuras.normalWidth,
       name = L["Match Count"],
-      hidden = function() return not (trigger.type == "aura2" and IsGroupTrigger(trigger)) end,
+      hidden = function() return not (HasShowOptions() and IsGroupTrigger(trigger)) end,
       order = 71.2
     },
     useMatch_countSpace = {
@@ -1314,7 +1323,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       order = 71.3,
       width = WeakAuras.normalWidth,
       hidden = function()
-        if trigger.type ~= "aura2" then
+        if not HasShowOptions() then
           return true
         end
         if IsGroupTrigger(trigger) then
@@ -1330,7 +1339,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       order = 71.4,
       width = WeakAuras.halfWidth,
       values = OptionsPrivate.Private.operator_types,
-      hidden = function() return not (trigger.type == "aura2" and HasMatchCount(trigger)) end,
+      hidden = function() return not (HasShowOptions() and HasMatchCount(trigger)) end,
       desc = L["Counts the number of matches over all units."]
     },
     match_count = {
@@ -1338,7 +1347,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       name = L["Count"],
       order = 71.5,
       width = WeakAuras.halfWidth,
-      hidden = function() return not (trigger.type == "aura2" and HasMatchCount(trigger)) end,
+      hidden = function() return not (HasShowOptions() and HasMatchCount(trigger)) end,
       validate = ValidateNumeric,
       desc = L["Counts the number of matches over all units."]
     },
@@ -1346,7 +1355,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       type = "toggle",
       width = WeakAuras.normalWidth,
       name = L["Match Count per Unit"],
-      hidden = function() return not (trigger.type == "aura2" and IsGroupTrigger(trigger)
+      hidden = function() return not (HasShowOptions() and IsGroupTrigger(trigger)
         and trigger.showClones and trigger.combinePerUnit and trigger.perUnitMode ~= "unaffected") end,
       order = 71.6
     },
@@ -1356,7 +1365,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       order = 71.7,
       width = WeakAuras.normalWidth,
       hidden = function()
-        if trigger.type == "aura2" and IsGroupTrigger(trigger)
+        if HasShowOptions() and IsGroupTrigger(trigger)
           and trigger.showClones and trigger.combinePerUnit and trigger.perUnitMode ~= "unaffected" then
             return trigger.useMatchPerUnit_count
         end
@@ -1385,11 +1394,12 @@ local function GetBuffTriggerOptions(data, triggernum)
       type = "toggle",
       name = L["Auto-Clone (Show All Matches)"],
       order = 72,
-      hidden = function() return not (trigger.type == "aura2" and not IsSingleMissing(trigger)) end,
+      hidden = function() return not (HasShowOptions() and not IsSingleMissing(trigger)) end,
       width = WeakAuras.doubleWidth,
       set = function(info, v)
         trigger.showClones = v
         OptionsPrivate.SaveAuraTrigger(data, triggernum)
+        if modernGroup then OptionsPrivate.QueueOptionsRefresh(data.id) end
       end
     },
     combinePerUnit = {
@@ -1398,7 +1408,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       width = WeakAuras.doubleWidth,
       order = 72.2,
       hidden = function()
-        return not (trigger.type == "aura2" and IsGroupTrigger(trigger) and trigger.showClones)
+        return not (HasShowOptions() and IsGroupTrigger(trigger) and trigger.showClones)
       end
     },
     use_perUnitMode = {
@@ -1407,7 +1417,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       name = L["Show Matches for Units"],
       order = 72.3,
       hidden = function()
-        return not (trigger.type == "aura2" and IsGroupTrigger(trigger) and trigger.showClones and trigger.unit ~= "multi" and trigger.combinePerUnit)
+        return not (HasShowOptions() and IsGroupTrigger(trigger) and trigger.showClones and trigger.unit ~= "multi" and trigger.combinePerUnit)
       end,
       get = function() return true end,
       disabled = true
@@ -1419,7 +1429,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       order = 72.4,
       width = WeakAuras.normalWidth,
       hidden = function()
-        return not (trigger.type == "aura2" and IsGroupTrigger(trigger) and trigger.showClones and trigger.unit ~= "multi" and trigger.combinePerUnit)
+        return not (HasShowOptions() and IsGroupTrigger(trigger) and trigger.showClones and trigger.unit ~= "multi" and trigger.combinePerUnit)
       end,
       get = function()
         return trigger.perUnitMode or "affected"
@@ -1431,7 +1441,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       name = L["Preferred Match"],
       order = 72.5,
       hidden = function()
-        if (trigger.type == "aura2") then
+        if (HasShowOptions()) then
           if (IsGroupTrigger(trigger)) then
             if trigger.showClones then
               return not (trigger.combinePerUnit and trigger.perUnitMode ~= "unaffected")
@@ -1454,7 +1464,7 @@ local function GetBuffTriggerOptions(data, triggernum)
       order = 72.6,
       width = WeakAuras.normalWidth,
       hidden = function()
-        if (trigger.type == "aura2") then
+        if (HasShowOptions()) then
           if (IsGroupTrigger(trigger)) then
             if trigger.showClones then
               return not (trigger.combinePerUnit and trigger.perUnitMode ~= "unaffected")
@@ -1477,10 +1487,18 @@ local function GetBuffTriggerOptions(data, triggernum)
       width = WeakAuras.doubleWidth,
       order = 73,
       hidden = function()
-        return not (trigger.type == "aura2" and trigger.unit ~= "player" and not IsGroupTrigger(trigger))
+        return not (HasShowOptions() and trigger.unit ~= "player" and not IsGroupTrigger(trigger))
       end,
     },
   }
+  if modernGroup then OptionsPrivate.commonOptions.AddTriggerGetterSetter(settings, data, triggernum) end
+  for key, option in pairs(settings) do options[key] = option end
+end
+
+local function GetBuffTriggerOptions(data, triggernum)
+  local trigger = data.triggers[triggernum].trigger
+  local aura_options = AuraFilterOptions(data, triggernum)
+  OptionsPrivate.AddAuraShowOptions(aura_options, data, triggernum)
 
   -- Names
   local nameOptionSize = CountNames(data, triggernum, "auranames") + 1
