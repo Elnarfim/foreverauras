@@ -87,7 +87,25 @@ function Display.FillSampleBindings(button, iconID, name, data, timed)
   if button.faSampleMatchText then
     for kind, text in pairs(button.faSampleMatchText) do
       if timed then
-        text:SetText(kind == "casterName" and L["Player"] or L["Magic"])
+        local label = L["Magic"]
+        if kind == "casterName" then
+          label = L["Player"]
+          local options = button.faSampleCasterOptions
+          if options and options.showRealmName then
+            local suffix
+            if RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled() then
+              suffix = L["Surname"]
+            else
+              suffix = GetNormalizedRealmName and GetNormalizedRealmName()
+            end
+            if suffix and suffix ~= "" then label = label .. "-" .. suffix end
+          end
+          if options and options.useClassColors then
+            local color = RAID_CLASS_COLORS and RAID_CLASS_COLORS.MAGE
+            if color and color.colorStr then label = WrapTextInColorCode(label, color.colorStr) end
+          end
+        end
+        text:SetText(label)
         text:Show()
       else
         text:Hide()

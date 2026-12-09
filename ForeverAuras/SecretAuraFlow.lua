@@ -1818,13 +1818,13 @@ local OPPOSITE = {TOPLEFT = "TOPRIGHT", TOPRIGHT = "TOPLEFT", BOTTOMLEFT = "TOPL
 local function AnchorBackwards(container, g, startFrame, size, region)
   local along = g.sign[1] ~= 0
   local point = along and OPPOSITE[g.start] or (g.start == "TOPLEFT" and "BOTTOMLEFT" or "TOPLEFT")
-  container:ClearAllPoints()
-  local ok = Place(container, point, startFrame, g.start, g.sign[1] * size, g.sign[2] * size)
+  -- Keep an already placed edge through a restricted reapply. Clearing it
+  -- first would also invalidate the placement that Place can reuse.
+  local ok = Repoint(container, point, startFrame, g.start, g.sign[1] * size, g.sign[2] * size)
   if not ok then
-    container:ClearAllPoints()
-    container:SetPoint("TOPLEFT", region, "TOPLEFT")
+    Repoint(container, "TOPLEFT", region, "TOPLEFT")
   end
-  return ok
+  return ok and not container.faStalePoints
 end
 
 -- Screen member slots have fixed public identities. A native presence
@@ -1861,10 +1861,10 @@ function Display.LayoutMemberDebuffs(region)
 end
 
 -- Returns false when Blizzard refuses it.
-function Display.AnchorFlowPresence(region, data, container)
+function Display.AnchorFlowPresence(region, data, container, layout)
   local flow = region.blizzardAuraDisplay and region.blizzardAuraDisplay.flow
   if not flow then return false end
-  local layout = Display.FlowPresenceSize(data)
+  layout = layout or Display.FlowPresenceSize(data)
   local along = flow.growth.sign[1] ~= 0
   -- The empty container is one unit wide (measured), so anchoring its far
   -- edge icon + spacing + 1 on puts its near edge, where the next display
@@ -1876,8 +1876,27 @@ end
 -- An invisible container with the display's filters that measures presence:
 -- maxCount elements of the given size, laid out towards g.
 local SHADOW_GROUP = "FAShadow"
-local function MeasureContainer(existing, region, data, g, layout, maxCount, filter, candidates)
-  local container = existing
+-- These tables contain only our authored settings and resolved spell IDs.
+-- Repassing an identical candidate set asks Blizzard to parse every aura.
+local function SameMeasureSettings(a, b)
+  if a == b then return true end
+  if type(a) ~= "table" or type(b) ~= "table" then return false end
+  for key, value in pairs(a) do
+    if not SameMeasureSettings(value, b[key]) then return false end
+  end
+  for key in pairs(b) do
+    if a[key] == nil then return false end
+  end
+  return true
+end
+local function SetMeasureFilters(holder, container, candidates)
+  if SameMeasureSettings(holder.flowShadowFilters, candidates) then return end
+  holder.flowShadowFilters = nil
+  container:SetAuraGroupCandidateFilters(SHADOW_GROUP, candidates)
+  holder.flowShadowFilters = candidates
+end
+local function MeasureContainer(holder, region, data, g, layout, maxCount, filter, candidates)
+  local container = holder.flowShadow
   if container and container.faMeasureChain then
     -- The old invisible list owns FAMeasure, not FAShadow.
     Display.RetireFrame(container)
@@ -1902,12 +1921,18 @@ local function MeasureContainer(existing, region, data, g, layout, maxCount, fil
       end,
     })
     if not ok then container:Hide(); Display.RetireFrame(container); return nil end
+    holder.flowShadowFilters, holder.flowShadowLayout = candidates, layout
   else
     container:SetAuraGroupFilterString(SHADOW_GROUP, filter)
-    container:SetAuraGroupCandidateFilters(SHADOW_GROUP, candidates)
-    container:SetAuraGroupLayout(SHADOW_GROUP, layout)
+    SetMeasureFilters(holder, container, candidates)
+    if not SameMeasureSettings(holder.flowShadowLayout, layout) then
+      holder.flowShadowLayout = nil
+      container:SetAuraGroupLayout(SHADOW_GROUP, layout)
+      holder.flowShadowLayout = layout
+    end
     container:SetAuraGroupMaxFrameCount(SHADOW_GROUP, maxCount)
-    container:SetAuraGroupEnabled(SHADOW_GROUP, true)
+    -- FAShadow starts enabled and only its owning container is toggled.
+    -- SetAuraGroupEnabled(true) would force a second full aura update.
   end
   local vertical = g.sign[2] ~= 0
   container:SetFlowLayoutAxis(vertical and AnchorUtil.FlowLayoutAxis.Vertical or AnchorUtil.FlowLayoutAxis.Horizontal)
@@ -2036,7 +2061,7 @@ local function PushFilters(region, data, filters, max)
     ok = pcall(instance.container.SetAuraGroupCandidateFilters, instance.container, "Auras", filters) and ok
     ok = pcall(instance.container.SetAuraGroupMaxFrameCount, instance.container, "Auras", max) and ok
     if instance.flowShadowActive and instance.flowShadow then
-      ok = pcall(instance.flowShadow.SetAuraGroupCandidateFilters, instance.flowShadow, SHADOW_GROUP, filters) and ok
+      ok = pcall(SetMeasureFilters, instance, instance.flowShadow, filters) and ok
       ok = pcall(instance.flowShadow.SetAuraGroupMaxFrameCount, instance.flowShadow, SHADOW_GROUP, max) and ok
     end
   end
@@ -2201,7 +2226,7 @@ function Display.EnsureFlowShadows(region, data)
     -- list at the group's pin and translate its end, as for the live row.
     local instance = native.instances[1]
     local pin = Display.CarrierPin(data)
-    local container = instance and MeasureContainer(instance.flowShadow, region, data, sh, layout,
+    local container = instance and MeasureContainer(instance, region, data, sh, layout,
       Display.MaxAuras(data), filter, candidates)
     if instance then
       if instance.flowShadow ~= container then instance.flowShadowUnit = nil end
@@ -2225,7 +2250,7 @@ function Display.EnsureFlowShadows(region, data)
     flow.shadowList = {}
     for _, instance in ipairs(native.instances) do
       local previous = instance.flowShadow
-      instance.flowShadow = MeasureContainer(previous, region, data, sh, layout, Display.MaxAuras(data), filter, candidates)
+      instance.flowShadow = MeasureContainer(instance, region, data, sh, layout, Display.MaxAuras(data), filter, candidates)
       if previous ~= instance.flowShadow then instance.flowShadowUnit = nil end
       if instance.flowShadow and instance.flowShadow.faAlwaysFlowPadding then Display.SetAlwaysFlowPadding(instance.flowShadow) end
       instance.flowShadowActive = instance.flowShadow ~= nil
@@ -2238,7 +2263,7 @@ function Display.EnsureFlowShadows(region, data)
   if flow.shadowKind ~= "chain" and flow.shadowChain and Display.ReleaseChainSpine then Display.ReleaseChainSpine(flow.shadowChain) end
   if not chainShadow and showOn == "showOnMissing" and missing and missing.active and not missing.slot then
     local single = {elementWidth = along and size or width, elementHeight = along and height or size}
-    missing.flowShadow = MeasureContainer(missing.flowShadow, region, data, sh, single, 1, filter, candidates)
+    missing.flowShadow = MeasureContainer(missing, region, data, sh, single, 1, filter, candidates)
     missing.flowShadowActive = missing.flowShadow ~= nil
       and AnchorBackwards(missing.flowShadow, sh, flow.shadowStart, size, region)
     missing.flowShadowBoundUnit = nil
@@ -2949,14 +2974,18 @@ end
 
 -- While an event refreshes many displays, each group is re-anchored once at
 -- the end (EndFlowBatch) instead of once per display.
-local batch, gridBatch
-function Display.BeginFlowBatch() batch, gridBatch = batch or {}, gridBatch or {} end
+local batching, batch, gridBatch
+function Display.BeginFlowBatch() batching = true end
 function Display.EndFlowBatch(frames)
   local groups, grids = batch, gridBatch
-  batch, gridBatch = nil, nil
+  batching, batch, gridBatch = false, nil, nil
   -- (1.3.8) a group noted for some units only is relinked for those; true means every unit
-  for group, units in pairs(groups or {}) do Display.RelinkFlowUnits(group, units ~= true and units or nil, frames) end
-  for group in pairs(grids or {}) do Display.RefreshGrid(group) end
+  if groups then
+    for group, units in pairs(groups) do Display.RelinkFlowUnits(group, units ~= true and units or nil, frames) end
+  end
+  if grids then
+    for group in pairs(grids) do Display.RefreshGrid(group) end
+  end
 end
 
 -- ForeverAuras (1.3.8, Dan's combat garbage; the nameplate handlers at
@@ -2975,7 +3004,8 @@ end
 
 -- During a batch, each grid is refreshed once at its end.
 function Display.DeferGridRefresh(group)
-  if not gridBatch then return false end
+  if not batching then return false end
+  gridBatch = gridBatch or {}
   gridBatch[group] = true
   return true
 end
@@ -3037,8 +3067,9 @@ end
 function Display.RelinkFlowUnits(group, onlyUnits, frames)
   local mode = group and group.blizzardFlowFrames
   if mode ~= "UNITFRAME" and mode ~= "NAMEPLATE" then return end
-  if batch then
+  if batching then
     -- (1.3.8) the batch keeps the union of the units asked for; a request for every unit wins
+    batch = batch or {}
     local noted = batch[group]
     if onlyUnits == nil or noted == true then batch[group] = true
     else
@@ -3156,19 +3187,26 @@ function Display.RelinkFlowUnits(group, onlyUnits, frames)
               PlaceFlowUnitPoint(group, container)
             end
           end
-          last[unit] = {container, listEnd, g.pixel[1] - ox, g.pixel[2] - oy}
+          local tail, endPoint = container, listEnd
+          local dx, dy = g.pixel[1] - ox, g.pixel[2] - oy
           local missing = instance.single and instance.single.missing
           local slot = missing and missing.active and missing.slot
           if slot then
             local size = (along and width or height) + spacing
-            last[unit] = {slot, listEnd, g.sign[1] * spacing - ox, g.sign[2] * spacing - oy}
+            tail = slot
+            dx, dy = g.sign[1] * spacing - ox, g.sign[2] * spacing - oy
             local presence = missingOnly and missing.presenceActive and missing.presence
             if presence and (not unitFrames or not Busy(presence)) then
               if not unitFrames then presence:ClearAllPoints() end
               if PlaceFlowUnitPoint(group, presence, far, slot, start, g.sign[1] * (size + 1), g.sign[2] * (size + 1)) then
-                last[unit] = {presence, start, -ox, -oy}
+                tail, endPoint, dx, dy = presence, start, -ox, -oy
               end
             end
+          end
+          if previous then
+            previous[1], previous[2], previous[3], previous[4] = tail, endPoint, dx, dy
+          else
+            last[unit] = {tail, endPoint, dx, dy}
           end
         end
       end
@@ -4217,6 +4255,7 @@ combatWatcher:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
 combatWatcher:SetScript("OnEvent", function(_, event)
   if InCombatLockdown() or (event == "ADDON_RESTRICTION_STATE_CHANGED" and RestrictedNow()) then return end
   if pendingLegacyJoinMode ~= nil and not RestrictedNow() then QueueLegacyJoinMode(pendingLegacyJoinMode, afterCombat) end
+  if not next(afterCombat) then return end
   local groups = afterCombat
   afterCombat = {}
   local attempted = {}

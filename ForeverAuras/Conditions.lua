@@ -1797,9 +1797,9 @@ end
 
 -- Pure spell-icon rules may use a condition's result for its visible color while
 -- the cooldown appearance agrees with the public test. Custom checks/actions,
--- other effects and rules drawing from multiple spells keep their evaluation order.
-local function PublicSpellDesaturationSource(data)
-  local source
+-- other effects and cooldowns with different public and visual states keep their evaluation order.
+local function PublicSpellDesaturationGuard(data, templates)
+  local guards, seen = {}, {}
   local function Supported(check)
     if not check then return false end
     if check.trigger == -2 and (check.variable == "AND" or check.variable == "OR") then
@@ -1811,11 +1811,21 @@ local function PublicSpellDesaturationSource(data)
     end
     local entry = data.triggers[check.trigger]
     local trigger = entry and entry.trigger
-    if not trigger or trigger.type ~= "spell" or trigger.event ~= "Cooldown Progress (Spell)"
+    if not trigger or type(check.trigger) ~= "number" or check.trigger < 1 or check.trigger % 1 ~= 0
         or (check.value ~= 1 and check.value ~= 0) then return false end
+    local field = templates[check.trigger] and templates[check.trigger][check.variable]
+    if not field or field.type ~= "bool" then return false end
+    if trigger.type == "custom" and trigger.custom_type == "stateupdate" then
+      -- A declared Boolean state field is read directly. User-supplied predicates keep their normal evaluation.
+      return check.variable ~= "onCooldown" and not field.test and not field.preamble and not field.recheckTime
+    end
+    if trigger.type ~= "spell" or trigger.event ~= "Cooldown Progress (Spell)" or not field.test then return false end
+    if check.variable == "show" then return true end
     if check.variable == "onCooldown" then
-      if source and source ~= check.trigger then return false end
-      source = check.trigger
+      if not seen[check.trigger] then
+        seen[check.trigger] = true
+        guards[#guards + 1] = ("Private.ExecEnv.SpellDesaturationMatchesPublic(state[%d])"):format(check.trigger)
+      end
       return true
     end
     return check.variable == "insufficientResources" or check.variable == "spellUsable" or check.variable == "spellInRange"
@@ -1826,7 +1836,7 @@ local function PublicSpellDesaturationSource(data)
       if change.property ~= "color" and change.property ~= "desaturate" then return end
     end
   end
-  return source
+  if #guards > 0 then return table.concat(guards, " and ") end
 end
 
 function Private.ExecEnv.SpellDesaturationMatchesPublic(state)
@@ -1916,9 +1926,9 @@ local function SpellCooldownDesaturationExpression(data, templates)
     end
   end
   if not hasCooldownCheck then return end
-  local source = PublicSpellDesaturationSource(data)
-  if source then
-    local public = {steps[1], "if Private.ExecEnv.SpellDesaturationMatchesPublic(state[" .. source .. "]) then"}
+  local guard = PublicSpellDesaturationGuard(data, templates)
+  if guard then
+    local public = {steps[1], "if " .. guard .. " then"}
     for index, condition in ipairs(data.conditions) do
       for _, change in ipairs(condition.changes or {}) do
         if change.property == "desaturate" then

@@ -1,5 +1,20 @@
 # Changelog
 ## VERSIONS
+## 1.4.48
+- Party and raid aura rows do less work when entering or leaving combat
+- Raid-frame buff reminders use less temporary memory when the roster or assigned roles change
+- Spell-known load checks now reuse lookups for player and pet spells
+
+## 1.4.46
+- UNIT_FLAGS no longer causes multiple refreshes on smart group triggers
+
+## 1.4.45
+- Less work when you change target, when a group member goes out of range or disconnects, and when you leave combat, most noticeable with many auras loaded
+- Member name text on group icons has new options: name format, realm, shortening and class colour
+- Caster name text can be class coloured and can show the realm
+- The unit text (%unit) now works on group debuff icons, next to the member name
+- Selecting a group icon display in the options shows its preview again
+
 ## 1.4.44
 - Group Debuff rows on the screen no longer show slots for pets that don't exist
 

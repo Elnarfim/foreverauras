@@ -2528,7 +2528,6 @@ end
 Buff2Frame:RegisterEvent("UNIT_AURA")
 Buff2Frame:RegisterEvent("UNIT_FACTION")
 Buff2Frame:RegisterEvent("UNIT_NAME_UPDATE")
-Buff2Frame:RegisterEvent("UNIT_FLAGS")
 Buff2Frame:RegisterEvent("PLAYER_FLAGS_CHANGED")
 Buff2Frame:RegisterEvent("UNIT_PET")
 Buff2Frame:RegisterEvent("RAID_TARGET_UPDATE")
@@ -2751,6 +2750,7 @@ function BuffTrigger.UnloadAll()
   wipe(groupRoleScanFunc)
   -- ForeverAuras: nothing unloaded here is evaluated by EndSettle.
   wipe(settleDeferred)
+  if groupScanFuncs.group then Buff2Frame:UnregisterEvent("UNIT_FLAGS") end
   wipe(groupScanFuncs)
   wipe(rangeScanFuncs)
   wipe(raidMarkScanFuncs)
@@ -2811,6 +2811,11 @@ local function LoadAura(id, triggernum, triggerInfo)
   if triggerInfo.groupTrigger then
     groupScanFuncs[triggerInfo.unit] = groupScanFuncs[triggerInfo.unit] or {}
     tinsert(groupScanFuncs[triggerInfo.unit], triggerInfo)
+    -- Only group eligibility consumes UNIT_FLAGS. Single-unit and nameplate
+    -- Legacy triggers have their own updates.
+    if triggerInfo.unit == "group" and #groupScanFuncs.group == 1 then
+      Buff2Frame:RegisterEvent("UNIT_FLAGS")
+    end
   end
 
   -- if triggerInfo.inRange then
@@ -2842,9 +2847,11 @@ end
 function BuffTrigger.LoadDisplays(toLoad)
   for id in pairs(toLoad) do
     if triggerInfos[id] then
+      local trace = Private.exitTraceActive and Private.ExitTraceBegin("Legacy load", id)
       for triggernum, triggerInfo in pairs(triggerInfos[id]) do
         LoadAura(id, triggernum, triggerInfo)
       end
+      if trace then Private.ExitTraceEnd(trace) end
     end
   end
 end
@@ -2905,6 +2912,10 @@ function BuffTrigger.UnloadDisplays(toUnload)
       if toUnload[funcs[i].id] then
         tremove(funcs, i)
       end
+    end
+    if unitType == "group" and not funcs[1] then
+      Buff2Frame:UnregisterEvent("UNIT_FLAGS")
+      groupScanFuncs.group = nil
     end
   end
 

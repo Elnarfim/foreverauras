@@ -288,8 +288,8 @@ end
 
 -- A secret answer keeps the display shown rather than guessing that the unit
 -- is gone.
-function Display.SingleUnitExists(trigger)
-  local unit = trigger and trigger.unit or "player"
+local function SingleUnitExists(unit, trigger)
+  unit = unit or "player"
   if unit == "player" then return true end
   if unit == "member" then
     unit = Display.SpecificUnit(trigger)
@@ -298,6 +298,10 @@ function Display.SingleUnitExists(trigger)
   local ok, exists = pcall(UnitExists, unit)
   if not ok or issecretvalue(exists) then return true end
   return exists == true
+end
+
+function Display.SingleUnitExists(trigger)
+  return SingleUnitExists(trigger and trigger.unit, trigger)
 end
 
 -- Countdown colour rules may come from any Aura (Modern) trigger; all of them
@@ -511,6 +515,31 @@ end
 
 local function MissingLayout(width, height, margin)
   return {elementWidth = width + 1 + 2 * margin, elementHeight = height}
+end
+
+-- A plain dynamic group positions the region itself. Its child's unwrapped,
+-- right-growing aura list can use its spare vertical extent for the fallback.
+function Display.TargetFallbackClipMargin(data, trigger, region, width, height)
+  if data.regionType ~= "icon" or not trigger or trigger.unit ~= "target" or trigger.debuffType ~= "HARMFUL"
+    or data.anchorFrameType ~= "SCREEN" or not data.parent or not Display.FoundFollow(data, trigger) then return end
+  local parent = WeakAuras.GetData(data.parent)
+  if not parent or parent.regionType ~= "dynamicgroup" or Display.FlowGroup(data) then return end
+  -- The compact vertical clip uses the icon's configured height. A size
+  -- action, animation or condition may resize the region independently.
+  for _, action in pairs(data.actions or {}) do
+    if type(action) ~= "table" or action.do_custom then return end
+  end
+  for _, animation in pairs(data.animation or {}) do
+    if type(animation) ~= "table" or (animation.type and animation.type ~= "none") then return end
+  end
+  for _, condition in ipairs(data.conditions or {}) do
+    for _, change in ipairs(condition.changes or {}) do
+      if change.property ~= "alpha" and change.property ~= "desaturate" then return end
+    end
+  end
+  local margin = MissingMargin(data, width, height)
+  local px = PixelsPerUnit(region)
+  return px and math.ceil(margin * px) / px or margin
 end
 
 -- Conditions from other triggers restore the display's own look; the Aura
@@ -984,7 +1013,7 @@ local function RestrictionsActive()
   return InCombatLockdown() or (C_Secrets and C_Secrets.ShouldAurasBeSecret())
 end
 
-local function EnsurePresence(missing, region, data, filter, candidates, perUnit, screenMode)
+local function EnsurePresence(missing, region, data, filter, candidates, perUnit, screenMode, layout)
   missing.presenceActive = false
   local group = Display.FlowGroup(data)
   if (not group and not screenMode) or screenMode == "showAlways" then
@@ -1009,7 +1038,7 @@ local function EnsurePresence(missing, region, data, filter, candidates, perUnit
     local point = screenMode and Display.GROWTH[Display.Growth(data)].far or "TOPLEFT"
     presence:SetPoint(point, region, point)
     presence.faPoint = point
-    local layout = Display.FlowPresenceSize(data)
+    layout = layout or Display.FlowPresenceSize(data)
     local ok, err = pcall(presence.AddAuraGroup, presence, PRESENCE_GROUP, filter, {
       candidateFilters = candidates,
       maxFrameCount = 1,
@@ -1033,7 +1062,7 @@ local function EnsurePresence(missing, region, data, filter, candidates, perUnit
     end
     missing.presence = presence
   else
-    local layout = Display.FlowPresenceSize(data)
+    layout = layout or Display.FlowPresenceSize(data)
     presence:SetAuraGroupFilterString(PRESENCE_GROUP, filter)
     presence:SetAuraGroupCandidateFilters(PRESENCE_GROUP, candidates)
     presence:SetAuraGroupLayout(PRESENCE_GROUP, layout)
@@ -1058,7 +1087,7 @@ local function EnsurePresence(missing, region, data, filter, candidates, perUnit
     end
     return
   end
-  if not Display.AnchorFlowPresence(region, data, presence) then
+  if not Display.AnchorFlowPresence(region, data, presence, layout) then
     -- Refused: the display takes a fixed icon in the group instead.
     presence:SetEnabled(false); presence:Hide()
     Warn(data, L["Blizzard refused the Modern Aura Group spacing; this display keeps a fixed space."])
@@ -1174,6 +1203,9 @@ local function EnsureMissing(single, region, data, trigger, instance)
   end
   local missing = single.missing
   local perUnit = instance ~= nil
+  local instances = region.blizzardAuraDisplay.instances
+  local mainList = not perUnit and instances and instances[1]
+  if mainList and mainList.single ~= single then mainList = nil end
   if missing and (missing.perUnit == true) ~= perUnit then
     CancelListTimer(missing, data, region, single)   -- (1.2.9) a retired look's countdown never resumes
     for _, key in ipairs({"container", "clip", "presence", "flowShadow"}) do Display.RetireFrame(missing[key]) end
@@ -1227,6 +1259,11 @@ local function EnsureMissing(single, region, data, trigger, instance)
   -- Erased (Display.ErasedMissing): the clip always spans the icon inside the
   -- stage, and the presence container is not used.
   missing.erased = Display.ErasedMissing(data, trigger, perUnit)
+  local mainClip = mainList and mainList.fallbackClipMargin and mainList.container
+  -- An initial unplaced anchor retries next frame. An edit may have already
+  -- installed a different layout on this same clip before that retry fires.
+  missing.clipRevision = (missing.clipRevision or 0) + 1
+  local clipRevision = missing.clipRevision
   local anchor
   missing.container:ClearAllPoints()
   if perUnit then
@@ -1248,8 +1285,10 @@ local function EnsureMissing(single, region, data, trigger, instance)
     if not Display.AnchorToContent(missing.container, "TOPLEFT", region, "TOPLEFT") then anchor = region end
   end
   local clip = missing.clip
-  clip:ClearAllPoints()
+  local presencePrepared
   if missing.erased then
+    missing.mainClip = nil
+    clip:ClearAllPoints()
     local stage = single.stage
     if not stage then
       stage = CreateFrame("Frame", nil, region)
@@ -1297,7 +1336,23 @@ local function EnsureMissing(single, region, data, trigger, instance)
     -- origin is on the pixel grid: what a clip holds is rounded against the
     -- clip, and a clip at a fraction of a pixel drew the icon a pixel off.
     local px = PixelsPerUnit(anchor)
-    local clipMargin = px and math.ceil(margin * px) / px or margin
+    local clipMargin = mainList and mainList.fallbackClipMargin or (px and math.ceil(margin * px) / px or margin)
+    local clipCorner, clipOffset = "BOTTOMLEFT", 0
+    local flow = region.blizzardAuraDisplay.flow
+    if mainList and not perUnit and data.regionType == "icon" and trigger.unit == "player" and Display.UsesSpellList(trigger)
+      and Display.ShowOn(trigger) == "showOnMissing" and flow and flow.growth == Display.GROWTH.RIGHT
+      and anchor == flow.start and not Display.FlowFrameMode(data) and not Display.FlowGrid(Display.FlowGroup(data)) then
+      -- The right edge of a right-growing row's presence list is fixed to
+      -- the member start. Its width still places the following icon. Its
+      -- height can close this clip independently when the same aura matches.
+      local layout = Display.FlowPresenceSize(data)
+      layout.elementHeight = 1 + height + 2 * clipMargin
+      EnsurePresence(missing, region, data, filter, candidates, false, nil, layout)
+      presencePrepared = true
+      if missing.presenceActive then
+        mainClip, clipCorner, clipOffset = missing.presence, "BOTTOMRIGHT", -layout.elementWidth
+      end
+    end
     -- A display on its own can sit between pixels (a 49-unit icon centred
     -- on the screen starts at half a pixel); the clip's corner is then moved
     -- by that fraction onto a whole pixel. In a group the anchor is already
@@ -1305,7 +1360,7 @@ local function EnsureMissing(single, region, data, trigger, instance)
     -- login the display has no place yet; the anchoring is then repeated a
     -- frame later, when it has.
     local function AnchorClip(attempt)
-      if not missing.active and attempt > 0 then return end
+      if attempt > 0 and (not missing.active or missing.clipRevision ~= clipRevision) then return end
       local snapX, snapY, placed = 0, 0, true
       if px then
         local ok, left, top = pcall(function() return anchor:GetLeft(), anchor:GetTop() end)
@@ -1316,23 +1371,45 @@ local function EnsureMissing(single, region, data, trigger, instance)
           placed = false
         end
       end
-      if Locked(clip) then return end
+      if Locked(clip) then
+        if mainClip or missing.mainClip then Display.NotePendingRelayout(region) end
+        return
+      end
       clip:ClearAllPoints()
-      clip:SetPoint("TOPLEFT", missing.container, "TOPRIGHT", -1 - clipMargin + snapX, clipMargin + snapY)
-      clip:SetPoint("BOTTOMRIGHT", anchor, "BOTTOMRIGHT", clipMargin + snapX, -clipMargin + snapY)
+      local oldMain = missing.mainClip
+      if mainClip then
+        -- Empty lists are one unit tall. Every occupied list is exactly the
+        -- same height here, so one or ten matches both close the clip.
+        local anchored = pcall(clip.SetPoint, clip, "TOPLEFT", mainClip, clipCorner, clipOffset - clipMargin + snapX, 1 + clipMargin + snapY)
+          and pcall(clip.SetPoint, clip, "BOTTOMRIGHT", anchor, "TOPRIGHT", clipMargin + snapX, -height - clipMargin + snapY)
+        if not anchored then
+          clip:ClearAllPoints()
+          mainClip = nil
+        end
+      end
+      if not mainClip then
+        clip:SetPoint("TOPLEFT", missing.container, "TOPRIGHT", -1 - clipMargin + snapX, clipMargin + snapY)
+        clip:SetPoint("BOTTOMRIGHT", anchor, "BOTTOMRIGHT", clipMargin + snapX, -clipMargin + snapY)
+      end
+      missing.mainClip = mainClip
+      if attempt > 0 and oldMain and not mainClip then
+        Display.RefreshSingle(mainList, mainList.boundUnit, mainList.visible, true)
+      end
       if not placed and attempt < 5 then C_Timer.After(0, function() AnchorClip(attempt + 1) end) end
     end
     AnchorClip(0)
     clip:SetFrameLevel(region:GetFrameLevel() + 1)
   end
-  EnsurePresence(missing, region, data, filter, candidates, perUnit, region.blizzardAuraDisplay.screenMemberMode)
+  if not presencePrepared then
+    EnsurePresence(missing, region, data, filter, candidates, perUnit, region.blizzardAuraDisplay.screenMemberMode)
+  end
   if region.blizzardAuraDisplay.screenMemberMode == "showOnMissing" and not missing.presenceActive then
     missing.active = false
     missing.clip:Hide()
     return
   end
   missing.native.recipientInstance = region.blizzardAuraDisplay.recipientTextFields and instance or nil
-  missing.native.recipientFields = missing.native.recipientInstance and region.blizzardAuraDisplay.recipientTextFields or nil
+  missing.native.recipientDisplay = missing.native.recipientInstance and region.blizzardAuraDisplay or nil
   missing.container:SetFrameLevel(region:GetFrameLevel() + 1)
   -- (1.4.7-dev.11, Astra's dev.8 review, P2) the sample's own look: no followed source. Dropped before
   -- the styling below, which applies an active Inverse condition and would otherwise turn the swipe
@@ -1385,7 +1462,7 @@ local function DisableMissing(single)
   missing.clip:Hide()
   missing.boundUnit = nil
   if missing.native and missing.native.recipientInstance then
-    missing.native.recipientInstance, missing.native.recipientFields, missing.native.recipientName = nil, nil, nil
+    missing.native.recipientInstance, missing.native.recipientDisplay = nil, nil
   end
   if single.stage then single.hideUnusedStage = true end
 end
@@ -3636,6 +3713,10 @@ local function WriteMissingAlpha(instance, missing)
   return true
 end
 
+local function MissingLevelLift(holder, button)
+  return holder:GetFrameLevel() - button:GetFrameLevel()
+end
+
 function Display.RefreshSingleStatus(instance)
   local missing = instance.single and instance.single.missing
   if not missing or not missing.active or not missing.clip then return end
@@ -3717,7 +3798,7 @@ function Display.RefreshSingleContent(instance, unit, shown, force)
   local missing = instance.single and instance.single.missing
   if not missing or not missing.active then return 0, 0 end
   local accepted, refused = 0, 0
-  if not missing.erased then
+  if not missing.erased and not missing.mainClip then
     accepted, refused = Display.RequestBoundAuraRefresh(missing.container, missing.boundUnit, unit, shown, force)
   end
   for _, key in ipairs(missingFollowerKeys) do
@@ -3772,10 +3853,11 @@ function Display.RefreshSingle(instance, unit, shown, force)
   -- A unit change (force) on a container that stays enabled refreshes it in
   -- place: enabling it again makes the client clear and lay it out again.
   -- Erased: the presence container is never enabled; only the clip follows.
-  local enable = not missing.erased and container.faEnabled ~= shown
-  local refresh = enable or (shown and force and not missing.erased)
+  local independentReader = not missing.erased and not missing.mainClip
+  local enable = independentReader and container.faEnabled ~= shown
+  local refresh = enable or (shown and force and independentReader)
   -- ForeverAuras (1.4.6-dev.5): also after a refused write (faPending), whose state is unknown.
-  if missing.erased and (container.faEnabled or container.faPending ~= nil) then container:SetEnabled(false) end
+  if not independentReader and (container.faEnabled or container.faPending ~= nil) then container:SetEnabled(false) end
   if container:IsShown() ~= shown then container:SetShown(shown) end
   if enable then container:SetEnabled(shown) end
   -- The Modern Aura Group spacing and centring shadow follow the same unit.
@@ -3806,7 +3888,7 @@ function Display.RefreshSingle(instance, unit, shown, force)
       local holder = native and native.elementFrames and native.elementFrames.sharedBase
       local sample = native and native.button
       if holder and sample then
-        local okLift, lift = pcall(function() return holder:GetFrameLevel() - sample:GetFrameLevel() end)
+        local okLift, lift = pcall(MissingLevelLift, holder, sample)
         if okLift and not issecretvalue(lift) and type(lift) == "number" and lift > 0 and lift <= 20 then missing.clipLift = lift end
       end
       if missing.clipLift then target = target + missing.clipLift end
@@ -3819,7 +3901,7 @@ function Display.RefreshSingle(instance, unit, shown, force)
   -- trigger stays active without the unit, and the Missing look stays too.
   local trigger = instance.data and Display.GetTrigger(instance.data)
   local keepWithoutUnit = trigger and trigger.unitExists
-  missing.unitExists = keepWithoutUnit or Display.SingleUnitExists({unit = unit})
+  missing.unitExists = keepWithoutUnit or SingleUnitExists(unit)
   -- The child alpha has its own recovery if this write is refused.
   Display.RefreshSingleStatus(instance)
   if shown and refresh then Private.HitchOp("list refresh asked", container.faOwnerId, container.faRole); container:UpdateAllAuras(); Private.HitchCount("UpdateAllAuras"); Private.HitchOp("list refresh returned", container.faOwnerId, container.faRole) end

@@ -137,15 +137,11 @@ local cooldownCacheFields = {"cooldown", "wandLockout", "lockoutGate", "conditio
   "wandAppearanceDuration", "duration"}
 local ReadSpellBase, FillSpellCooldownData
 
--- Returns the data table for the spell and variant; it belongs to this cache
--- and is refilled on a later frame, so callers that keep it pass `into`.
-function Private.GetSpellCooldownData(spellID, track, showGCD, showLossOfControl, into, realOnly, wantFreshGCD)
+-- A test override or the current variant. The next cache refresh may refill either table.
+local function ReadSpellCooldownVariant(spellID, track, showGCD, showLossOfControl, realOnly, wantFreshGCD)
   local test = Private.testSpellCooldown
   if test and test.id == spellID and track ~= "charges" and not realOnly then
-    if not into then return test.data end
-    wipe(into)
-    for key, value in pairs(test.data) do into[key] = value end
-    return into
+    return test.data, nil, true
   end
   BeginCacheFrame()
   local variant = (track == "charges" and 1 or track == "cooldown" and 2 or 0) + (showGCD and 4 or 0) + (showLossOfControl and 8 or 0)
@@ -163,14 +159,22 @@ function Private.GetSpellCooldownData(spellID, track, showGCD, showLossOfControl
     Private.HitchCount("cooldown data reused")   -- (dev.104) a second request this frame, no client query
   end
   if not entry.present then return end
-  local cached = entry.data
-  if into then
-    wipe(into)
-    for _, key in ipairs(cooldownCacheFields) do into[key] = cached[key] end
-    if freshGeneration then return into, freshGeneration end
-    return into
+  return entry.data, freshGeneration
+end
+
+-- Pass an output table to retain a copy across later cache refreshes.
+function Private.GetSpellCooldownData(spellID, track, showGCD, showLossOfControl, into, realOnly, wantFreshGCD)
+  local data, generation, isTest = ReadSpellCooldownVariant(spellID, track, showGCD, showLossOfControl, realOnly, wantFreshGCD)
+  if not data then return end
+  if not into then return data end
+  wipe(into)
+  if isTest then
+    for key, value in pairs(data) do into[key] = value end
+  else
+    for _, key in ipairs(cooldownCacheFields) do into[key] = data[key] end
   end
-  return cached
+  if generation then return into, generation end
+  return into
 end
 
 -- ForeverAuras (dev.104, Astra's combat polish candidate): borrow only this
@@ -378,7 +382,15 @@ function FillSpellCooldownData(result, base, spellID, track, showGCD, showLossOf
 end
 
 Private.ExecEnv.GetSpellCooldownData = Private.GetSpellCooldownData
-Private.ExecEnv.spellCooldownTriggerScratch = {}
+-- Copy values onto the evaluating trigger's Lua stack. A nested trigger or an
+-- invalidation may refill the cached table before the outer trigger finishes.
+function Private.ExecEnv.GetSpellCooldownTriggerValues(spellID, track, showGCD, showLossOfControl)
+  local data, generation, isTest = ReadSpellCooldownVariant(spellID, track, showGCD, showLossOfControl, nil, showGCD)
+  if not data then return end
+  return true, generation, isTest and data.testCooldown, data.duration, data.ready, data.onCooldown,
+    data.charges, data.maxCharges, data.count, data.paused, data.gcdOnly, data.conditionDuration,
+    data.conditionOnCooldown, data.wandAppearanceDuration, data.lockoutGate, data.textDuration
+end
 -- Identify the built-in caller without passing its mutable state to public hooks.
 Private.ExecEnv.spellCooldownReadMarker = function() end
 
