@@ -83,20 +83,6 @@ local roleIcons = {
   DAMAGER = "|A:roleicon-tiny-dps:0:0|a",
 }
 
-local function Identity(result,unit)
-  local ok, name, realm = pcall(UnitName,unit)
-  if not ok or issecretvalue(name) or type(name) ~= "string" or name == "" then return end
-  local identity = result.nameScratch
-  identity.name,identity.realm,identity.class=name,nil,nil
-  identity.realmWithheld=issecretvalue(realm)
-  if not identity.realmWithheld and type(realm) == "string" then identity.realm=realm end
-  if result.rosterDemand.class then
-    local classOK, _, class = pcall(UnitClass,unit)
-    if classOK and not issecretvalue(class) and type(class) == "string" then identity.class=class end
-  end
-  return identity
-end
-
 local function PaintRosterText(result, native, entry, restyled)
   if not result.rosterFields or not native.sharedElements then return end
   for index,field in pairs(result.rosterFields) do
@@ -115,11 +101,64 @@ local function PaintRosterText(result, native, entry, restyled)
   end
 end
 
-local function RefreshEntryLabels(result, entry, kind, changed)
+-- Consecutive rows often label the same members. Lend each roster event a
+-- separate workspace so a nested event cannot replace its caller's reads.
+local spareLabelReads
+function D.AcquireGroupLabelReads()
+  local reads=spareLabelReads or {members={}, generation=0}
+  spareLabelReads=nil
+  return reads
+end
+
+function D.ReleaseGroupLabelReads(reads)
+  for _,identity in pairs(reads.members) do wipe(identity) end
+  spareLabelReads=reads
+end
+
+local function LabelIdentity(result, unit, needsClass, reads)
+  if not reads then return D.ReadRosterIdentity(unit,result.nameScratch,needsClass) end
+  local identity=reads.members[unit]
+  if not identity then identity={}; reads.members[unit]=identity end
+  if identity.generation==reads.generation and (not needsClass or identity.class or identity.isPet) then return identity end
+  identity.generation, identity.label = nil, nil
+  local public=D.ReadRosterIdentity(unit,identity,needsClass)
+  if public and not public.surnameWithheld and not public.realmWithheld
+    and (not needsClass or public.class and public.class~="" or public.isPet) then
+    identity.generation=reads.generation
+  end
+  return public
+end
+
+local function MemberLabel(result, index, field, unit, identity, reads)
+  local sub = result.data.subRegions[index]
+  -- Share only a Unit format determined by the current member and colour.
+  -- Realm "always" can query the client again. A text hook can edit another
+  -- row's settings, so read the current values even on a cache hit.
+  if not (reads and field.partKey and identity and identity.generation == reads.generation)
+    or sub[field.abbreviateKey] or sub[field.padKey] or sub[field.realmKey] == "always" then
+    return D.GroupRosterUnitName(unit,sub,field.token,identity,field.format,field.prefix)
+  end
+  local part, realm = sub[field.partKey], sub[field.realmKey]
+  local color
+  if sub[field.colorKey] == "class" and identity.class then
+    local colors = CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS
+    local entry = colors and colors[identity.class]
+    color = entry and entry.colorStr
+  end
+  if not identity.label or identity.labelPart ~= part or identity.labelRealm ~= realm or identity.labelColor ~= color then
+    identity.label = D.GroupRosterUnitName(unit,sub,field.token,identity,field.format,field.prefix)
+    identity.labelPart, identity.labelRealm, identity.labelColor = part, realm, color
+  end
+  return identity.label
+end
+
+local function RefreshEntryLabels(result, entry, kind, changed, reads)
   local demand, unit = result.rosterDemand, entry.unit
   if not demand then return end
   local identity, role, mark
-  if demand.name and (not kind or kind=="name") then identity=Identity(result,unit) end
+  if demand.name and (not kind or kind=="name") then
+    identity=LabelIdentity(result,unit,demand.class,reads)
+  end
   if demand.role and (not kind or kind=="role") then
     local ok, value = pcall(UnitGroupRolesAssigned,unit)
     if ok and not issecretvalue(value) and type(value)=="string" then role=value end
@@ -130,12 +169,12 @@ local function RefreshEntryLabels(result, entry, kind, changed)
       mark="|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_"..value..":0|t"
     end
   end
-  if demand.name or demand.role or demand.mark then entry.labels = entry.labels or {} end
+  if demand.name or demand.role or demand.mark or demand.slotText then entry.labels = entry.labels or {} end
   for index,field in pairs(result.rosterFields) do
     if not kind or field.kind==kind then
       local value
-      if field.kind=="name" then
-        value=D.GroupRosterUnitName(unit,result.data.subRegions[index],field.token,identity)
+      if field.kind=="name" or field.kind=="slotText" then
+        value=MemberLabel(result,index,field,unit,identity,reads)
       elseif field.kind=="role" then
         if field.token=="%roleIcon" then value=role and roleIcons[role]
         else value=role end
@@ -147,19 +186,21 @@ local function RefreshEntryLabels(result, entry, kind, changed)
     end
   end
   if not changed then return end
+  -- Setting text can run a hook. Subsequent labels get fresh public data.
+  if reads then reads.generation=reads.generation+1 end
   for _,native in ipairs(entry.buttons) do PaintRosterText(result,native,entry) end
   if entry.sample then PaintRosterText(result,entry.sample,entry) end
   if entry.zeroSample then PaintRosterText(result,entry.zeroSample,result.perUnit and entry or nil) end
 end
 
-function D.RefreshGroupCloneLabels(region,unit,kind)
+function D.RefreshGroupCloneLabels(region,unit,kind,reads)
   local result=region.faGroupClones
   if not result or not result.units or not result.rosterDemand or kind and not result.rosterDemand[kind] then return end
   if unit then
     local entry=result.entries[unit]
-    if entry and entry.active then RefreshEntryLabels(result,entry,kind) end
+    if entry and entry.active then RefreshEntryLabels(result,entry,kind,nil,reads) end
   else
-    for _,token in ipairs(result.units) do RefreshEntryLabels(result,result.entries[token],kind) end
+    for _,token in ipairs(result.units) do RefreshEntryLabels(result,result.entries[token],kind,nil,reads) end
   end
 end
 
@@ -522,12 +563,21 @@ function D.ConfigureGroupClones(region, data)
         else kind="size" end
         result.rosterFields=result.rosterFields or {}
         result.rosterDemand=result.rosterDemand or {}
-        if token=="%unit" then
-          local format,prefix=D.GroupRosterNameFormat(sub)
-          if format and format~="Unit" then kind="slot"
-          elseif sub[prefix.."_color"]=="class" then result.rosterDemand.class=true end
+        local format,prefix
+        if kind=="name" then
+          format,prefix=D.GroupRosterNameFormat(sub)
+          if token=="%unit" and format~="Unit" then
+            kind=format=="string" and (sub[prefix.."_abbreviate"] or sub[prefix.."_pad"]) and "slotText" or "slot"
+          elseif format=="Unit" and sub[prefix.."_color"]=="class" then
+            result.rosterDemand.class=true
+          end
         end
-        result.rosterFields[i]={token=token,kind=kind}
+        local field={token=token,kind=kind,format=format,prefix=prefix}
+        if kind=="name" and format=="Unit" then
+          field.partKey, field.realmKey = prefix.."_name_part", prefix.."_realm_name"
+          field.colorKey, field.padKey, field.abbreviateKey = prefix.."_color", prefix.."_pad", prefix.."_abbreviate"
+        end
+        result.rosterFields[i]=field
         result.rosterDemand[kind]=true
       end
     end

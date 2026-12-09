@@ -230,15 +230,27 @@ local rosterSamples = {
   unit = "party1", unitName = L["Player"], maxUnitCount = "5", role = "HEALER",
   roleIcon = "|A:roleicon-tiny-healer:0:0|a", raidMark = "|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_1:0|t",
 }
-local sampleMember = {name = L["Player"]}
+local sampleMember = {name = L["Player"], surname = L["Surname"], class = "MAGE"}
 
 -- Each native button owns one binding of each kind. Only the game fills the
 -- live FontString, including when a pooled button changes to a different aura.
 local matchTextBindings = {
-  casterName = {set = "SetCasterName", clear = "ClearCasterName",
-    options = {showRealmName = false, useClassColors = false}},
+  casterName = {set = "SetCasterName", clear = "ClearCasterName"},
   debuffClass = {set = "SetDispelTypeText", clear = "ClearDispelTypeText",
     options = {showWhenHelpful = true, showWhenHarmful = true, customDispelTextMap = Display.dispelTypes}},
+}
+
+-- A button keeps its options until it is rebound. Share only immutable
+-- combinations so restyling one display cannot change another one's labels.
+local casterStyles = {
+  [false] = {
+    [false] = {useClassColors = false, showRealmName = false},
+    [true] = {useClassColors = false, showRealmName = true},
+  },
+  [true] = {
+    [false] = {useClassColors = true, showRealmName = false},
+    [true] = {useClassColors = true, showRealmName = true},
+  },
 }
 
 -- Unit format settings belong to the symbol exactly as inserted by the picker.
@@ -247,25 +259,16 @@ local matchTextBindings = {
 function Display.GroupRosterNameFormat(element)
   local symbol = element.text_text:match("^%%{(.+)}$") or element.text_text:sub(2)
   local prefix = "text_text_format_" .. symbol
-  return element[prefix .. "_format"] or "Unit", prefix
+  local default = symbol:match("unitName$") and "none" or "Unit"
+  return element[prefix .. "_format"] or default, prefix
 end
 
-function Display.GroupRosterUnitName(unit, element, token, identity)
-  local name = identity and identity.name
-  if token == "%unitName" then
-    -- Legacy asks the client whether this realm needs a foreign-server marker.
-    if name and identity.realm and identity.realm ~= "" and GetUnitName then
-      local ok, label = pcall(GetUnitName, unit, false)
-      if ok and not issecretvalue(label) and type(label) == "string" then return label end
-    end
-    return name or ""
-  end
-  local format, prefix = Display.GroupRosterNameFormat(element)
-  if format ~= "Unit" then return unit end
-  if not name or name == "" then return "" end
+local surnameSeparator = Constants and Constants.CharacterNameSeparatorConsts
+  and Constants.CharacterNameSeparatorConsts.CHARACTERNAME_SURNAME_SEPARATOR or " "
+local memberNameParts = {first = true, last = true, full = true}
 
+local function FormattedRealmName(name, identity, realmMode)
   local realm = identity.realm
-  local realmMode = element[prefix .. "_realm_name"]
   if realmMode == "always" and (not realm or realm == "") and not identity.realmWithheld
       and identity ~= sampleMember and GetNormalizedRealmName then
     local ok, ownRealm = pcall(GetNormalizedRealmName)
@@ -275,13 +278,85 @@ function Display.GroupRosterUnitName(unit, element, token, identity)
     if realmMode == "star" then name = name .. "*"
     elseif realmMode == "always" or realmMode == "differentServer" then name = name .. "-" .. realm end
   end
+  return name
+end
+
+-- UnitName's second return is a surname on regional-name clients and a realm
+-- on other clients. Both roster renderers share the same public identity.
+function Display.ReadRosterIdentity(unit, identity, needsClass)
+  local ok, name, second = pcall(UnitName, unit)
+  if not ok or issecretvalue(name) or type(name) ~= "string" or name == "" then return end
+  identity = identity or {}
+  identity.name, identity.surname, identity.realm, identity.class = name, nil, nil, nil
+  local withheld = issecretvalue(second)
+  local regional = RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled()
+  identity.regional, identity.isPet = regional, unit:find("pet", 1, true) ~= nil
+  identity.surnameWithheld = regional and withheld
+  identity.realmWithheld = not regional and withheld
+  if not withheld and type(second) == "string" and second ~= "" then
+    if regional then identity.surname = second else identity.realm = second end
+  end
+  if needsClass and not identity.isPet then
+    local classOK, _, class = pcall(UnitClass, unit)
+    if classOK and not issecretvalue(class) and type(class) == "string" then identity.class = class end
+  end
+  return identity
+end
+
+local function RosterNamePart(identity, part)
+  local name, surname = identity.name, identity.surname
+  if surname then
+    if part == "last" then return surname end
+    -- If the given name is already complete, avoid adding the surname twice.
+    if #name > #surname and name:find(surname, #name - #surname + 1, true) then
+      local given = name:sub(1, #name - #surname)
+      if given:sub(-#surnameSeparator) == surnameSeparator then
+        return part == "first" and given:sub(1, -#surnameSeparator - 1) or name
+      elseif given:find("%s$") then
+        return part == "first" and given:match("^(.-)%s+$") or name
+      end
+    end
+    return part == "first" and name or name .. surnameSeparator .. surname
+  end
+  if part == "full" then return name end
+  if part == "last" and identity.surnameWithheld then return "" end
+  -- The player can arrive with both parts already joined in the first return.
+  local from, to = name:find(surnameSeparator, 1, true)
+  if not from then from, to = name:find("%s+") end
+  if from and from > 1 and to < #name then
+    return part == "first" and name:sub(1, from - 1) or name:sub(to + 1)
+  end
+  return part == "first" and name or ""
+end
+
+function Display.GroupRosterUnitName(unit, element, token, identity, format, prefix)
+  if not unit then return "" end
+  if not format then format, prefix = Display.GroupRosterNameFormat(element) end
+  local name
+  if token == "%unit" and format ~= "Unit" then
+    name = unit
+  else
+    if not identity or not identity.name then return "" end
+    local part = identity.regional and not identity.isPet and element[prefix .. "_name_part"]
+    if not memberNameParts[part] then part = nil end
+    name = part and RosterNamePart(identity, part) or identity.name
+    if name == "" then return "" end
+    if format == "Unit" then
+      name = FormattedRealmName(name, identity, element[prefix .. "_realm_name"])
+    elseif not part and (identity.realm and identity.realm ~= "" or identity.surname and identity ~= sampleMember) and GetUnitName then
+      -- Preserve the client's ordinary Unit Name label for existing displays.
+      local ok, label = pcall(GetUnitName, unit, false)
+      if ok and not issecretvalue(label) and type(label) == "string" then name = label end
+    end
+  end
+  if format ~= "Unit" and format ~= "string" then return name end
   if element[prefix .. "_abbreviate"] then
     name = WeakAuras.WA_Utf8Sub(name, element[prefix .. "_abbreviate_max"] or 8)
   end
   if element[prefix .. "_pad"] then
     name = WeakAuras.PadString(name, element[prefix .. "_pad_mode"] or "left", element[prefix .. "_pad_max"] or 8)
   end
-  if element[prefix .. "_color"] == "class" and identity.class then
+  if format == "Unit" and element[prefix .. "_color"] == "class" and identity.class then
     local colors = CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS
     local color = colors and colors[identity.class]
     if color and color.colorStr then name = WrapTextInColorCode(name, color.colorStr) end
@@ -308,20 +383,26 @@ function Display.ConfigureDebuffRecipientText(region, data)
   local trigger = Display.GetSavedTrigger(data)
   if trigger and trigger.debuffType == "HARMFUL" then
     for index, sub in ipairs(data.subRegions or {}) do
-      if sub.type == "subtext" and sub.text_visible ~= false and Display.GroupRosterTextToken(sub.text_text, data) == "%unitName" then
+      local token = sub.type == "subtext" and sub.text_visible ~= false and not Display.IsDetachedElement(data, sub)
+        and Display.GroupRosterTextToken(sub.text_text, data)
+      if token == "%unitName" or token == "%unit" then
         if not fields and not Display.SupportsDebuffRecipientText(data, trigger) then break end
         fields = fields or {}
-        fields[#fields + 1] = index
+        local format, prefix = Display.GroupRosterNameFormat(sub)
+        fields[#fields + 1] = {index = index, element = sub, token = token, format = format, prefix = prefix}
+        if token == "%unitName" or format == "Unit" then fields.needsName = true end
+        if format == "Unit" and sub[prefix .. "_color"] == "class" then fields.needsClass = true end
       end
     end
   end
   local display = region.blizzardAuraDisplay
   if display.recipientTextFields and not fields then
     for _, instance in ipairs(display.instances) do
-      instance.recipientUnit, instance.recipientName = nil, nil
+      instance.recipientUnit, instance.recipientFormatFields = nil, nil
+      instance.recipientLabels, instance.recipientIdentity = nil, nil
       local missing = instance.single and instance.single.missing
       if missing and missing.native then
-        missing.native.recipientInstance, missing.native.recipientFields, missing.native.recipientName = nil, nil, nil
+        missing.native.recipientInstance, missing.native.recipientDisplay = nil, nil
       end
     end
   end
@@ -335,51 +416,60 @@ function Display.StopDebuffRecipientNames(region)
   if not next(displays) then Display.recipientNameDisplays = nil end
 end
 
-local recipientIdentity
-local function WriteRecipientLabel(native, fields, label)
-  for _, index in ipairs(fields) do
-    local field = native.sharedElements and native.sharedElements[index]
-    if field and field.recipientText then field.recipientText:SetText(label) end
+local function WriteRecipientLabel(native, index, label)
+  local field = native.sharedElements and native.sharedElements[index]
+  if field and field.recipientText and field.recipientValue ~= label then
+    field.recipientText:SetText(label)
+    field.recipientValue = label
   end
 end
 
-local function MissingRecipientLabel(missing, instance)
+local function RecipientLabel(instance, unit, fields, index)
   -- The two native containers can accept a unit change at different times.
-  if missing.boundUnit and missing.boundUnit == instance.recipientUnit then return instance.recipientName or "" end
-  return ""
+  if not fields or not unit or unit ~= instance.boundUnit then return "" end
+  -- A refused slot may be restyled before the normal roster pass reaches it.
+  -- Resolve its current settings once, including for a button created on retry.
+  if instance.recipientFormatFields ~= fields or instance.recipientUnit ~= unit then
+    Display.RefreshDebuffRecipient(instance, fields)
+  end
+  return instance.recipientLabels[index] or ""
 end
 
 function Display.RefreshMissingRecipient(instance)
   local missing = instance.single and instance.single.missing
   local native = missing and missing.native
-  if not native or not native.recipientFields then return end
-  local label = MissingRecipientLabel(missing, instance)
-  if native.recipientName == label then return end
-  native.recipientName = label
-  WriteRecipientLabel(native, native.recipientFields, label)
+  local fields = native and native.recipientDisplay and native.recipientDisplay.recipientTextFields
+  if not native or native.recipientInstance ~= instance or not fields then return end
+  for _, field in ipairs(fields) do
+    WriteRecipientLabel(native, field.index, RecipientLabel(instance, missing.boundUnit, fields, field.index))
+  end
 end
 
 function Display.RefreshDebuffRecipient(instance, fields, force)
   local unit = instance.boundUnit
-  if not force and instance.recipientUnit == unit then return end
-  local label = ""
-  if unit then
-    local ok, name, realm = pcall(UnitName, unit)
-    if ok and not issecretvalue(name) and type(name) == "string" and name ~= "" then
-      recipientIdentity = recipientIdentity or {}
-      recipientIdentity.name, recipientIdentity.realm = name, not issecretvalue(realm) and realm
-      label = Display.GroupRosterUnitName(unit, nil, "%unitName", recipientIdentity)
-      recipientIdentity.name, recipientIdentity.realm = nil, nil
+  local configured = instance.recipientFormatFields == fields
+  if configured and instance.recipientUnit == unit and (not force or not fields.needsName) then return end
+  local changed = not configured or instance.recipientUnit ~= unit
+  local labels = instance.recipientLabels or {}
+  if not configured then wipe(labels) end
+  instance.recipientLabels, instance.recipientFormatFields, instance.recipientUnit = labels, fields, unit
+  local identity
+  if unit and fields.needsName then
+    identity = Display.ReadRosterIdentity(unit, instance.recipientIdentity, fields.needsClass)
+    if identity then
+      instance.recipientIdentity = identity
     end
   end
-  instance.recipientUnit = unit
-  if label ~= instance.recipientName then
-    instance.recipientName = label
-    for _, native in ipairs(instance.buttons) do
-      WriteRecipientLabel(native, fields, label)
+  for _, field in ipairs(fields) do
+    local label = Display.GroupRosterUnitName(unit, field.element, field.token, identity, field.format, field.prefix)
+    if labels[field.index] ~= label then
+      changed = true
+      labels[field.index] = label
+      for _, native in ipairs(instance.buttons) do WriteRecipientLabel(native, field.index, label) end
     end
   end
-  if instance.single then Display.RefreshMissingRecipient(instance) end
+  if identity then identity.name, identity.surname, identity.class, identity.realm = nil, nil, nil, nil end
+  if changed and instance.single then Display.RefreshMissingRecipient(instance) end
 end
 
 function Display.RefreshDebuffRecipientEvent(event, unit)
@@ -420,7 +510,7 @@ function Display.TextKind(value, data)
   local roster = data and Display.GroupRosterTextToken and (Display.GroupRosterTextToken(value, data)
     or Display.GroupMatchedAuraTextToken and Display.GroupMatchedAuraTextToken(value, data))
   if roster then
-    if roster == "%unitName" and Display.SupportsDebuffRecipientText(data, Display.GetSavedTrigger(data)) then return "unitName" end
+    if (roster == "%unitName" or roster == "%unit") and Display.SupportsDebuffRecipientText(data, Display.GetSavedTrigger(data)) then return roster:sub(2) end
     local mode = Display.GroupMatchMode(data, Display.GetSavedTrigger(data))
     if mode == "clones" or mode == "perUnit" or mode == "aggregate" and roster == "%maxUnitCount" then return roster:sub(2) end
   end
@@ -560,8 +650,9 @@ local function BindText(button, text, value, config, prefix, data, baseColor, pr
     text:SetText(preview and (kind == "matchCount" and "3" or "2") or "")
   elseif rosterSamples[kind] then
     local sample = rosterSamples[kind]
-    if preview and kind == "unit" then
-      sample = Display.GroupRosterUnitName("party1", config, "%unit", sampleMember)
+    if preview and (kind == "unit" or kind == "unitName") then
+      sampleMember.regional = RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled()
+      sample = Display.GroupRosterUnitName("party1", config, "%" .. kind, sampleMember)
     end
     text:SetText(preview and sample or "")
   elseif kind == "name" then button:SetSpellName(text)
@@ -576,7 +667,7 @@ end
 
 Display.TextSettings = TextSettings
 
-local function BindMatchedAuraText(native, kind, text)
+local function BindMatchedAuraText(native, kind, text, element)
   local button = native.button
   local binding = matchTextBindings[kind]
   -- The game marks Text and Shown secret. This widget will only ever serve a
@@ -585,10 +676,16 @@ local function BindMatchedAuraText(native, kind, text)
   if not native.preview and (not button[binding.set] or not button[binding.clear]) then return end
   native.matchText = native.matchText or {}
   native.matchText[kind] = text
+  local options = binding.options
+  if kind == "casterName" then
+    local _, prefix = Display.GroupRosterNameFormat(element)
+    options = casterStyles[element[prefix .. "_caster_color"] == "class"][element[prefix .. "_caster_realm"] == "always"]
+    if native.preview then button.faSampleCasterOptions = options end
+  end
   if native.preview then
     button.faSampleMatchText = native.matchText
   else
-    button[binding.set](button, text, binding.options)
+    button[binding.set](button, text, options)
   end
 end
 
@@ -918,7 +1015,7 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
       frame:SetFrameLevel(button:GetFrameLevel() + index * 3 + 3); frame:SetAlpha(1); frame:Show()
       local entry = native.sharedElements[index]
       if not entry then entry = {button = button, elementFrames = {glow = frame}}; native.sharedElements[index] = entry end
-      if entry.recipientText then entry.recipientText = nil end
+      if entry.recipientText then entry.recipientText, entry.recipientValue = nil, nil end
       if entry.text then entry.text:Hide() end
       if entry.border then entry.border:Hide() end
       if entry.texture then entry.texture:Hide() end
@@ -939,20 +1036,23 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
         text:SetAlpha(element.text_alpha or 1)
         TextLayout(text, element.text_automaticWidth, element.text_fixedWidth, element.text_wordWrap)
         if field == "matchedText" then
-          BindMatchedAuraText(native, kind, text)
+          BindMatchedAuraText(native, kind, text, element)
         else
           text:Show()
-          if kind == "unitName" and native.recipientInstance then
+          if (kind == "unitName" or kind == "unit") and native.recipientInstance then
             -- A live Missing icon uses the sample renderer inside its native clip.
             -- The editor's samples have no bound recipient.
             local instance = native.recipientInstance
-            native.recipientName = MissingRecipientLabel(instance.single.missing, instance)
             entry.recipientText = text
-            text:SetText(native.recipientName)
-          elseif kind == "unitName" and not native.preview and native.instance and native.region
+            entry.recipientValue = RecipientLabel(instance, instance.single.missing.boundUnit,
+              native.recipientDisplay.recipientTextFields, index)
+            text:SetText(entry.recipientValue)
+          elseif (kind == "unitName" or kind == "unit") and not native.preview and native.instance and native.region
             and native.region.blizzardAuraDisplay and native.region.blizzardAuraDisplay.recipientTextFields then
             entry.recipientText = text
-            text:SetText(native.instance.recipientName or "")
+            entry.recipientValue = RecipientLabel(native.instance, native.instance.boundUnit,
+              native.region.blizzardAuraDisplay.recipientTextFields, index)
+            text:SetText(entry.recipientValue)
           else
             BindText(button, text, element.text_text, element, "text_text_format_", data, element.text_color, "sub." .. index .. ".text_color", nil, native.preview, kind)
           end

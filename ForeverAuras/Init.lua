@@ -387,8 +387,8 @@ WeakAuras.normalWidth = 1.3
 WeakAuras.halfWidth = WeakAuras.normalWidth / 2
 WeakAuras.doubleWidth = WeakAuras.normalWidth * 2
 local versionStringFromToc = C_AddOns.GetAddOnMetadata("ForeverAuras", "Version")
-local versionString = "1.4.44"
-local buildTime = "2026-12-07"
+local versionString = "1.4.48"
+local buildTime = "2026-12-08"
 
 -- Prerelease labels are case-insensitive; packages use the requested BETA spelling.
 if not versionString:lower():find("beta", 1, true) then
@@ -600,6 +600,30 @@ end
 -- Secure and protected frames are never wrapped.
 Private.handlerTiming = false
 
+-- Take this snapshot when arming so event handlers can identify an anonymous
+-- frame from the existing friendly-name registry without scanning during play.
+function Private.ExitTraceBuildFrameNames()
+  local names = {}
+  for name, frame in pairs(Private.frames) do
+    names[frame] = name
+  end
+  return names
+end
+
+local function FinishExitCallback(token, ok, ...)
+  Private.ExitTraceEnd(token)
+  if not ok then error((...), 0) end
+  return ...
+end
+
+-- A handler can call a nested subsystem that errors before closing its span.
+-- Closing our own token restores the enclosing scope before propagating it.
+function Private.ExitTraceCallback(category, name, fn, ...)
+  local token = Private.ExitTraceBegin(category, name)
+  if not token then return fn(...) end
+  return FinishExitCallback(token, pcall(fn, ...))
+end
+
 -- Ends the system and passes the handler's return values through.
 local function StopTimed(label, ...)
   Private.StopProfileSystem(label)
@@ -608,15 +632,23 @@ end
 
 -- Wraps fn so that it is timed under label while profiling runs. OnEvent
 -- handlers are timed per event; the label is only built while profiling.
-local function Timed(label, fn, perEvent)
+local function Timed(label, fn, script, frame)
   if type(fn) ~= "function" then return fn end
   return function(...)
-    if not Private.handlerTiming then return fn(...) end
+    local tracing = Private.exitTraceActive
+    if not tracing and not Private.handlerTiming then return fn(...) end
     local name = label
-    if perEvent then
-      local event = select(2, ...)
-      if type(event) == "string" then name = label .. " " .. event end
+    if tracing and frame and Private.exitTraceFrameNames then
+      local frameName = Private.exitTraceFrameNames[frame]
+      if frameName then name = frameName .. " " .. script end
     end
+    if script == "OnEvent" then
+      local event = select(2, ...)
+      if type(event) == "string" and (not tracing or not issecretvalue(event)) then
+        name = name .. " " .. event
+      end
+    end
+    if tracing then return Private.ExitTraceCallback("handler", name, fn, ...) end
     Private.StartProfileSystem(name)
     return StopTimed(name, fn(...))
   end
@@ -643,11 +675,11 @@ function Private.TimedAPI(label)
     if frame.IsProtected and frame:IsProtected() then return frame end
     local setScript, hookScript = frame.SetScript, frame.HookScript
     frame.SetScript = function(self, script, fn, ...)
-      if timedScripts[script] then fn = Timed(label .. " " .. script, fn, script == "OnEvent") end
+      if timedScripts[script] then fn = Timed(label .. " " .. script, fn, script, self) end
       return setScript(self, script, fn, ...)
     end
     frame.HookScript = function(self, script, fn, ...)
-      if timedScripts[script] then fn = Timed(label .. " " .. script, fn, script == "OnEvent") end
+      if timedScripts[script] then fn = Timed(label .. " " .. script, fn, script, self) end
       return hookScript(self, script, fn, ...)
     end
     return frame
@@ -661,7 +693,7 @@ function Private.TimedAPI(label)
   end
   -- HookScript on frames created elsewhere (Blizzard frames).
   local function TimedHookScript(frame, script, fn)
-    return frame:HookScript(script, Timed(label .. " " .. script, fn, script == "OnEvent"))
+    return frame:HookScript(script, Timed(label .. " " .. script, fn, script, frame))
   end
   -- C_Timer replacement: callbacks of After, NewTimer and NewTicker are timed
   -- as "<label> timer"; everything else is the client's C_Timer.

@@ -1934,8 +1934,11 @@ function OptionsPrivate.UpdateTextReplacements(frame, data)
       local tempProps = {}
 
       -- Add the properties to the temporary table
-      for name, data in pairs(triggerProps) do
-        table.insert(tempProps, {triggerNum = triggerNum, name = name, desc = data.display})
+      for name, property in pairs(triggerProps) do
+        -- With one Modern source its caster is unambiguous. Insert the same
+        -- short spelling that users enter by hand in the Display Text field.
+        local index = (modern and singleTrigger and name == "casterName") and 0 or triggerNum
+        table.insert(tempProps, {triggerNum = index, name = name, desc = property.display})
       end
 
       -- Sort the temporary table by name
@@ -2356,7 +2359,7 @@ function OptionsPrivate.DuplicateCollapseData(id, namespace, path)
 end
 
 function OptionsPrivate.AddTextFormatOption(input, withHeader, get, addOption, hidden, setHidden,
-                                            withoutColor, index, total)
+                                            withoutColor, index, total, addNativeOptions)
   local headerOption
   if withHeader and (not index or index == 1) then
     headerOption =  {
@@ -2398,6 +2401,10 @@ function OptionsPrivate.AddTextFormatOption(input, withHeader, get, addOption, h
           width = WeakAuras.normalWidth,
           hidden = hidden
         })
+        if addNativeOptions and addNativeOptions(symbol, hidden) then
+          seenSymbols[symbol] = true
+          return
+        end
         addOption(symbol .. "_format", {
           type = "select",
           name = L["Format"],

@@ -1194,7 +1194,9 @@ function Private.ExecEnv.CheckRaidFlags(flags, flagToCheck)
   end
 end
 
-local function IsSpellKnownOrOverridesAndBaseIsKnown(spell, pet)
+-- Only the load check sets includePet, so both spellbooks share this one base
+-- and override lookup. Single-spellbook callers use pet to select their book.
+local function IsSpellKnownOrOverridesAndBaseIsKnown(spell, pet, includePet)
   if spell == 0 then return false end
   if IsSpellKnown(spell, pet) then
     return true
@@ -1202,9 +1204,12 @@ local function IsSpellKnownOrOverridesAndBaseIsKnown(spell, pet)
   local baseSpell = FindBaseSpellByID(spell)
   if baseSpell and baseSpell ~= spell and baseSpell ~= 0 then
     if FindSpellOverrideByID(baseSpell) == spell then
-      return IsSpellKnown(baseSpell, pet)
+      local known = IsSpellKnown(baseSpell, pet)
+      if known or not includePet then return known end
+      return IsSpellKnown(spell, true) or IsSpellKnown(baseSpell, true)
     end
   end
+  if includePet and IsSpellKnown(spell, true) then return true end
 end
 
 ---@param spell string|number
@@ -1259,8 +1264,7 @@ end
 function IsSpellKnownForLoadRaw(spell, exact)
   if spell == 0 or spell >= 2^31 then return false end
   local result = IsPlayerSpell(spell)
-                 or IsSpellKnownOrOverridesAndBaseIsKnown(spell, false)
-                 or IsSpellKnownOrOverridesAndBaseIsKnown(spell, true)
+                 or IsSpellKnownOrOverridesAndBaseIsKnown(spell, false, true)
   if exact or result then
     return result
   end
@@ -4583,9 +4587,9 @@ Private.event_prototypes = {
       local showOnCheck = "false";
       local testIdentity = ""
       if (trigger.genericShowOn == "showOnReady") then
-        showOnCheck = "(isSecret and cooldownData and cooldownData.onCooldown == false) or (not isSecret and startTime and startTime == 0 or gcdCooldown)";
+        showOnCheck = "(isSecret and hasCooldownData and nativeOnCooldown == false) or (not isSecret and startTime and startTime == 0 or gcdCooldown)";
       elseif (trigger.genericShowOn == "showOnCooldown") then
-        showOnCheck = "(isSecret and cooldownData and cooldownData.onCooldown == true) or (not isSecret and startTime and startTime > 0 and not gcdCooldown)";
+        showOnCheck = "(isSecret and hasCooldownData and nativeOnCooldown == true) or (not isSecret and startTime and startTime > 0 and not gcdCooldown)";
       elseif (trigger.genericShowOn == "showAlways") then
         showOnCheck = "startTime ~= nil or durationObject ~= nil";
         -- An ordinary Always display can still draw its known spell when the
@@ -4619,8 +4623,10 @@ Private.event_prototypes = {
         local track = %q
         local effectiveSpellId = Private.ExecEnv.GetEffectiveSpellId(spellname, useExact, followoverride)
         local name, _, icon = Private.ExecEnv.GetSpellInfo(effectiveSpellId)
-        local cooldownData, freshGeneration = Private.ExecEnv.GetSpellCooldownData(effectiveSpellId, track, showgcd, showlossofcontrol, Private.ExecEnv.spellCooldownTriggerScratch, nil, showgcd)
-        local testCooldown = cooldownData and cooldownData.testCooldown
+        local hasCooldownData, freshGeneration, testCooldown, durationObject, isReady, nativeOnCooldown,
+          baseCharges, baseMaxCharges, baseCount, nativePaused, gcdOnly, conditionDuration,
+          conditionOnCooldown, wandAppearanceDuration, lockoutGate, textDuration =
+          Private.ExecEnv.GetSpellCooldownTriggerValues(effectiveSpellId, track, showgcd, showlossofcontrol)
         local restricted = not testCooldown and C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId)
         local spellKnown = testCooldown or ignoreSpellKnown or WeakAuras.IsSpellKnownIncludingPet(effectiveSpellId)
         local startTime, duration, gcdCooldown, readyTime, modRate, paused
@@ -4634,8 +4640,8 @@ Private.event_prototypes = {
         end
         -- Every track stores the same native charge fields. Reuse this trigger's
         -- selected result when the numeric timing helpers would return no times.
-        if restricted and spellKnown and cooldownData then
-          charges, maxCharges, spellCount = cooldownData.charges, cooldownData.maxCharges, cooldownData.count
+        if restricted and spellKnown and hasCooldownData then
+          charges, maxCharges, spellCount = baseCharges, baseMaxCharges, baseCount
         end
         local isSecret = restricted or issecretvalue(maxCharges) or issecretvalue(spellCount)
         local stacks
@@ -4646,8 +4652,6 @@ Private.event_prototypes = {
         elseif spellCount and spellCount > 0 then
           stacks = spellCount
         end
-        local durationObject = cooldownData and cooldownData.duration
-        local isReady = cooldownData and cooldownData.ready
         if showlossofcontrol and not testCooldown and startTime and duration then
           local locStart, locDuration = WeakAuras.GetSpellLossOfControlCooldown(spellname);
           if locStart and locDuration and not hasanysecretvalues(locStart, locDuration) and (locStart + locDuration) > (startTime + duration) then
@@ -4657,8 +4661,8 @@ Private.event_prototypes = {
         end
         if charges == nil then
           if isSecret then
-            if cooldownData and cooldownData.onCooldown ~= nil then
-              charges = cooldownData.onCooldown and 0 or 1
+            if hasCooldownData and nativeOnCooldown ~= nil then
+              charges = nativeOnCooldown and 0 or 1
             end
           else
             charges = (duration == 0 or gcdCooldown) and 1 or 0
@@ -4695,14 +4699,14 @@ Private.event_prototypes = {
         state.spellCooldownConditionDuration, state.spellCooldownConditionOnCooldown = nil, nil
         if isSecret then
           local quietEntry = durationObject and not wasSecret and state.progressType == "durationObject" and wasOnCooldown == false
-            and not state.paused and cooldownData and cooldownData.onCooldown == false
-            and not cooldownData.gcdOnly and not cooldownData.paused
+            and not state.paused and hasCooldownData and nativeOnCooldown == false
+            and not gcdOnly and not nativePaused
           if not quietEntry then state.changed = true end
           state.progressType = "durationObject"
           state.durationObject = durationObject
-          state.onCooldown = cooldownData and cooldownData.onCooldown
-          state.spellCooldownConditionDuration = cooldownData and cooldownData.conditionDuration
-          state.spellCooldownConditionOnCooldown = cooldownData and cooldownData.conditionOnCooldown
+          state.onCooldown = nativeOnCooldown
+          state.spellCooldownConditionDuration = conditionDuration
+          state.spellCooldownConditionOnCooldown = conditionOnCooldown
           state.expirationTime, state.duration, state.modRate = nil, nil, nil
           state.paused, state.remaining = nil, nil
           state.value, state.total = nil, nil
@@ -4758,7 +4762,7 @@ Private.event_prototypes = {
           if WeakAuras.IsDurationObject(state.durationObject) then
             if state.progressType ~= "durationObject" then state.changed = true end
             state.progressType = "durationObject"
-            state.onCooldown = cooldownData and cooldownData.onCooldown
+            state.onCooldown = nativeOnCooldown
             if state.onCooldown == nil then
               -- The same answer the timed form's On Cooldown check gives.
               state.onCooldown = (paused or (not gcdCooldown and expirationTime ~= nil and expirationTime > GetTime())) and true or false
@@ -4813,15 +4817,15 @@ Private.event_prototypes = {
       table.insert(ret, ([=[
         state.cdmTextPreview = event == "OPTIONS"
         -- Clear this on every update, including previews and charge/LoC changes.
-        state.wandAppearanceDuration = not state.cdmTextPreview and cooldownData and cooldownData.wandAppearanceDuration or nil
+        state.wandAppearanceDuration = not state.cdmTextPreview and wandAppearanceDuration or nil
         -- ForeverAuras (1.4.6-dev.24): shown only on cooldown, the cooldown restricted, a wand hold on:
         -- the display's alpha follows the spell's own timer (RegionPrototype, SetRegionLockoutGate).
-        state.secretLockoutGate = SHOW_ON_COOLDOWN and isSecret and not state.cdmTextPreview and cooldownData and cooldownData.lockoutGate or nil
+        state.secretLockoutGate = SHOW_ON_COOLDOWN and isSecret and not state.cdmTextPreview and lockoutGate or nil
         state.cdmHideGCDText = %s and not state.cdmTextPreview and not testCooldown
-        state.cdmGCDOnly = cooldownData and cooldownData.gcdOnly or false
+        state.cdmGCDOnly = gcdOnly or false
         state.cdmTextDurationRequired = state.cdmHideGCDText
-        state.cdmTextDurationObject = state.cdmHideGCDText and cooldownData and cooldownData.textDuration or nil
-        state.cdmNativePaused = not state.cdmTextPreview and cooldownData and cooldownData.paused or false
+        state.cdmTextDurationObject = state.cdmHideGCDText and textDuration or nil
+        state.cdmNativePaused = not state.cdmTextPreview and nativePaused or false
       ]=]):gsub("SHOW_ON_COOLDOWN", tostring(trigger.genericShowOn == "showOnCooldown")):format(tostring(trigger.use_showgcdtext ~= true)))
       if trackSpecificCharge then
         table.insert(ret, "if isSecret then genericShowOn = false end\n")

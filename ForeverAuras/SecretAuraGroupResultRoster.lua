@@ -6,6 +6,7 @@ local Display, L = Private.BlizzardAuraDisplay, WeakAuras.L
 local CreateFrame, _, TimedHookScript, C_Timer = Private.TimedAPI("Modern group roster")
 local live, stopped = {}, {}
 local events, listening, healthEvents, roleEvents, markEvents, petEvents, combatLabelEvents, leaving
+local shareLabelNames, multipleRows
 local Subscriptions
 
 function Display.GroupResultProblem(data, trigger)
@@ -151,7 +152,7 @@ local function Status(trigger, token, state, filters, reuseFilter)
     if eligible == "excluded" then return eligible end
   end
   local connected = ReadBool(UnitIsConnected,owner or token)
-  if connected == false then return trigger.ignoreDisconnected and "excluded" or "unknown" end
+  if connected == false then return trigger.ignoreDisconnected and "excluded" or "unknown", true end
   if connected == nil then return "unknown" end
   if trigger.ignoreDead then
     local dead = ReadBool(UnitIsDeadOrGhost,owner or token)
@@ -174,7 +175,7 @@ local function Status(trigger, token, state, filters, reuseFilter)
     end
     return eligible or "eligible"
   end
-  return visible == false and trigger.ignoreInvisible and "excluded" or "unknown"
+  return visible == false and trigger.ignoreInvisible and "excluded" or "unknown", visible == false
 end
 
 local function Park(region)
@@ -207,7 +208,53 @@ local function SelectionReady(data, trigger)
   return true
 end
 
-local function Rebind(region, state, refresh, changedPet)
+-- On combat exit an unobservable member still needs another status check.
+-- An already painted, ordinary positive clone row can keep its native lists
+-- when every observable identity and slot is still the one it last painted.
+local function SameIncompleteCloneRow(clones, state, units, ids)
+  if not (state.ready and state.info and clones and clones.shown and clones.units == state.info.units)
+    or clones.data ~= state.data or clones.perUnit or clones.needFacts or clones.complete or clones.centered
+    or not clones.units or #clones.units ~= #units then return false end
+  for _, entry in pairs(clones.entries) do
+    if entry.erase or entry.zeroErase or entry.measure or not entry.host or entry.host.faPending ~= nil then return false end
+  end
+  for index, unit in ipairs(units) do
+    local entry = clones.entries[unit]
+    if not ids[unit] or ids[unit] ~= state.ids[unit] or clones.units[index] ~= unit
+      or not entry or not entry.active or entry.generation ~= clones.generation
+      or entry.host.faEnabled ~= true then return false end
+  end
+  return true
+end
+
+local function OrdinaryStatus(state, trigger, filters)
+  return not state.pets and not state.hasFilters and not filters
+    and not trigger.ignoreDead and not trigger.ignoreDisconnected and not trigger.ignoreInvisible
+end
+
+-- These lists contain only slot tokens. Every row still checks the current
+-- occupants. Replace a list on resize so a nested event cannot edit a loop
+-- already in progress. At most the last party and raid lists are retained.
+local partySelection, raidSelection = {unit="party"}, {unit="raid"}
+local function GroupOwners(selection)
+  local mode = selection.unit
+  if (mode ~= "group" and mode ~= "party" and mode ~= "raid") or selection.ignoreSelf
+    or selection.useUnitNames or selection.useUnitRoles or selection.useUnitClass or selection.useIncludePets then
+    return Display.UnitTokens(selection)
+  end
+  local inRaid = mode ~= "party" and IsInRaid()
+  local raid = inRaid or mode == "raid"
+  local size = raid and (inRaid and GetNumGroupMembers() or 0) or (1 + GetNumSubgroupMembers())
+  local source = raid and raidSelection or partySelection
+  local owners = source.owners
+  if not owners or #owners ~= size then
+    owners = Display.UnitTokens(source)
+    source.owners = owners
+  end
+  return owners
+end
+
+local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken, flagStatus)
   local data = state.data
   if leaving or not region:IsShown() or (WeakAuras.IsOptionsOpen() and not InCombatLockdown()) then
     state.epoch = state.epoch + 1
@@ -216,6 +263,7 @@ local function Rebind(region, state, refresh, changedPet)
   end
   local trigger = Display.GetTrigger(data)
   if state.configure then
+    rosterWork, flagToken = nil, nil
     if not SelectionReady(data, trigger) then
       state.epoch = state.epoch + 1
       state.info, state.ready = nil, false
@@ -233,27 +281,56 @@ local function Rebind(region, state, refresh, changedPet)
     state.labels=labels
     Subscriptions()
   end
-  local units, statuses, ids, seenIds, complete, changed = {}, {}, {}, {}, true, false
+  local complete, changed = true, false
   local force = refresh == "world" and true or nil
   local pending, pendingFilter
   -- Enumerate owners before filters so a missing identity is tracked as
   -- unresolved rather than silently removed from the denominator.
-  local owners = Display.UnitTokens(state.ownerSelection or trigger)
+  local owners = GroupOwners(state.ownerSelection or trigger)
   local roster = state.pets and Display.GroupPetRoster(owners, state.pets) or owners
   local filters = state.hasFilters and {} or nil
+  if flagToken and not OrdinaryStatus(state, trigger, filters) then flagToken = nil end
+  -- A restrictions change may also change readable group counts, selected
+  -- timers or filters. Only ordinary rows rendered entirely by native lists
+  -- can use the same incomplete-roster check as combat exit.
+  local checkBindings = refresh == "combatExit" or refresh == "restrictions"
+    and clones and not clones.needFacts and not clones.perUnit and OrdinaryStatus(state,trigger,filters)
+  local shareRoster = multipleRows and state.ready and state.info
+    and (refresh == "roster" or checkBindings and not state.info.complete)
+    and OrdinaryStatus(state, trigger, filters)
+  -- An unchanged row below discards its calculations. Hand those four
+  -- temporary tables to the next comparable row in this dispatch. A row
+  -- that installs them as live state never hands them on.
+  local units, statuses, ids, seenIds, previousIDs
+  if shareRoster and rosterWork then
+    units, statuses, ids, seenIds = rosterWork.units, rosterWork.statuses, rosterWork.ids, rosterWork.seenIds
+    wipe(units); wipe(statuses); wipe(ids); wipe(seenIds)
+    previousIDs = rosterWork.checkedIDs
+  else
+    units, statuses, ids, seenIds = {}, {}, {}, {}
+  end
   -- During a handover the overall party count can arrive before the unit
   -- tokens, or two raid slots can still describe the same player.
   if trigger.unit ~= "raid" and not IsInRaid() and IsInGroup() and #owners ~= GetNumGroupMembers() then complete = false end
   for _,token in ipairs(roster) do
-    local status = Status(trigger,token,state,filters)
+    -- Consecutive unchanged rows can share the eligible identities
+    -- confirmed earlier in this roster or combat-exit dispatch. Unavailable identities
+    -- and all non-eligible statuses are checked again on every row.
+    local priorID = previousIDs and previousIDs[token]
+    local status = priorID and "eligible" or token == flagToken and flagStatus
+      or Status(trigger,token,state,filters)
     statuses[token] = status
     if status == "pending" and filters and filters[token] == "pending" then pendingFilter = true end
     if status == "pending" then pending, complete = true, false
     elseif status == "unknown" then complete = false end
     if status == "eligible" then
       units[#units + 1] = token
-      local ok, id = pcall(UnitGUID, token)
-      if ok and not issecretvalue(id) and type(id) == "string" then
+      local id = priorID
+      if not id then
+        local ok, value = pcall(UnitGUID, token)
+        if ok and not issecretvalue(value) and type(value) == "string" then id = value end
+      end
+      if id then
         ids[token] = id
         if seenIds[id] then complete = false end
         seenIds[id] = true
@@ -276,8 +353,20 @@ local function Rebind(region, state, refresh, changedPet)
   -- A repeated public roster without a replacement doesn't restart every
   -- observer or its pending settling pass. Unknown identity cannot be reused.
   if state.info and complete ~= state.info.complete then changed = true end
-  if (refresh == "roster" or refresh == "role" or refresh == "pet" or refresh == "filters")
-    and not changed and not force and state.info then return true end
+  if not changed and not force and state.info then
+    local unchanged = refresh == "roster" or refresh == "role" or refresh == "pet" or refresh == "filters"
+      or checkBindings and not complete and not pending and not state.retry
+        and SameIncompleteCloneRow(clones, state, units, ids)
+    if unchanged then
+      if shareRoster then
+        rosterWork = rosterWork or {units=units, statuses=statuses, ids=ids, seenIds=seenIds}
+        -- No replacement or unidentified eligible member can reach this branch.
+        rosterWork.checkedIDs = state.ids
+        return true, rosterWork
+      end
+      return true
+    end
+  end
   state.epoch = state.epoch + 1
   local epoch = state.epoch
   local allowsZero = Display.GroupResultZeroAllowed(trigger,#units)
@@ -327,6 +416,7 @@ Subscriptions = function()
   if not next(live) and not next(stopped) then
     if listening then events:UnregisterAllEvents() end
     listening, healthEvents, roleEvents, markEvents, petEvents, combatLabelEvents, leaving = nil,nil,nil,nil,nil,nil,nil
+    shareLabelNames, multipleRows = nil, nil
     return
   end
   if not listening then
@@ -334,14 +424,19 @@ Subscriptions = function()
     listening = true
   end
   local health, roles, marks, pets, combatLabels
+  local nameRows, rows=0, 0
   for _,state in pairs(live) do
+    rows=rows+1
     if state.ignoreDead or state.pendingFilter then health = true end
     if state.pets then pets = true end
     local labels = state.labels
+    if labels and labels.name then nameRows=nameRows+1 end
     if state.roles or labels and labels.role then roles = true end
     if labels and labels.mark then marks = true end
     if state.identityFilters or state.pets or labels and (labels.name or labels.role or labels.mark) then combatLabels = true end
   end
+  shareLabelNames=nameRows>1
+  multipleRows=rows>1
   if health ~= healthEvents then
     if health then events:RegisterEvent("UNIT_HEALTH") else events:UnregisterEvent("UNIT_HEALTH") end
     healthEvents = health
@@ -364,30 +459,51 @@ Subscriptions = function()
   end
 end
 
+local unitRosterEvents = {
+  UNIT_CONNECTION="status", UNIT_PHASE="status", PARTY_MEMBER_ENABLE="status", PARTY_MEMBER_DISABLE="status",
+  UNIT_FLAGS="status", UNIT_FACTION="status", UNIT_NAME_UPDATE="name", UNIT_HEALTH="health", UNIT_PET="pet",
+}
+
 local function OnRosterEvent(_, event, unit)
+  -- The roster and its name labels are keyed only by group owners and pets.
+  -- Other tokens never select an entry, even when they refer to the same unit.
+  local publicUnit = not issecretvalue(unit) and type(unit) == "string"
+  local unitEvent = unitRosterEvents[event]
+  if publicUnit and unitEvent
+    and WeakAuras.unitToPetUnit and not WeakAuras.unitToPetUnit[unit] and not WeakAuras.petUnitToUnit[unit] then
+    return
+  end
   if event == "PLAYER_LEAVING_WORLD" then leaving = true
   elseif event == "PLAYER_ENTERING_WORLD" then leaving = nil end
   if event == "PLAYER_REGEN_ENABLED" or event == "ADDON_RESTRICTION_STATE_CHANGED" then
     for region in pairs(stopped) do Park(region) end
   end
+  local checkedUnit, checkedStatus, raidToken, rosterWork, labelReads
   for region,state in pairs(live) do
-    local mode, token, changedPet = nil, unit
-    if not issecretvalue(unit) and (unit == "player" or state.pets and unit == "pet")
+    local mode, token, changedPet, rebindToken, rebindStatus = nil, unit
+    if publicUnit and (unit == "player" or state.pets and unit == "pet")
       and state.statuses and not state.statuses[unit] and UnitInRaid then
-      local ok, index = pcall(UnitInRaid,"player")
-      if ok and not issecretvalue(index) and type(index) == "number" then
-        token = (unit == "pet" and "raidpet" or "raid") .. index
+      if raidToken then
+        token = raidToken
+      else
+        local ok, index = pcall(UnitInRaid,"player")
+        if ok and not issecretvalue(index) and type(index) == "number" then
+          token = (unit == "pet" and "raidpet" or "raid") .. index
+          -- The event's unit stays the same for every row in this dispatch.
+          if unitEvent == "status" then raidToken = token end
+        end
       end
     end
     if event == "GROUP_ROSTER_UPDATE" then mode = "roster"
     elseif event == "PLAYER_ROLES_ASSIGNED" and state.roles then mode = "role"
     elseif event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_LEAVING_WORLD" then mode = "world"
     elseif event == "PLAYER_REGEN_ENABLED" or event == "ADDON_RESTRICTION_STATE_CHANGED" then
-      if not state.ready or state.info and not state.info.complete then mode = "status"
+      if not state.ready or state.info and not state.info.complete then
+        mode = event == "PLAYER_REGEN_ENABLED" and "combatExit" or "restrictions"
       elseif state.identityFilters or state.pets then mode = "filters" end
     elseif event == "PLAYER_REGEN_DISABLED" and (state.identityFilters or state.pets) then mode = "filters"
     elseif event == "PLAYER_DEAD" or event == "PLAYER_ALIVE" or event == "PLAYER_UNGHOST" then mode = "status"
-    elseif not issecretvalue(token) and type(token) == "string" and state.statuses then
+    elseif publicUnit and state.statuses then
       -- Health updates can also settle a new member's identity. Read names
       -- and classes only for a token whose public data was pending.
       local pet = state.pets and WeakAuras.unitToPetUnit[token]
@@ -410,8 +526,25 @@ local function OnRosterEvent(_, event, unit)
         local status = state.statuses[token]
         local pending = filters and filters[token] == "pending"
         if status and (not health or state.ignoreDead or pending)
-          and (event ~= "UNIT_NAME_UPDATE" or state.names or trigger.useUnitClass or status == "pending" or status == "unknown")
-          and Status(trigger,token,state,filters,health and not pending) ~= status then mode = "status" end
+          and (event ~= "UNIT_NAME_UPDATE" or state.names or trigger.useUnitClass or status == "pending" or status == "unknown") then
+          -- These rows ask identical questions for the same member's status event.
+          -- A confirmed disconnect or loss of visibility is just as reusable
+          -- as confirmed eligibility. A refused or secret answer is retried.
+          local ordinary = unitEvent == "status" and OrdinaryStatus(state, trigger, filters)
+          local current = ordinary and checkedUnit == token and checkedStatus
+          if not current then
+            local confirmedUnavailable
+            current, confirmedUnavailable = Status(trigger,token,state,filters,health and not pending)
+            if ordinary and (current == "eligible" or confirmedUnavailable) then
+              checkedUnit, checkedStatus = token, current
+            end
+          end
+          if current ~= status then
+            mode = "status"
+            -- The same row's immediate rebind can use this successful read.
+            if event == "UNIT_FLAGS" and ordinary and checkedUnit == token then rebindToken, rebindStatus = token, checkedStatus end
+          end
+        end
         if not mode and pet and state.statuses[pet] then
           local petPending = filters and filters[pet] == "pending"
           if (not health or state.ignoreDead or petPending)
@@ -419,17 +552,29 @@ local function OnRosterEvent(_, event, unit)
         end
       end
     end
-    if mode then Rebind(region,state,mode,changedPet) end
+    if mode then
+      checkedUnit, checkedStatus, raidToken = nil, nil, nil
+      local _, nextWork = Rebind(region,state,mode,changedPet,rosterWork,rebindToken,rebindStatus)
+      rosterWork = nextWork
+      if labelReads and not nextWork then labelReads.generation=labelReads.generation+1 end
+    end
     local labels=state.labels
     if labels then
-      if event=="UNIT_NAME_UPDATE" and labels.name and not issecretvalue(token) and type(token)=="string" then
+      if event=="UNIT_NAME_UPDATE" and labels.name and publicUnit then
         Display.RefreshGroupCloneLabels(region,token,"name")
       elseif event=="PLAYER_ROLES_ASSIGNED" and labels.role then Display.RefreshGroupCloneLabels(region,nil,"role")
       elseif event=="RAID_TARGET_UPDATE" and labels.mark then Display.RefreshGroupCloneLabels(region,nil,"mark")
       elseif (event=="PLAYER_REGEN_DISABLED" or event=="PLAYER_REGEN_ENABLED" or event=="ADDON_RESTRICTION_STATE_CHANGED")
-        and (labels.name or labels.role or labels.mark) then Display.RefreshGroupCloneLabels(region) end
+        and (labels.name or labels.role or labels.mark) then
+        if shareLabelNames and labels.name and not labelReads then labelReads=Display.AcquireGroupLabelReads() end
+        local generation = labelReads and labelReads.generation
+        Display.RefreshGroupCloneLabels(region,nil,nil,labelReads)
+        -- A text write can run a hook that replaces a member before the next row.
+        if rosterWork and (not labelReads or generation ~= labelReads.generation) then rosterWork = nil end
+      end
     end
   end
+  if labelReads then Display.ReleaseGroupLabelReads(labelReads) end
   if not next(live) then Subscriptions() end
 end
 

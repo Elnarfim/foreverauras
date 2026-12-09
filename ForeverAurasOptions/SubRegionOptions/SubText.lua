@@ -24,6 +24,8 @@ local self_point_types = {
 }
 
 local dynamicTextInputs = {}
+local memberNameParts = {default = L["Default"], first = L["First Name"], last = L["Surname"], full = L["Full Name"]}
+local memberNamePartOrder = {"default", "first", "last", "full"}
 
 local function createOptions(parentData, data, index, subIndex)
   -- The toggles for font flags is intentionally not keyed on the id
@@ -591,6 +593,11 @@ local function createOptions(parentData, data, index, subIndex)
     option.order = order
     order = order + 0.01
     if option.reloadOptions then
+      -- Bulk editing combines the available values from each selected display.
+      local symbol = key:match("([^._]+)_format$")
+      if parentData.controlledChildren and (symbol == "unit" or symbol == "unitName") then
+        option.values = function() return OptionsPrivate.Private.format_types_display end
+      end
       option.reloadOptions = nil
       option.set = function(info, v)
         data["text_text_format_" .. key] = v
@@ -613,8 +620,11 @@ local function createOptions(parentData, data, index, subIndex)
 
   for listIndex, child in ipairs(list) do
     local childSubRegion = child.subRegions[index]
+    local memberFormat, memberPrefix = OptionsPrivate.MemberLabelFormat(child, childSubRegion)
     local get = function(key)
-      return childSubRegion["text_text_format_" .. key]
+      local property = "text_text_format_" .. key
+      if memberPrefix and property == memberPrefix .. "_format" then return memberFormat end
+      return childSubRegion[property]
     end
     local texts = {}
     if type(childSubRegion.text_text) == "string" and childSubRegion.text_text ~= "" then
@@ -635,7 +645,57 @@ local function createOptions(parentData, data, index, subIndex)
         end
       end
     end
-    OptionsPrivate.AddTextFormatOption(texts, true, get, addOption, hidden, setHidden, false, listIndex, #list)
+    local nativeOptions
+    local display = OptionsPrivate.Private.BlizzardAuraDisplay
+    local value = childSubRegion.text_text
+    if memberPrefix and RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled()
+        and (memberFormat == "Unit" or memberPrefix:match("unitName$") and
+        (memberFormat == "none" or memberFormat == "string")) then
+      nativeOptions = function(symbol, collapsed)
+        if "text_text_format_" .. symbol ~= memberPrefix then return end
+        local key = symbol .. "_name_part"
+        addOption(key, {
+          type = "select", name = L["Name Format"], values = memberNameParts, sorting = memberNamePartOrder,
+          width = WeakAuras.normalWidth, hidden = collapsed,
+          get = function() return get(key) or "default" end,
+          set = function(_, selected)
+            if memberNameParts[selected] then
+              if selected == "default" then selected = nil end
+              childSubRegion["text_text_format_" .. key] = selected
+              WeakAuras.Add(child)
+            end
+          end,
+        })
+      end
+    elseif type(value) == "string" and value:find("casterName", 1, true) and display.Enabled(child)
+        and not display.IsDetachedElement(child, childSubRegion) and display.TextKind(value, child) == "casterName" then
+      local field = value:match("^%%{(.+)}$") or value:sub(2)
+      nativeOptions = function(symbol, collapsed)
+        if symbol ~= field then return false end
+        local function choice(suffix, label, values, default)
+          local key = symbol .. suffix
+          addOption(key, {
+            type = "select", name = label, values = values, hidden = collapsed,
+            width = WeakAuras.normalWidth,
+            get = function() return get(key) or default end,
+            set = function(_, selected)
+              if values[selected] then
+                childSubRegion["text_text_format_" .. key] = selected
+                WeakAuras.Add(child)
+              end
+            end,
+          })
+        end
+        choice("_caster_color", L["Color"], OptionsPrivate.Private.unit_color_types, "none")
+        if RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled() then
+          choice("_caster_realm", L["Name Format"], {never = L["First Name"], always = L["First Name and Surname"]}, "never")
+        else
+          choice("_caster_realm", L["Realm Name"], {never = L["Never"], always = L["Always include realm"]}, "never")
+        end
+        return true
+      end
+    end
+    OptionsPrivate.AddTextFormatOption(texts, true, get, addOption, hidden, setHidden, false, listIndex, #list, nativeOptions)
   end
 
   addOption("footer", {

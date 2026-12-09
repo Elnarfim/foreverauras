@@ -213,6 +213,22 @@ function OptionsPrivate.GetSecretAuraSettings(data)
   return args
 end
 
+-- Only a member-bound label has a recipient whose name can be formatted.
+function OptionsPrivate.MemberLabelFormat(data, element)
+  local display = OptionsPrivate.Private.BlizzardAuraDisplay
+  if not element or element.type ~= "subtext" or not display.Enabled(data)
+      or display.IsDetachedElement(data, element) then return end
+  local token = display.GroupRosterTextToken(element.text_text, data)
+  if (token == "%unit" or token == "%unitName") and display.TextKind(element.text_text, data) then
+    return display.GroupRosterNameFormat(element)
+  end
+end
+
+local memberFormatDefaults = {
+  color = "none", realm_name = "never", abbreviate = false, abbreviate_max = 8,
+  pad = false, pad_mode = "left", pad_max = 8,
+}
+
 -- Keep the standard editor and its getters/setters; restrict only unsupported native features.
 function OptionsPrivate.PrepareSecretDisplayOptions(data, groups)
   local Display = OptionsPrivate.Private.BlizzardAuraDisplay
@@ -257,7 +273,10 @@ function OptionsPrivate.PrepareSecretDisplayOptions(data, groups)
   local timeFields = {p_format = true, p_time_format = true, p_time_precision = true, p_time_dynamic_threshold = true, p_time_legacy_floor = true}
   for groupKey, group in pairs(groups) do
     local index = tonumber(groupKey:match("^sub%.(%d+)%."))
-    local detached = index and Display.IsDetachedElement(data, data.subRegions and data.subRegions[index])
+    local element = index and data.subRegions and data.subRegions[index]
+    local detached = index and Display.IsDetachedElement(data, element)
+    local memberFormat, memberPrefix = OptionsPrivate.MemberLabelFormat(data, element)
+    if memberPrefix then memberPrefix = memberPrefix .. "_" end
     if detached then
       group.__title = "Detached " .. group.__title
       if group.text_text then group.text_text.desc = L["Hardcoded text. Use Conditions from other triggers to show, hide or change this message."] end
@@ -300,7 +319,24 @@ function OptionsPrivate.PrepareSecretDisplayOptions(data, groups)
             end
           end
           local formatKey = key:match("^text_text_format_(.+)$") or key:match("^displayText_format_(.+)$")
-          if formatKey and not timeFields[formatKey] and not formatKey:match("^footer") then
+          local memberField = memberPrefix and key:sub(1, #memberPrefix) == memberPrefix and key:sub(#memberPrefix + 1)
+          if memberField == "format" then
+            local formats = OptionsPrivate.Private.format_types_display
+            option.values = {none = formats.none, Unit = formats.Unit, string = formats.string}
+            option.get = function() return element[key] or memberFormat end
+            -- A mixed selection can also contain ordinary text with other formatters.
+            local save, supported = option.set, option.values
+            option.set = function(info, value)
+              if supported[value] then save(info, value) end
+            end
+          elseif memberFormatDefaults[memberField] ~= nil and (memberFormat == "Unit" or memberFormat == "string") then
+            option.get = function()
+              local value = element[key]
+              if value ~= nil then return value end
+              return memberFormatDefaults[memberField]
+            end
+          elseif formatKey and memberField ~= "name_part" and not timeFields[formatKey] and not formatKey:match("^footer")
+              and not formatKey:match("_caster_color$") and not formatKey:match("_caster_realm$") then
             if option.type ~= "execute" and option.type ~= "description" then option.disabled = true; option.desc = L["Not supported by native aura text."] end
           elseif formatKey == "p_format" then
             option.values = {timed = L["Time Format"]}

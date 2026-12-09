@@ -1,0 +1,359 @@
+-- Combat-exit recorder. Only the slash command installs the observer and timing hooks.
+if not WeakAuras.IsLibsOK() then return end
+local addon, Private = ...
+local precise = GetTimePreciseSec
+local clock = precise and function() return precise() * 1000 end or debugprofilestop
+local say = WeakAuras.prettyPrint
+local isSecret = issecretvalue or function() return false end
+local observer, run, window
+local savedHooks = {}
+local stack, depth = {}, 0
+local roots, nodes, touched, actions
+local nodeCount, newPaths, seq, covered, broken, lastClock, lastHeap, lastProbe
+local marked, discardBoundary, waitingCPU
+local flags, faction, auras, flagsBefore
+local OTHER = "(additional paths)"
+local LIMIT, MAX_EXITS, MAX_ROWS = 12000, 5, 6
+local function newNode(kind, id, parent)
+  return {kind=kind, id=id, parent=parent, children={}}
+end
+local overflow
+
+-- A path identifies both who called and what ran. Numbers are reset lazily per interval.
+function Private.ExitTraceBegin(kind, id)
+  if not run then return end
+  if isSecret(id) then id = "(unreadable)" end
+  id = id or "(unknown)"
+  local parent = depth > 0 and stack[depth].node
+  local children = parent and parent.children or roots
+  local group = children[kind]
+  local node = group and group[id]
+  if not node then
+    if nodeCount < LIMIT then
+      group = group or {}
+      children[kind] = group
+      node = newNode(kind, id, parent)
+      group[id] = node
+      nodeCount = nodeCount + 1
+      newPaths = newPaths + 1
+    else
+      node = overflow
+      run.capped = true
+    end
+  end
+  depth = depth + 1
+  local span = stack[depth]
+  if not span then span = {}; stack[depth] = span end
+  span.node, span.kind, span.id, span.child, span.stop = node, kind, id, 0, nil
+  -- Only sample the heap in outer callbacks around a drop. The client can
+  -- collect inside a callback; this is a net change, never an allocation bill.
+  if depth == 1 and (window or marked or
+      (kind == "handler" and type(id) == "string" and id:find("PLAYER_REGEN_ENABLED", 1, true))) then
+    span.heap = collectgarbage("count")
+  else
+    span.heap = nil
+  end
+  span.start = clock()
+  return depth
+end
+
+local function closeSpan(token, now)
+  local span = stack[token]
+  local occupied = math.max(0, now - span.start)
+  local elapsed = span.stop and math.max(0, span.stop - span.start) or occupied
+  local n = span.node
+  if n.seq ~= seq then
+    n.seq, n.self, n.total, n.calls, n.heap = seq, 0, 0, 0, 0
+    touched[#touched + 1] = n
+  end
+  n.calls, n.total = n.calls + 1, n.total + elapsed
+  n.self = n.self + (span.stop and span.selfAtStop or math.max(0, elapsed - span.child))
+  if span.heap then n.heap = n.heap + collectgarbage("count") - span.heap end
+  depth = token - 1
+  if depth > 0 then
+    stack[depth].child = stack[depth].child + occupied
+  else
+    covered = covered + occupied
+  end
+end
+function Private.ExitTraceEnd(token)
+  if not run or not token or token < 1 or token > depth then return end
+  local now = clock()
+  if depth ~= token then broken = true end
+  closeSpan(token, now)
+  while depth > 0 and stack[depth].stop do closeSpan(depth, now) end
+end
+
+local function closeNamed(kind, id)
+  if isSecret(id) then id = "(unreadable)" end
+  for i = depth, 1, -1 do
+    local s = stack[i]
+    if not s.stop and s.kind == kind and s.id == id then
+      if i == depth then
+        Private.ExitTraceEnd(i)
+      else
+        -- Dynamic groups end their system marker before their aura marker.
+        -- Close the named interval now and let the overlapping child finish.
+        s.stop = clock()
+        s.selfAtStop = math.max(0, stack[i+1].start - s.start - s.child)
+      end
+      return
+    end
+  end
+  -- Profiling may have started in the middle of a callback.
+end
+
+function Private.ExitTraceAction(action, id)
+  if not run or isSecret(id) or not id then return end
+  local group = actions[action]
+  if not group then group = {}; actions[action] = group end
+  group[id] = (group[id] or 0) + 1
+end
+
+local function order(a, b)
+  if a.self ~= b.self then return a.self > b.self end
+  return a.total > b.total
+end
+local function ranked(list, n)
+  local i = #list + 1
+  while i > 1 and order(n, list[i-1]) do i = i - 1 end
+  if i <= MAX_ROWS then
+    for j = math.min(#list + 1, MAX_ROWS), i + 1, -1 do list[j] = list[j-1] end
+    list[i] = n
+  end
+end
+local function path(n)
+  local parts = {}
+  while n do
+    table.insert(parts, 1, n.kind .. " " .. tostring(n.id))
+    n = n.parent
+  end
+  return table.concat(parts, " > ")
+end
+local function snapshot(wall, heap, offset)
+  local f = {offset=offset, wall=wall, heap=heap, covered=covered, priorProbe=lastProbe,
+    partial=broken, rows={}, actions={}, flags=flags, flagsBefore=flagsBefore, faction=faction, auras=auras,
+    newPaths=newPaths}
+  local top = {}
+  local heapLeader, outer
+  local categories, loadTime = {}, 0
+  for _, n in ipairs(touched) do
+    ranked(top, n)
+    if n.heap > 0 and (not heapLeader or n.heap > heapLeader.heap) then heapLeader = n end
+    if not n.parent and (not outer or n.total > outer.total) then outer = n end
+    categories[n.kind] = (categories[n.kind] or 0) + n.self
+    if n.kind == "load scan" then
+      local parent = n.parent
+      while parent and parent.kind ~= "load scan" do parent = parent.parent end
+      if not parent then loadTime = loadTime + n.total end
+    end
+  end
+  f.categorySelf, f.loadScan = categories, loadTime
+  if outer then f.outer = {path=path(outer), total=outer.total} end
+  if heapLeader then f.heapScope = {path=path(heapLeader), net=heapLeader.heap} end
+  for i, n in ipairs(top) do
+    f.rows[i] = {path=path(n), self=n.self, total=n.total, calls=n.calls}
+  end
+  for action, group in pairs(actions) do
+    if next(group) then
+      local copy = {}
+      for id, count in pairs(group) do copy[id] = count end
+      f.actions[action] = copy
+    end
+  end
+  return f
+end
+local function finishWindow()
+  if window and window.edge then
+    local exits = run.exits
+    if #exits == MAX_EXITS then table.remove(exits, 1) end
+    exits[#exits+1] = window
+  end
+  window = nil
+end
+local function event(_, e)
+  if e == "UNIT_FLAGS" then flags = flags + 1
+  elseif e == "UNIT_FACTION" then faction = faction + 1
+  elseif e == "UNIT_AURA" then auras = auras + 1
+  elseif e == "PLAYER_REGEN_ENABLED" then
+    marked = true
+  elseif e == "PLAYER_REGEN_DISABLED" then
+    finishWindow()
+    marked = false
+    discardBoundary = true
+  else
+    if window or marked then run.interrupted = run.interrupted + 1 end
+    window, waitingCPU, marked = nil, nil, false
+    discardBoundary = true
+  end
+end
+local function clientMetric(name, metric)
+  local ok, value = pcall(C_AddOnProfiler.GetAddOnMetric, name, metric)
+  if ok and not isSecret(value) and type(value) == "number" then return value end
+end
+local function boundary()
+  local now = clock()
+  local heap = collectgarbage("count")
+  if waitingCPU then
+    local metric = Enum and Enum.AddOnProfilerMetric
+    if metric and C_AddOnProfiler and C_AddOnProfiler.GetAddOnMetric and
+        (not C_AddOnProfiler.IsEnabled or C_AddOnProfiler.IsEnabled()) then
+      waitingCPU.nextCPU = clientMetric(addon, metric.LastTime)
+      waitingCPU.nextContainerCPU = clientMetric("Blizzard_AuraContainer", metric.LastTime)
+    end
+    waitingCPU = nil
+  end
+  if depth > 0 then broken = true; depth = 0 end
+  if lastClock and not discardBoundary then
+    if marked then
+      finishWindow()
+      window = {start=now, index=0}
+    end
+    local comparison = (window and run.exitFrames or run.otherFrames)[flags > 0 and 1 or 2]
+    comparison.total = comparison.total + 1
+    if now - lastClock >= 25 then comparison.slow = comparison.slow + 1 end
+    if heap - lastHeap >= 1024 then comparison.rises = comparison.rises + 1 end
+    if window then
+      local wall, delta = now - lastClock, heap - lastHeap
+      local worstWall = not window.worst or wall > window.worst.wall
+      local worstFA = not window.hot or covered > window.hot.covered
+      if worstWall or worstFA then
+        local f = snapshot(wall, delta, window.index)
+        if not window.edge then window.edge = f end
+        if worstWall then window.worst = f end
+        if worstFA then window.hot = f end
+        waitingCPU = f
+      end
+      window.index = window.index + 1
+      if now - window.start >= 1000 then finishWindow() end
+    elseif flags > 0 then
+      local wall = now - lastClock
+      if not run.flagControl or wall > run.flagControl.wall then
+        run.flagControl = snapshot(wall, heap - lastHeap, 0)
+        waitingCPU = run.flagControl
+      end
+    end
+  elseif marked then
+    run.interrupted = run.interrupted + 1
+  end
+  marked, discardBoundary = false, false
+  flagsBefore, flags, faction, auras = flags, 0, 0, 0
+  seq, covered, broken, newPaths = seq + 1, 0, false, 0
+  for _, group in pairs(actions) do wipe(group) end
+  wipe(touched)
+  lastClock, lastHeap = now, heap
+  lastProbe = clock() - now
+end
+local function showFrame(label, f)
+  say(("%s | %.1f ms interval | %.1f ms timed | %.1f ms outside timed scopes | UI heap %+.0f KB | next FA CPU %s | prior observer %.2f ms%s")
+    :format(label, f.wall, f.covered, math.max(0,f.wall-f.covered), f.heap,
+      f.nextCPU and ("%.1f ms"):format(f.nextCPU) or "unavailable", f.priorProbe,
+      f.partial and " | incomplete scope" or ""))
+  say(("  Player events: flags %d (prior interval %d), faction %d, aura %d | next Blizzard_AuraContainer CPU %s | new recorder paths %d")
+    :format(f.flags, f.flagsBefore, f.faction, f.auras,
+      f.nextContainerCPU and ("%.1f ms"):format(f.nextContainerCPU) or "unavailable", f.newPaths))
+  if f.outer then
+    say(("  Largest outer scope %.1f ms %s | load scans %.1f ms inclusive"):format(f.outer.total, f.outer.path, f.loadScan))
+  end
+  for i, row in ipairs(f.rows) do
+    if i <= 3 then
+      say(("  %.1f ms self (%.1f inclusive, x%d) %s"):format(row.self,row.total,row.calls,row.path))
+    end
+  end
+  if f.heapScope then
+    say(("  Largest observed net heap rise inside an outer scope: %+.0f KB during %s"):format(f.heapScope.net, f.heapScope.path))
+  end
+  for action, group in pairs(f.actions) do
+    local ids = {}
+    for id, count in pairs(group) do ids[#ids+1] = count > 1 and (id .. " x" .. count) or id end
+    table.sort(ids)
+    say("  " .. action .. " | " .. table.concat(ids, ", "))
+  end
+end
+local function report(r)
+  if not r then say("No combat-exit trace saved."); return end
+  say(("Combat-exit trace %s | %d saved exits | %d interrupted%s"):format(r.version,#r.exits,r.interrupted,
+    r.capped and " | path limit reached" or ""))
+  for _, label in ipairs({"start", "stop"}) do
+    local c = r[label .. "Lists"]
+    if c and c.available then
+      say(("  %s: %d tracked Modern hosts, player UNIT_FLAGS explicitly registered on %d, %d other units, %d without unit tokens, %d unreadable, %d unregistered")
+        :format(label, c.hosts, c.player, c.otherUnits, c.noUnits, c.unknown, c.unregistered))
+    end
+  end
+  for _, key in ipairs({"exitFrames", "otherFrames"}) do
+    local a,b = r[key][1],r[key][2]
+    say(("  %s: player flags %d intervals, %d slow, %d grew 1 MiB; no player flags %d intervals, %d slow, %d grew 1 MiB (slow = 25 ms+)")
+      :format(key == "exitFrames" and "Near exit" or "Outside exits",a.total,a.slow,a.rises,b.total,b.slow,b.rises))
+  end
+  for i, w in ipairs(r.exits) do
+    showFrame("Exit " .. i .. " +0", w.edge)
+    if w.worst.offset ~= 0 then showFrame("Worst after exit " .. i .. " +" .. w.worst.offset .. " frames", w.worst) end
+    if w.hot.offset ~= 0 and w.hot.offset ~= w.worst.offset then
+      showFrame("Most timed FA work after exit " .. i .. " +" .. w.hot.offset .. " frames", w.hot)
+    end
+  end
+  if r.flagControl then showFrame("Slowest player flags interval outside exit windows", r.flagControl) end
+end
+local function stop()
+  Private.exitTraceActive = false
+  observer:SetScript("OnUpdate", nil)
+  observer:UnregisterAllEvents()
+  for name, old in pairs(savedHooks) do Private[name] = old end
+  wipe(savedHooks)
+  Private.exitTraceFrameNames = nil
+  finishWindow()
+  local r = run
+  r.stopLists = Private.ExitTracePlayerLists()
+  run, window, waitingCPU, roots, touched, actions, overflow = nil,nil,nil,nil,nil,nil,nil
+  wipe(stack)
+  depth = 0
+  ForeverAurasSaved.exitTraceReport = r
+  report(r)
+end
+local function start()
+  if Private.ExitTraceProfilerBusy() then say("Stop the active or scheduled FA profile before starting the exit trace."); return end
+  if not observer then observer = CreateFrame("Frame"); observer:SetScript("OnEvent",event) end
+  roots, touched, actions = {}, {}, {}
+  overflow = newNode("scope",OTHER)
+  run = {version=WeakAuras.versionString or addon, exits={}, interrupted=0, startLists=Private.ExitTracePlayerLists()}
+  for _, key in ipairs({"exitFrames","otherFrames"}) do
+    run[key] = {{total=0,slow=0,rises=0},{total=0,slow=0,rises=0}}
+  end
+  seq, covered, depth, broken, nodeCount, newPaths = 1, 0, 0, false, 0, 0
+  flags, flagsBefore, faction, auras = 0, 0, 0, 0
+  lastClock, lastHeap, lastProbe, marked, discardBoundary = nil, 0, 0, false, false
+  for _, pair in ipairs({{"System","system"},{"Aura","aura"},{"UID","animation"}}) do
+    local suffix, kind = pair[1], pair[2]
+    local a,b = "StartProfile"..suffix,"StopProfile"..suffix
+    savedHooks[a],savedHooks[b] = Private[a],Private[b]
+    Private[a] = function(id)
+      if suffix == "UID" then id = Private.UIDtoID(id) or id end
+      Private.ExitTraceBegin(kind,id)
+    end
+    Private[b] = function(id)
+      if suffix == "UID" then id = Private.UIDtoID(id) or id end
+      closeNamed(kind,isSecret(id) and "(unreadable)" or id or "(unknown)")
+    end
+  end
+  local scan = Private.ScanForLoads
+  savedHooks.ScanForLoads = scan
+  Private.ScanForLoads = function(displays, eventName, ...)
+    return Private.ExitTraceCallback("load scan", eventName, scan, displays, eventName, ...)
+  end
+  Private.exitTraceFrameNames = Private.ExitTraceBuildFrameNames()
+  Private.exitTraceActive = true
+  for _, e in ipairs({"PLAYER_REGEN_ENABLED","PLAYER_REGEN_DISABLED","PLAYER_LEAVING_WORLD","PLAYER_ENTERING_WORLD"}) do observer:RegisterEvent(e) end
+  for _, e in ipairs({"UNIT_FLAGS","UNIT_FACTION","UNIT_AURA"}) do observer:RegisterUnitEvent(e,"player") end
+  observer:SetScript("OnUpdate",boundary)
+  say("Combat-exit trace armed. Play through the hitch, then use /fa exittrace stop between pulls.")
+end
+function Private.ExitTraceCommand(cmd)
+  if cmd == "hosts" then Private.ExitTraceHostReport()
+  elseif cmd == "report" then report(ForeverAurasSaved.exitTraceReport)
+  elseif cmd == "stop" or (not cmd and run) then
+    if run then stop() else report(ForeverAurasSaved.exitTraceReport) end
+  elseif not cmd or cmd == "start" then
+    if not run then start() else say("Combat-exit trace is already running.") end
+  else say("/fa exittrace start, stop, report, or hosts") end
+end
