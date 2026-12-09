@@ -26,6 +26,9 @@ profileData.systems = {}
 profileData.auras = {}
 
 local currentProfileState, ProfilingTimer
+function Private.ExitTraceProfilerBusy()
+  return currentProfileState ~= nil
+end
 
 local table_to_string
 table_to_string = function(tbl, depth)
@@ -309,7 +312,7 @@ local function ApiTargets()
   return {
     {WeakAuras, "WeakAuras", {"GetSpellCooldown", "GetSpellCharges", "IsSpellKnownIncludingPet",
       "GetSpellCooldownDurationNoGCD", "GetSpellCooldownDuration", "GetSpellLossOfControlCooldown"}},
-    {Private.ExecEnv, "ExecEnv", {"GetEffectiveSpellId", "GetSpellCooldownData", "GetSpellInfo", "GetSpellName"}},
+    {Private.ExecEnv, "ExecEnv", {"GetEffectiveSpellId", "GetSpellCooldownData", "GetSpellCooldownTriggerValues", "GetSpellInfo", "GetSpellName"}},
     {Private, "Private", {"GetWandCooldownDuration", "GetSpellCooldownData", "GCDTextAlpha"}},
   }
 end
@@ -471,6 +474,7 @@ end
 
 ---@diagnostic disable-next-line: duplicate-set-field
 function WeakAuras.StartProfile(startType)
+  if Private.exitTraceActive then prettyPrint("Stop /fa exittrace first."); return end
   if currentProfileState == "profiling" then
     prettyPrint(L["Profiling already started."])
     return
@@ -882,6 +886,7 @@ local function FinishHitchCapture()
 end
 
 function WeakAuras.ToggleHitchCapture(threshold, quiet)
+  if Private.exitTraceActive then prettyPrint("Stop /fa exittrace first."); return end
   if hitch.active then
     local cooldownCapture = cooldownTiming.Stop()
     FinishHitchCapture()

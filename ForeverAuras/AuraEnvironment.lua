@@ -567,7 +567,9 @@ function Private.ActivateAuraEnvironment(id, cloneId, state, states, onlyConfig)
           else
             previewInitEnvironment = nil
           end
+          local trace = Private.exitTraceActive and Private.ExitTraceBegin("custom Init", id)
           xpcall(func, Private.GetErrorHandlerId(id, "init"))
+          if trace then Private.ExitTraceEnd(trace) end
           previewInitEnvironment = previous
         end
       end

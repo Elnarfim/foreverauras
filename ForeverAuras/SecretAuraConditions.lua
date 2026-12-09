@@ -840,6 +840,8 @@ end
 -- the looks that depend on it are painted again. The Missing sample is the
 -- addon's own and repaints at once; live buttons repaint when access allows
 -- (RefreshConditionAppearance after combat).
+local pendingAppearance = setmetatable({}, {__mode = "k"})
+
 function Display.SetConditionGate(region, index, on)
   region.secretAuraGates = region.secretAuraGates or {}
   if region.secretAuraGates[index] == on then return end
@@ -849,6 +851,7 @@ function Display.SetConditionGate(region, index, on)
   if Display.RestyleMissing then Display.RestyleMissing(region) end
   if InCombatLockdown() or C_Secrets.ShouldAurasBeSecret() then
     region.secretAuraPresentDirty = true
+    pendingAppearance[region] = true
   else
     Display.RestyleButtons(region)
   end
@@ -858,6 +861,7 @@ function Display.RestyleButtons(region)
   local native = region.blizzardAuraDisplay
   if not native or not native.active then return end
   region.secretAuraPresentDirty = nil
+  if pendingAppearance[region] and not region.secretAuraConditionDirty then pendingAppearance[region] = nil end
   for _, instance in ipairs(native.instances) do
     for _, button in ipairs(instance.buttons) do
       Display.StyleNative(button, native.data, region)
@@ -937,12 +941,18 @@ function Display.SetConditionProperty(region, property, ...)
     -- rest queued) takes the value when the restrictions end, since the
     -- styled buttons cannot be reached now and the build no longer marks
     -- itself dirty as a whole (BlizzardAuraDisplay.lua, ApplyInstance).
-    if native and (InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()) then region.secretAuraConditionDirty = true end
+    if native and (InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()) then
+      region.secretAuraConditionDirty = true
+      pendingAppearance[region] = true
+    end
     return
   end
   -- While access to the native buttons is denied the values below are not
   -- applied; RefreshConditionAppearance applies them once access returns.
-  if InCombatLockdown() or C_Secrets.ShouldAurasBeSecret() then region.secretAuraConditionDirty = true end
+  if InCombatLockdown() or C_Secrets.ShouldAurasBeSecret() then
+    region.secretAuraConditionDirty = true
+    pendingAppearance[region] = true
+  end
   for _, instance in ipairs(native.instances) do
     for _, button in ipairs(instance.buttons) do ApplyProperty(button, native.data, property, value, region.secretAuraConditionValues) end
     -- The Missing look follows the same non-aura conditions.
@@ -1004,7 +1014,10 @@ function Display.ResetConditionProperty(region, property, ...)
   -- SetConditionProperty); a display being built in combat repaints when
   -- the restrictions end.
   if not native or not native.active then
-    if native and (InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()) then region.secretAuraConditionDirty = true end
+    if native and (InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()) then
+      region.secretAuraConditionDirty = true
+      pendingAppearance[region] = true
+    end
     return
   end
   local saved = kind == 'color' and {...} or ...
@@ -1015,6 +1028,7 @@ function Display.ResetConditionProperty(region, property, ...)
   -- the property again before then supersedes it (SetConditionProperty).
   if InCombatLockdown() or C_Secrets.ShouldAurasBeSecret() then
     region.secretAuraConditionDirty = true
+    pendingAppearance[region] = true
     region.secretAuraPendingResets = region.secretAuraPendingResets or {}
     region.secretAuraPendingResets[property] = {value = saved}
     -- The Missing sample is the addon's own and repaints at once, as it
@@ -1026,9 +1040,7 @@ function Display.ResetConditionProperty(region, property, ...)
 end
 
 -- Condition evaluation continues while access is denied; restore only its latest result.
--- Only displays whose values changed while access was denied are touched: this
--- runs for every active display at each combat or restriction change, and each
--- property applied re-lays out text or textures on all of the display's buttons.
+-- Each property applied can re-lay out text or textures on every button.
 function Display.RefreshConditionAppearance(region)
   local native = region.blizzardAuraDisplay
   if not native or not native.active then return end
@@ -1055,6 +1067,22 @@ function Display.RefreshConditionAppearance(region)
   region.secretAuraPendingResets = nil
   for property, entry in pairs(pending or {}) do
     PaintBaseProperty(native, region, property, entry.value)
+  end
+end
+
+function Display.RefreshPendingConditionAppearance(activeRegions)
+  local first = next(pendingAppearance)
+  -- A partial build can owe a repaint while inactive. If several displays
+  -- owe work, walk the active set as before, never all the inactive builds.
+  if not first or (not activeRegions[first] and not next(pendingAppearance, first)) then return end
+  -- Preserve dispatch order if a repaint dirties a later active display.
+  for region in pairs(activeRegions) do
+    if pendingAppearance[region] then
+      Display.RefreshConditionAppearance(region)
+      if not region.secretAuraPresentDirty and not region.secretAuraConditionDirty then
+        pendingAppearance[region] = nil
+      end
+    end
   end
 end
 

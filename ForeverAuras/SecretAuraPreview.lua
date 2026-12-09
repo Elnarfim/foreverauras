@@ -5,6 +5,7 @@ local _, Private = ...
 -- Frames and hooks from this file are timed by the profiler (see Private.TimedAPI).
 local CreateFrame, hooksecurefunc, TimedHookScript = Private.TimedAPI("SecretAuraPreview")
 local Display = Private.BlizzardAuraDisplay
+local L = WeakAuras.L
 
 -- Builds a plain frame with the native button's binding methods. Previews add a
 -- timer on top; Show On: Aura Missing reuses it unanimated for its Missing look,
@@ -83,6 +84,34 @@ end
 -- Fills recorded bindings with static public values. timed = false leaves the
 -- countdown, stack and swipe empty, as for an aura that is not present.
 function Display.FillSampleBindings(button, iconID, name, data, timed)
+  if button.faSampleMatchText then
+    for kind, text in pairs(button.faSampleMatchText) do
+      if timed then
+        local label = L["Magic"]
+        if kind == "casterName" then
+          label = L["Player"]
+          local options = button.faSampleCasterOptions
+          if options and options.showRealmName then
+            local suffix
+            if RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled() then
+              suffix = L["Surname"]
+            else
+              suffix = GetNormalizedRealmName and GetNormalizedRealmName()
+            end
+            if suffix and suffix ~= "" then label = label .. "-" .. suffix end
+          end
+          if options and options.useClassColors then
+            local color = RAID_CLASS_COLORS and RAID_CLASS_COLORS.MAGE
+            if color and color.colorStr then label = WrapTextInColorCode(label, color.colorStr) end
+          end
+        end
+        text:SetText(label)
+        text:Show()
+      else
+        text:Hide()
+      end
+    end
+  end
   for kind, entries in pairs(button.bindings) do
     for _, entry in ipairs(entries) do
       local widget = entry.widget
@@ -232,16 +261,35 @@ end
 -- Packed row cells can give filtered matches separate positions. An ordinary
 -- gate keeps its candidates on the same spot while the client evaluates them.
 function Display.PreviewUsesOnePosition(data)
+  local trigger = Display.GetSavedTrigger and Display.GetSavedTrigger(data)
+  local mode = Display.GroupMatchMode and Display.GroupMatchMode(data, trigger)
+  if mode then return mode == "aggregate" end
   return Display.DrawsOne(data) or (Display.UsesGate(data)
     and not (Display.FlowGroup(data) and Display.FlowChain and Display.FlowChain(data)))
 end
 
 function Display.ShowPreview(region, data, StyleSample)
-  local ids = Display.GetSpellIDs(Display.GetTrigger(data), false)
+  local trigger = Display.GetTrigger(data)
+  local ids = Display.GetSpellIDs(trigger, false)
+  -- ForeverAuras (1.4.39-dev.2, Dan's request; Astra's dev.1 review): a list
+  -- with no spell selector previews three generic samples while it may show
+  -- several auras, as original WeakAuras previewed Auto-Clone, and one when it
+  -- is limited to one (Maximum auras 1, or Auto-Clone unticked in a Modern
+  -- Aura Group). A display that selects spells keeps one sample per resolved
+  -- spell, and one placeholder when its names or its runtime list resolve to
+  -- nothing yet, as before.
+  local generic = #ids == 0 and not (Display.UsesSpellIDs(trigger) or Display.UsesRankSpellIDs(trigger))
   if #ids == 0 then ids[1] = false end
   -- The single-aura settings preview one aura in the region's own rectangle.
-  local count = Display.PreviewUsesOnePosition(data) and 1 or math.min(#ids, Display.MaxAuras(data))
-  local missingLook = Display.PreviewShowsMissing(data)
+  local mode = Display.GroupMatchMode and Display.GroupMatchMode(data, trigger)
+  local count
+  if mode then
+    -- The original group trigger previews one state, plus two sample clones.
+    count = mode == "aggregate" and 1 or 3
+  else
+    count = Display.PreviewUsesOnePosition(data) and 1 or math.min(generic and 3 or #ids, Display.MaxAuras(data))
+  end
+  local missingLook = not mode and Display.PreviewShowsMissing(data)
   region.secretAuraSamples = region.secretAuraSamples or {}
   -- In a Modern Aura Group on unit frames the editor box follows its first
   -- sample; put it back first, as the samples are anchored to the box below
@@ -265,7 +313,8 @@ function Display.ShowPreview(region, data, StyleSample)
     -- Only the first sample animates its Glow elements (SecretAuraGlow.lua);
     -- a display with many spells had a full set of glow animations per sample.
     button.faStaticGlow = slot > 1
-    local info = ids[index] and C_Spell.GetSpellInfo(ids[index])
+    local id = ids[index] or (mode and ids[1])
+    local info = id and C_Spell.GetSpellInfo(id)
     -- Use the configured entry once, not every expanded rank of that entry.
     sample.name, sample.iconID = info and info.name or "Aura", info and info.iconID or 134400
     StyleSample(sample, data)

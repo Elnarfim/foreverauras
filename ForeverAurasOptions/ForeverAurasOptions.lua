@@ -1878,8 +1878,8 @@ local function CDMTextCodes(trigger)
 end
 
 -- Aura (Modern) texts are drawn by Blizzard's aura buttons, which only fill in
--- the duration, stacks and name, each in its own text element
--- (Display.ValidateAppearance). Other codes are not listed for those displays.
+-- the duration, stacks and name, each in its own text element. Group match
+-- counts, when supported, are listed under the selected trigger.
 local ModernTextCodes = {
   {type = "mini", name = "p", desc = L["Shows time left. Use this code by itself."]},
   {type = "mini", name = "s", desc = L["Shows the stack count. Use this code by itself."]},
@@ -1890,7 +1890,9 @@ local ModernTextCodes = {
 function OptionsPrivate.UpdateTextReplacements(frame, data)
   frame.scrollList:ReleaseChildren()
 
-  local modern = OptionsPrivate.Private.BlizzardAuraDisplay.Enabled(data)
+  local display = OptionsPrivate.Private.BlizzardAuraDisplay
+  local modern = display.Enabled(data)
+  local source = modern and display.GetSavedTrigger(data)
   -- Other triggers' codes cannot be used in an Aura (Modern) display's texts.
   local props = modern and {} or OptionsPrivate.Private.GetAdditionalProperties(data)
   local sortedProps = {}
@@ -1917,17 +1919,26 @@ function OptionsPrivate.UpdateTextReplacements(frame, data)
   end
 
   for triggerNum, entry in ipairs(data.triggers or {}) do
-    if not modern and entry.trigger.type == "cdm" and entry.trigger.event == "Blizzard CDM Buff" then props[triggerNum] = props[triggerNum] or {} end
+    if source and entry.trigger == source then
+      props[triggerNum] = display.GetGroupMatchTextProperties(data, triggerNum)
+    elseif not modern and entry.trigger.type == "cdm" and entry.trigger.event == "Blizzard CDM Buff" then
+      props[triggerNum] = props[triggerNum] or {}
+    end
   end
   -- Process each trigger's properties
   for triggerNum, triggerProps in pairs(props) do
-    if next(triggerProps) or (data.triggers[triggerNum] and data.triggers[triggerNum].trigger.type == "cdm") then
+    local entry = data.triggers and data.triggers[triggerNum]
+    local trigger = entry and entry.trigger
+    if next(triggerProps) or (trigger and trigger.type == "cdm") then
       -- Create a temporary table for this trigger's properties
       local tempProps = {}
 
       -- Add the properties to the temporary table
-      for name, data in pairs(triggerProps) do
-        table.insert(tempProps, {triggerNum = triggerNum, name = name, desc = data.display})
+      for name, property in pairs(triggerProps) do
+        -- With one Modern source its caster is unambiguous. Insert the same
+        -- short spelling that users enter by hand in the Display Text field.
+        local index = (modern and singleTrigger and name == "casterName") and 0 or triggerNum
+        table.insert(tempProps, {triggerNum = index, name = name, desc = property.display})
       end
 
       -- Sort the temporary table by name
@@ -1939,11 +1950,14 @@ function OptionsPrivate.UpdateTextReplacements(frame, data)
       table.insert(sortedProps, {type = "header", triggerNum = triggerNum, name = OptionsPrivate.GetTriggerTitle(data, triggerNum)})
 
       -- Add the base properties for the trigger
-      for _, v in ipairs(CDMTextCodes(data.triggers[triggerNum].trigger)) do
-        local prop = CopyTable(v)
-        prop.widthFraction = #CDMTextCodes(data.triggers[triggerNum].trigger)
-        prop.triggerNum = triggerNum
-        table.insert(sortedProps, prop)
+      if not modern then
+        local codes = CDMTextCodes(trigger)
+        for _, v in ipairs(codes) do
+          local prop = CopyTable(v)
+          prop.widthFraction = #codes
+          prop.triggerNum = triggerNum
+          table.insert(sortedProps, prop)
+        end
       end
 
       -- Add the sorted properties to the sortedProps table
@@ -2345,7 +2359,7 @@ function OptionsPrivate.DuplicateCollapseData(id, namespace, path)
 end
 
 function OptionsPrivate.AddTextFormatOption(input, withHeader, get, addOption, hidden, setHidden,
-                                            withoutColor, index, total)
+                                            withoutColor, index, total, addNativeOptions)
   local headerOption
   if withHeader and (not index or index == 1) then
     headerOption =  {
@@ -2387,6 +2401,10 @@ function OptionsPrivate.AddTextFormatOption(input, withHeader, get, addOption, h
           width = WeakAuras.normalWidth,
           hidden = hidden
         })
+        if addNativeOptions and addNativeOptions(symbol, hidden) then
+          seenSymbols[symbol] = true
+          return
+        end
         addOption(symbol .. "_format", {
           type = "select",
           name = L["Format"],

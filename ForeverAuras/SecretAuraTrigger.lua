@@ -9,6 +9,57 @@ local Display = Private.BlizzardAuraDisplay
 local Trigger = {}
 local displays = {}
 local loaded = {}
+local spellListDisplays = {}
+local listChanges = 0
+
+local optionalUnits = {target = true, focus = true, pet = true, targettarget = true, focustarget = true, pettarget = true, member = true}
+local optionalDisplays = {}
+local unitChangeLists
+
+-- Cache by the set of units the event can change. Edits and load changes
+-- replace the cache; a dispatch already in progress keeps its own snapshot.
+local function ForgetOptionalDisplay(data)
+  if data and optionalDisplays[data] then
+    optionalDisplays[data] = nil
+    unitChangeLists = nil
+  end
+end
+
+local function WatchOptionalDisplay(data)
+  for _, entry in ipairs(data.triggers) do
+    local trigger = type(entry) == "table" and entry.trigger
+    if trigger and trigger.type == "secretAura" and optionalUnits[trigger.unit] then
+      optionalDisplays[data] = true
+      unitChangeLists = nil
+      return
+    end
+  end
+end
+
+local function DisplaysForUnitChange(affected)
+  unitChangeLists = unitChangeLists or {}
+  local list = unitChangeLists[affected]
+  if not list then
+    list = {}
+    for data in pairs(optionalDisplays) do
+      for _, entry in ipairs(data.triggers) do
+        local trigger = type(entry) == "table" and entry.trigger
+        if trigger and trigger.type == "secretAura" and affected[trigger.unit] then
+          list[#list + 1] = data
+          break
+        end
+      end
+    end
+    unitChangeLists[affected] = list
+  end
+  return list
+end
+-- true keeps an inactive list source in the index. A string identifies the
+-- selected list so changing keys during another display's apply is observable.
+local function SpellListIndexValue(data)
+  local selected = Display.GetSavedTrigger(data)
+  return selected and selected.secretSpellList or true
+end
 
 -- Whether a display's settings can be drawn natively (Display.Enabled and
 -- Validate agree), kept per data table: Validate copies the settings to check
@@ -64,10 +115,26 @@ function Trigger.Add(data)
   Display.MigrateNativeConditions(data)
   Display.MigrateFallback(data)
   drawable[data] = nil
+  local previousData = displays[data.id]
+  ForgetOptionalDisplay(previousData)
   displays[data.id] = nil
+  local hadList = spellListDisplays[data.id]
+  spellListDisplays[data.id] = nil
   for _, entry in ipairs(data.triggers) do
-    if entry.trigger.type == "secretAura" then displays[data.id] = data; break end
+    local trigger = type(entry) == "table" and entry.trigger
+    if type(trigger) == "table" and trigger.type == "secretAura" then
+      displays[data.id] = data
+      if not loaded[data.id] then break end
+      -- A display's active source can change between edits.
+      if Display.UsesSpellList(trigger) then
+        spellListDisplays[data.id] = SpellListIndexValue(data)
+        break
+      end
+    end
   end
+  local currentList = spellListDisplays[data.id]
+  if loaded[data.id] and displays[data.id] then WatchOptionalDisplay(data) end
+  if hadList ~= currentList or (currentList and previousData ~= data) then listChanges = listChanges + 1 end
   if loaded[data.id] and Private.CDMGroupAuras then
     if Private.CDMGroupAuras.UsesList(Display.GetSavedTrigger(data)) then Private.CDMGroupAuras.Load(data.id, Display.GetSavedTrigger(data)) -- (dev.14) the trigger says which list
     else Private.CDMGroupAuras.Unload(data.id) end
@@ -80,7 +147,6 @@ end
 -- public; whether it has the aura is not, so this is the only case in which
 -- the trigger goes inactive. Mouseover has no event when it clears, so it
 -- stays active, as before.
-local optionalUnits = {target = true, focus = true, pet = true, targettarget = true, focustarget = true, pettarget = true, member = true}
 local function UnitMissing(trigger)
   if type(trigger) ~= "table" or not optionalUnits[trigger.unit] or trigger.unitExists then return false end
   return not Display.SingleUnitExists(trigger)
@@ -147,15 +213,24 @@ function Trigger.LoadDisplays(toLoad)
   for id in pairs(toLoad) do
     local data = displays[id]
     if data then
+      local trace = Private.exitTraceActive and Private.ExitTraceBegin("Modern load", id)
       loaded[id] = true
+      WatchOptionalDisplay(data)
       if Private.CDMGroupAuras and Private.CDMGroupAuras.UsesList(Display.GetSavedTrigger(data)) then Private.CDMGroupAuras.Load(id, Display.GetSavedTrigger(data)) end
       drawable[data] = nil
       if Private.regions[id] then Display.Activate(Private.regions[id].region, data) end
       for index, entry in ipairs(data.triggers) do
-        if entry.trigger.type == "secretAura" then Trigger.CreateFakeStates(id, index) end
+        if entry.trigger.type == "secretAura" then
+          if entry.trigger.secretSpellList and not spellListDisplays[id] and Display.UsesSpellList(entry.trigger) then
+            spellListDisplays[id] = SpellListIndexValue(data)
+            listChanges = listChanges + 1
+          end
+          Trigger.CreateFakeStates(id, index)
+        end
       end
       ApplyUnitGone(id, data)
       Private.UpdatedTriggerState(id)
+      if trace then Private.ExitTraceEnd(trace) end
     end
   end
 end
@@ -174,46 +249,50 @@ local unitChangeEvents = {
 }
 local unitFrame = CreateFrame("Frame")
 for event in pairs(unitChangeEvents) do unitFrame:RegisterEvent(event) end
+local function RefreshUnitChange(id, data, affected)
+  local changed, touched = false, false
+  for index, entry in ipairs(data.triggers) do
+    local trigger = entry.trigger
+    if trigger.type == "secretAura" and affected[trigger.unit] then
+      touched = true
+      local state = WeakAuras.GetTriggerStateForTrigger(id, index)[""]
+      local show = IsActive(data, index)
+      if not state then
+        -- Hidden states are removed by the framework. Restore one when its unit returns.
+        if show then
+          Trigger.CreateFakeStates(id, index)
+          changed = true
+        end
+      elseif state.show ~= show then
+        state.show, state.changed = show, true
+        changed = true
+      end
+    end
+  end
+  if touched then ApplyUnitGone(id, data) end
+  return changed
+end
 unitFrame:SetScript("OnEvent", function(_, event, unit)
   -- The editor keeps its sample states until it closes.
   if WeakAuras.IsOptionsOpen() then return end
   local affected = unitChangeEvents[event]
   if event == "UNIT_TARGET" then affected = unit and affected[unit] end
   if event == "UNIT_PET" then
-    affected = unit == "player" and affected.player or (unit and {member = true})
+    affected = unit == "player" and affected.player or (unit and unitChangeEvents.GROUP_ROSTER_UPDATE)
   end
   if not affected then return end
   -- Collect the displays this unit change switches, then apply them with
   -- their dynamic groups suspended: a target change can show or hide a dozen
   -- icons of one group, which otherwise re-sorts and re-positions after each.
-  local switched = {}
-  for id in pairs(loaded) do
-    local data = displays[id]
-    local changed, touched = false, false
-    for index, entry in ipairs(data and data.triggers or {}) do
-      if entry.trigger.type == "secretAura" and affected[entry.trigger.unit] then
-        touched = true
-        local state = WeakAuras.GetTriggerStateForTrigger(id, index)[""]
-        local show = IsActive(data, index)
-        if not state then
-          -- The framework removes hidden states after each update
-          -- (Private.UpdatedTriggerState), so a trigger that started without
-          -- its unit has no state left to switch on: build it again.
-          if show then
-            Trigger.CreateFakeStates(id, index)
-            changed = true
-          end
-        elseif state.show ~= show then
-          state.show, state.changed = show, true
-          changed = true
-        end
-      end
+  local switched
+  for _, candidate in ipairs(DisplaysForUnitChange(affected)) do
+    local id = candidate.id
+    if loaded[id] and displays[id] == candidate and RefreshUnitChange(id, candidate, affected) then
+      switched = switched or {}
+      switched[id] = true
     end
-    if changed then switched[id] = true end
-    -- A native display only fades (its state does not change).
-    if touched then ApplyUnitGone(id, data) end
   end
-  if not next(switched) then return end
+  if not switched then return end
   local suspended = Private.SuspendGroupsOf(switched)
   for id in pairs(switched) do
     xpcall(Private.UpdatedTriggerState, geterrorhandler(), id)
@@ -223,9 +302,16 @@ end)
 
 function Trigger.UnloadDisplays(toUnload)
   for id in pairs(toUnload) do
+    local trace = Private.exitTraceActive and displays[id] and Private.ExitTraceBegin("Modern unload", id)
     loaded[id] = nil
+    ForgetOptionalDisplay(displays[id])
+    if spellListDisplays[id] then
+      spellListDisplays[id] = nil
+      listChanges = listChanges + 1
+    end
     if Private.CDMGroupAuras then Private.CDMGroupAuras.Unload(id) end
     if displays[id] and Private.regions[id] then Display.Release(Private.regions[id].region) end
+    if trace then Private.ExitTraceEnd(trace) end
   end
 end
 
@@ -240,8 +326,11 @@ end
 
 function Trigger.Rename(oldid, newid)
   if Private.CDMGroupAuras then Private.CDMGroupAuras.Rename(oldid, newid) end
+  if displays[newid] ~= displays[oldid] then ForgetOptionalDisplay(displays[newid]) end
   displays[newid], loaded[newid] = displays[oldid], loaded[oldid]
   displays[oldid], loaded[oldid] = nil, nil
+  if spellListDisplays[newid] or spellListDisplays[oldid] then listChanges = listChanges + 1 end
+  spellListDisplays[newid], spellListDisplays[oldid] = spellListDisplays[oldid], nil
 end
 
 function Trigger.FinishLoadUnload() end
@@ -249,7 +338,36 @@ function Trigger.GetName() return "Aura (Modern)" end
 function Trigger.CanHaveTooltip() return false end
 function Trigger.SetToolTip() return false end
 function Trigger.GetOverlayInfo() return {} end
-function Trigger.GetAdditionalProperties() return {} end
+function Trigger.GetAdditionalProperties(data, triggernum)
+  local trigger = data.triggers[triggernum].trigger
+  local mode = Display.GroupMatchMode and Display.GroupMatchMode(data, trigger)
+  if not mode then
+    if Display.SupportsDebuffRecipientText and Display.SupportsDebuffRecipientText(data, trigger) then
+      return {
+        unit = {display = L["Unit"], formatter = "Unit", formatterArgs = {color = "class"}},
+        unitName = {display = L["Unit Name"]},
+      }
+    end
+    return {}
+  end
+  local properties = {
+    matchCount = {display = L["Match Count"]},
+    matchCountPerUnit = {display = L["Match Count per Unit"]},
+    unitCount = {display = L["Units Affected"]},
+    maxUnitCount = {display = L["Total Units"]},
+  }
+  if mode == "clones" or mode == "perUnit" then
+    properties.unit = {display = L["Unit"], formatter = "Unit", formatterArgs = {color = "class"}}
+    properties.unitName = {display = L["Unit Name"]}
+    properties.role = {display = L["Assigned Role"]}
+    properties.roleIcon = {display = L["Assigned Role Icon"]}
+    properties.raidMark = {display = L["Raid Mark"]}
+    properties.casterName = {display = L["Caster Name"]}
+    properties.debuffClass = {display = L["Debuff Class"]}
+  end
+  return properties
+end
+Display.GetGroupMatchTextProperties = Trigger.GetAdditionalProperties
 function Trigger.GetProgressSources(data, triggernum, values)
   table.insert(values, {trigger = triggernum, property = "value", type = "number", display = L["Aura (Modern)"], total = "total"})
 end
@@ -276,24 +394,50 @@ end
 -- per frame, out of combat; in combat the change waits for combat to end.
 local pendingListKeys, listApplyQueued = {}, false
 local pendingListDisplays = {}
+local function ReapplyDisplay(id, data)
+  local entry = Private.regions[id]
+  if entry and entry.region then Display.Apply(entry.region, data) end
+  if loaded[id] and displays[id] == data then
+    for index, item in ipairs(data.triggers) do
+      if item.trigger.type == "secretAura" then Trigger.CreateFakeStates(id, index) end
+    end
+    Private.UpdatedTriggerState(id)
+  end
+end
 -- Applies again every loaded display whose saved trigger satisfies matches,
 -- now or, in combat, when combat ends.
-local function ReapplyLoaded(matches)
-  for id in pairs(loaded) do
-    local data = displays[id]
+local function ReapplyLoaded(matches, candidates)
+  local pending
+  for id in pairs(candidates or loaded) do
+    local data = loaded[id] and displays[id]
     local trigger = data and Display.GetSavedTrigger(data)
     if trigger and matches(trigger, id) then
       if InCombatLockdown() then
         pendingListDisplays[id] = true
       elseif WeakAuras.GetData(id) == data then
-        local entry = Private.regions[id]
-        if entry and entry.region then Display.Apply(entry.region, data) end
-        for index, item in ipairs(data.triggers) do
-          if item.trigger.type == "secretAura" then Trigger.CreateFakeStates(id, index) end
+        if candidates then
+          pending = pending or {}
+          pending[#pending + 1] = id
+        else
+          -- Name scans only run their spell/rank predicate once per display.
+          ReapplyDisplay(id, data)
         end
-        Private.UpdatedTriggerState(id)
       end
     end
+  end
+  if not pending then return end
+  -- Applying one display can run custom code that edits, deletes or imports
+  -- another. Deliver outside the index traversal and use the current data.
+  local before = listChanges
+  for _, id in ipairs(pending) do
+    local data = loaded[id] and displays[id]
+    local trigger = data and Display.GetSavedTrigger(data)
+    if trigger and WeakAuras.GetData(id) == data and matches(trigger, id) then
+      ReapplyDisplay(id, data)
+    end
+  end
+  if before ~= listChanges then
+    C_Timer.After(0, function() ReapplyLoaded(matches, candidates) end)
   end
 end
 -- ForeverAuras: what a display was built from. A display records this when
@@ -301,13 +445,18 @@ end
 -- re-applies every loaded display whose record differs, so a display built
 -- between a list change and its queued re-apply (or during combat, when the
 -- re-apply waits) cannot keep an empty or stale list.
-function Display.ListSignature(data)
-  local trigger = Display.GetTrigger(data)
-  if not trigger or not Display.UsesSpellList(trigger) then return nil end
-  local list = Display.spellLists[trigger.secretSpellList]
-  if not list then return trigger.secretSpellList .. ":none" end
-  return trigger.secretSpellList .. ":" .. table.concat(list.spellIDs, ",") .. ":" .. tostring(list.name) .. ":" .. tostring(list.icon)
+local function ListSignature(key, list)
+  return key .. ":" .. table.concat(list.spellIDs, ",") .. ":" .. tostring(list.name) .. ":" .. tostring(list.icon)
     .. ":" .. tostring(list.remaining) .. ":" .. tostring(list.expirationTime) .. ":" .. tostring(list.duration)
+end
+function Display.ListSignature(data)
+  local trigger = Display.GetSavedTrigger(data)
+  if not trigger or not Display.UsesSpellList(trigger) then return nil end
+  local key = trigger.secretSpellList
+  local list = Display.spellLists[key]
+  if not list then return key .. ":none" end
+  if not list.signature then list.signature = ListSignature(key, list) end
+  return list.signature
 end
 local function BuiltFromCurrentList(id)
   local entry = Private.regions[id]
@@ -318,7 +467,7 @@ end
 local function ApplySpellListDisplays(keys)
   ReapplyLoaded(function(trigger, id)
     return trigger.secretSpellList and keys[trigger.secretSpellList] and not BuiltFromCurrentList(id)
-  end)
+  end, spellListDisplays)
 end
 local function QueueListApply()
   if listApplyQueued then return end
@@ -333,7 +482,7 @@ end
 -- After combat, any list display built from something other than the current
 -- list is re-applied, whether or not its key changed while fighting.
 local function ReapplyStaleListDisplays()
-  ReapplyLoaded(function(trigger, id) return Display.UsesSpellList(trigger) and not BuiltFromCurrentList(id) end)
+  ReapplyLoaded(function(trigger, id) return Display.UsesSpellList(trigger) and not BuiltFromCurrentList(id) end, spellListDisplays)
 end
 local listFrame = CreateFrame("Frame")
 listFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
@@ -345,12 +494,7 @@ listFrame:SetScript("OnEvent", function()
   for id in pairs(ids) do
     local data = displays[id]
     if data and loaded[id] and WeakAuras.GetData(id) == data then
-      local entry = Private.regions[id]
-      if entry and entry.region then Display.Apply(entry.region, data) end
-      for index, item in ipairs(data.triggers) do
-        if item.trigger.type == "secretAura" then Trigger.CreateFakeStates(id, index) end
-      end
-      Private.UpdatedTriggerState(id)
+      ReapplyDisplay(id, data)
     end
   end
 end)

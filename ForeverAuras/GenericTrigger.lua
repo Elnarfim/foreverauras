@@ -564,9 +564,6 @@ local function RunOverlayFuncs(event, state, id, errorHandler)
 end
 
 local function callFunctionForActivateEvent(func, trigger, state, property, errorHandler)
-  if not func then
-    return
-  end
   local ok, value = xpcall(func, errorHandler, trigger)
   if ok then
     if hasanysecretvalues(state[property], value) or state[property] ~= value then
@@ -676,10 +673,18 @@ function Private.ActivateEvent(id, triggernum, data, state, errorHandler)
     end
   end
 
-  callFunctionForActivateEvent(data.nameFunc, data.trigger, state, "name", errorHandler or Private.GetErrorHandlerId(id, L["Name Function"]))
-  callFunctionForActivateEvent(data.iconFunc, data.trigger, state, "icon", errorHandler or Private.GetErrorHandlerId(id, L["Icon Function"]))
-  callFunctionForActivateEvent(data.textureFunc, data.trigger, state, "texture", errorHandler or Private.GetErrorHandlerId(id, L["Texture Function"]))
-  callFunctionForActivateEvent(data.stacksFunc, data.trigger, state, "stacks", errorHandler or Private.GetErrorHandlerId(id, L["Stacks Function"]))
+  if data.nameFunc then
+    callFunctionForActivateEvent(data.nameFunc, data.trigger, state, "name", errorHandler or Private.GetErrorHandlerId(id, L["Name Function"]))
+  end
+  if data.iconFunc then
+    callFunctionForActivateEvent(data.iconFunc, data.trigger, state, "icon", errorHandler or Private.GetErrorHandlerId(id, L["Icon Function"]))
+  end
+  if data.textureFunc then
+    callFunctionForActivateEvent(data.textureFunc, data.trigger, state, "texture", errorHandler or Private.GetErrorHandlerId(id, L["Texture Function"]))
+  end
+  if data.stacksFunc then
+    callFunctionForActivateEvent(data.stacksFunc, data.trigger, state, "stacks", errorHandler or Private.GetErrorHandlerId(id, L["Stacks Function"]))
+  end
 
   if (data.overlayFuncs) then
     RunOverlayFuncs(data, state, id, errorHandler);
@@ -952,13 +957,10 @@ end
 ---@param arg2? any
 ---@param ... any
 function Private.ScanEvents(event, arg1, arg2, ...)
+  local event_list = loaded_events[event];
+  if not event_list then return end
   local system = getGameEventFromComposedEvent(event)
   Private.StartProfileSystem("generictrigger " .. system)
-  local event_list = loaded_events[event];
-  if (not event_list) then
-    Private.StopProfileSystem("generictrigger " .. system)
-    return
-  end
   Private.ScanEventsInternal(event_list, event, arg1, arg2, ...);
   Private.StopProfileSystem("generictrigger " .. system)
 end
@@ -1025,17 +1027,14 @@ function Private.ScanUnitEventsInternal(event_list, event, unit, ...)
 end
 
 function Private.ScanUnitEvents(event, unit, ...)
+  local unit_list = loaded_unit_events[unit]
+  local event_list = unit_list and unit_list[event]
+  if not event_list then return end
   -- All CDM triggers in one synchronous dispatch share catalog/frame discovery.
   -- Restore the outer snapshot for nested scans; later events always get fresh frames.
   local previousCDMBatch = BeginCDMBatch()
   Private.StartProfileSystem("generictrigger " .. event .. " " .. unit)
-  local unit_list = loaded_unit_events[unit]
-  if unit_list then
-    local event_list = unit_list[event]
-    if event_list then
-      Private.ScanUnitEventsInternal(event_list, event, unit, ...)
-    end
-  end
+  Private.ScanUnitEventsInternal(event_list, event, unit, ...)
   Private.StopProfileSystem("generictrigger " .. event .. " " .. unit)
   EndCDMBatch(previousCDMBatch)
 end
@@ -1416,6 +1415,9 @@ function HandleEvent(frame, event, arg1, arg2, ...)
     if not listeners or not next(listeners) then return end
   end
   if event == "UPDATE_SHAPESHIFT_FORM" or event == "UPDATE_SHAPESHIFT_COOLDOWN" then NoteShapeshiftEvent(event) end
+  -- The game registration survives the last listener unloading. World entry
+  -- also schedules the delayed login work below, even without listeners.
+  if event ~= "PLAYER_ENTERING_WORLD" and not loaded_events[event] then return end
   -- Unit events registered as plain events carry their unit as the first argument.
   if RepeatedThisFrame("E", event, type(arg1) == "string" and arg1 or nil) then return end
   Private.StartProfileSystem("generictrigger " .. event);
@@ -1457,6 +1459,8 @@ local brokenUnitMap = {
 }
 
 function HandleUnitEvent(frame, event, unit, ...)
+  local listeners = loaded_unit_events[frame.unit]
+  if not listeners or not listeners[event] then return end
   if type(unit) == "string" and RepeatedThisFrame("U", event, unit) then return end
   Private.StartProfileSystem("generictrigger " .. event .. " " .. unit);
   if not(WeakAuras.IsPaused()) then
@@ -1480,6 +1484,7 @@ end
 
 function GenericTrigger.UnloadDisplays(toUnload)
   for id in pairs(toUnload) do
+    local trace = Private.exitTraceActive and Private.ExitTraceBegin("generic unload", id)
     loaded_auras[id] = nil
     -- Only the lists this aura was loaded into are touched (recorded by
     -- LoadEvent); walking every event and unit event list for each of the
@@ -1511,6 +1516,7 @@ function GenericTrigger.UnloadDisplays(toUnload)
 
     Private.CancelDelayedTrigger(id);
     Private.UnregisterEveryFrameUpdate(id);
+    if trace then Private.ExitTraceEnd(trace) end
   end
 end
 
@@ -1724,6 +1730,7 @@ function GenericTrigger.LoadDisplays(toLoad, loadEvent, ...)
   -- Restore the outer snapshot for nested scans; later events always get fresh frames.
   local previousCDMBatch = BeginCDMBatch()
   for id in pairs(toLoad) do
+    local trace = Private.exitTraceActive and Private.ExitTraceBegin("register triggers", id)
     local register_for_frame_updates = false;
     if(events[id]) then
       loaded_auras[id] = true;
@@ -1760,6 +1767,7 @@ function GenericTrigger.LoadDisplays(toLoad, loadEvent, ...)
       Private.UnregisterEveryFrameUpdate(id);
     end
     Private.ActivatePreviewCooldownWatches(id)
+    if trace then Private.ExitTraceEnd(trace) end
   end
 
   for event in pairs(eventsToRegister) do
@@ -1783,7 +1791,9 @@ function GenericTrigger.LoadDisplays(toLoad, loadEvent, ...)
   end
 
   for id in pairs(toLoad) do
+    local trace = Private.exitTraceActive and Private.ExitTraceBegin("initial trigger scan", id)
     GenericTrigger.ScanWithFakeEvent(id);
+    if trace then Private.ExitTraceEnd(trace) end
   end
 
   -- Replay events that lead to loading, if we weren't already registered for them
@@ -1813,6 +1823,7 @@ function GenericTrigger.LoadDisplays(toLoad, loadEvent, ...)
     for id in pairs(toLoad) do
       local owedList = paced.owed[id]
       if owedList then
+        local trace = Private.exitTraceActive and Private.ExitTraceBegin("replay deferred events", id)
         paced.owed[id] = nil
         for _, owed in ipairs(owedList) do
           local event, unit = owed[1], owed[2]
@@ -1835,6 +1846,7 @@ function GenericTrigger.LoadDisplays(toLoad, loadEvent, ...)
             end
           end
         end
+        if trace then Private.ExitTraceEnd(trace) end
       end
     end
   end
@@ -2335,6 +2347,8 @@ do
     timing.Finish(kind, started, accounted)
   end
 
+  local ReadNamedSpellCooldown
+
   local function CheckGCD(deferEvent)
     if C_Secrets.ShouldSpellCooldownBeSecret(GCD_REFERENCE_SPELL) then
       if deferEvent then return "GCD_UPDATE" end
@@ -2834,7 +2848,7 @@ do
       return true
     end,
 
-    CheckSpellCooldown = function(self, effectiveSpellId, runeDuration)
+    CheckSpellCooldown = function(self, effectiveSpellId, runeDuration, namedEvent)
       if C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId) then
         local detail = self.data[effectiveSpellId]
         -- Real readiness keeps advancing even when the displayed timer is a test.
@@ -2949,10 +2963,11 @@ do
         return
       end
       secretPolled[effectiveSpellId] = nil
+      local readCooldown = namedEvent and ReadNamedSpellCooldown or WeakAuras.GetSpellCooldownUnified
       local charges, maxCharges, startTime, duration, unifiedCooldownBecauseRune,
         startTimeCooldown, durationCooldown, cooldownBecauseRune, startTimeCharges, durationCharges,
         spellCount, unifiedModRate, modRate, modRateCharges, paused
-        = WeakAuras.GetSpellCooldownUnified(effectiveSpellId, runeDuration);
+        = readCooldown(effectiveSpellId, runeDuration);
 
       local time = GetTime();
 
@@ -3414,7 +3429,10 @@ do
           return
         end
         SpellDetails.quietSecretCheck = quiet or nil
-        Private.CheckCooldownReady(spellId)
+        -- Rune checks can publish an event before the named spell is checked. A listener
+        -- may then see newer data, so that path keeps its independent public read.
+        local namedEvent = spellId and not next(runes)
+        Private.CheckCooldownReady(spellId, nil, nil, nil, namedEvent)
         if spellId then
           SpellDetails.quietSecretCheck = true
           RunCooldownWork("spells", SpellDetails.CheckSecretCooldownsOnGCD, SpellDetails, spellId)
@@ -3778,7 +3796,7 @@ do
 
   ---@param id string
   ---@param runeDuration? number
-  function WeakAuras.GetSpellCooldownUnified(id, runeDuration)
+  local function ReadSpellCooldownUnified(id, runeDuration, eventInfo)
     local startTimeCooldown, durationCooldown, enabled, modRate
     if GetSpellCooldown then
       startTimeCooldown, durationCooldown, enabled, modRate = GetSpellCooldown(id)
@@ -3786,7 +3804,7 @@ do
         enabled = enabled == 1 and true or false
       end
     else
-      local spellCooldownInfo = C_Spell.GetSpellCooldown(id);
+      local spellCooldownInfo = eventInfo or C_Spell.GetSpellCooldown(id)
       if spellCooldownInfo then
         startTimeCooldown = spellCooldownInfo.startTime
         durationCooldown = spellCooldownInfo.duration
@@ -3899,6 +3917,19 @@ do
     return charges, maxCharges, startTime, duration, unifiedCooldownBecauseRune,
            startTimeCooldown, durationCooldown, cooldownBecauseRune, startTimeCharges, durationCharges,
            count, unifiedModRate, modRate, modRateCharges, disabled
+  end
+
+  function WeakAuras.GetSpellCooldownUnified(id, runeDuration)
+    return ReadSpellCooldownUnified(id, runeDuration)
+  end
+
+  local publicCooldownReader = WeakAuras.GetSpellCooldownUnified
+  function ReadNamedSpellCooldown(id, runeDuration)
+    -- Custom hooks and the legacy tuple API keep their public entry point.
+    if WeakAuras.GetSpellCooldownUnified ~= publicCooldownReader or GetSpellCooldown then
+      return WeakAuras.GetSpellCooldownUnified(id, runeDuration)
+    end
+    return ReadSpellCooldownUnified(id, runeDuration, Private.NamedEventCooldownInfo(id))
   end
 
   ---@type fun(id): boolean|nil
@@ -4068,7 +4099,7 @@ do
   -- A GCD event found by a budgeted pass that did not finish; sent when it does.
   local pendingGcdEvent
   ---@type fun(spell: number|string?, skipItems: boolean?, budget: number?): boolean
-  function Private.CheckCooldownReady(spell, skipItems, budget, maxSpells)
+  function Private.CheckCooldownReady(spell, skipItems, budget, maxSpells, namedEvent)
     local timing = Private.cooldownHitchTiming
     local readyStart, readyAccounted, started, accounted
     if timing then readyStart, readyAccounted = timing.Begin() end
@@ -4080,7 +4111,7 @@ do
       if SpellDetails.data[spell] then
         if timing then started, accounted = timing.Begin() end
         Private.HitchCount("cooldown single-check spell")   -- (dev.104) the hitch capture's counters
-        SpellDetails:CheckSpellCooldown(spell, runeDuration)
+        SpellDetails:CheckSpellCooldown(spell, runeDuration, namedEvent)
         if timing then timing.Finish("spells", started, accounted) end
       end
     else
@@ -4525,7 +4556,7 @@ function WeakAuras.WatchUnitChange(unit)
         end
       end,
       UNIT_TARGET = function(unit, eventsToSend)
-        handleUnit(unit .. "target", eventsToSend, unitUpdate, reactionInit)
+        handleUnit(unit, eventsToSend, unitUpdate, reactionInit)
       end,
       GROUP_ROSTER_UPDATE = function(_, eventsToSend)
         for unit in pairs(watchUnitChange.rosterUnits) do
@@ -4545,6 +4576,11 @@ function WeakAuras.WatchUnitChange(unit)
     }
 
     watchUnitChange:SetScript("OnEvent", function(self, event, unit)
+      -- UNIT_TARGET names the unit whose target changed. Only its target token is watched here.
+      if event == "UNIT_TARGET" then
+        unit = unit .. "target"
+        if not self.trackedUnits[unit] then return end
+      end
       if (event == "NAME_PLATE_UNIT_ADDED" or event == "NAME_PLATE_UNIT_REMOVED" or event == "UNIT_FACTION")
         and not self.trackedUnits[unit] then return end
       Private.StartProfileSystem("generictrigger unit change");

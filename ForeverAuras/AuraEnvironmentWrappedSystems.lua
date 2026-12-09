@@ -69,6 +69,23 @@ local WrapData = {
   }
 }
 
+local function RunTimerCallback(id, cloneId, callback, ...)
+  local timing = Private.handlerTiming
+  local label = timing and ("aura " .. tostring(id) .. " timer")
+  if timing then Private.StartProfileSystem(label) end
+  local region = WeakAuras.GetRegion(id, cloneId)
+  if region then
+    Private.ActivateAuraEnvironmentForRegion(region)
+    xpcall(callback, Private.GetErrorHandlerId(id, L["Callback function"]), ...)
+    Private.ActivateAuraEnvironment()
+  elseif timing then
+    xpcall(callback, geterrorhandler(), ...)
+  else
+    callback(...)
+  end
+  if timing then Private.StopProfileSystem(label) end
+end
+
 --- @type fun(id: auraId, cloneId: string, system: any, funcs: string[])
 --- @return table wrappedSystem
 local function Wrap(id, cloneId, system, funcs)
@@ -78,22 +95,11 @@ local function Wrap(id, cloneId, system, funcs)
       local delay, oldArg = ...
       if type(oldArg) ~= "function" then return system[name](...) end
       local wrappedCallback = function(...)
-        -- Timed as "aura <id> timer" while profiling runs. Both paths are
-        -- protected so the profiling system is always stopped.
-        local timing = Private.handlerTiming
-        local label = timing and ("aura " .. tostring(id) .. " timer")
-        if timing then Private.StartProfileSystem(label) end
-        local region = WeakAuras.GetRegion(id, cloneId)
-        if region then
-          Private.ActivateAuraEnvironmentForRegion(region)
-          xpcall(oldArg, Private.GetErrorHandlerId(id, L["Callback function"]), ...)
-          Private.ActivateAuraEnvironment()
-        elseif timing then
-          xpcall(oldArg, geterrorhandler(), ...)
-        else
-          oldArg(...)
+        if Private.exitTraceActive then
+          return Private.ExitTraceCallback("handler", "aura " .. tostring(id) .. " timer",
+            RunTimerCallback, id, cloneId, oldArg, ...)
         end
-        if timing then Private.StopProfileSystem(label) end
+        return RunTimerCallback(id, cloneId, oldArg, ...)
       end
       return system[name](delay, wrappedCallback, select(3, ...))
     end

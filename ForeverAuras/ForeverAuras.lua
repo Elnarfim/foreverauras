@@ -8,7 +8,7 @@ local Private = select(2, ...)
 -- ForeverAuras (1.4.7-dev.5): 93, for the Aura (Modern) icon Inverse conversion (Modernize.lua). 92 is
 -- skipped on purpose: an export stamped 92 has been seen in a bug report, from a build that is not
 -- one of ours, so nothing may assume a "92" aura went through our conversion.
-local internalVersion = 93
+local internalVersion = 94
 
 -- Lua APIs
 local insert = table.insert
@@ -93,6 +93,7 @@ do
     -- Keep the stop callback outside the capture it ends.
     if type(func) ~= "function" or func == WeakAuras.StopProfile then return func end
     return function(...)
+      if Private.exitTraceActive then return Private.ExitTraceCallback("handler", "AceTimer callback", func, ...) end
       if not Private.handlerTiming then return func(...) end
       Private.StartProfileSystem("timer callback")
       return StopTimedCallback(func(...))
@@ -277,6 +278,8 @@ function SlashCmdList.WeakAuras(input)
   elseif msg == "pfocus" then
     -- ForeverAuras (dev.99): "/fa pfocus <aura name>" breaks one aura's time down in the next profile.
     WeakAuras.ProfileFocus(input:match("^%s*%S+%s+(.-)%s*$"))
+  elseif msg == "exittrace" then
+    Private.ExitTraceCommand(args[1])
   elseif msg == "phitch" then
     -- Hitch capture: per-frame breakdown of slow frames, optional threshold in ms.
     -- "/fa phitch login [ms] [seconds]" arms it for the next reload instead.
@@ -2290,6 +2293,7 @@ function Private.pacedLoads.Defer(id, args)
     paced.queued[id] = true
     paced.queue[#paced.queue + 1] = id
   end
+  if Private.exitTraceActive then Private.ExitTraceAction("defer", id) end
   Private.HitchCount("display load paced")
 end
 
@@ -2478,6 +2482,7 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
         elseif waiting and not pacing then
           pacedAway = true
           paced.Owe(id, carried)
+          if Private.exitTraceActive then Private.ExitTraceAction("kept deferred", id) end
           Private.HitchCount("display load kept paced")
           if not paced.scheduled then deferred = deferred + 1 end
         elseif waiting then
@@ -2501,7 +2506,9 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
         if Private.HitchCounting() then Private.HitchCount("display loaded on " .. tostring(event or "scan")); Private.HitchCount("display loaded: " .. tostring(id)) end
         if not WeakAuras.GetRegion(id) then Private.HitchCount("region created") end
         Private.StartProfileSystem("load: ensure regions")
+        local trace = Private.exitTraceActive and Private.ExitTraceBegin("ensure region", id)
         Private.EnsureRegion(id)
+        if trace then Private.ExitTraceEnd(trace) end
         Private.StopProfileSystem("load: ensure regions")
         MarkLoadParents(data, parentsToCheck)
       end
@@ -2796,7 +2803,9 @@ function Private.ActivateAuraEnvironmentLifecycle(id)
   runtimeActiveAuraEnvironments[id] = true
   local func = Private.customActionsFunctions[id]["load"]
   if func then
+    local trace = Private.exitTraceActive and Private.ExitTraceBegin("custom On Load", id)
     xpcall(func, Private.GetErrorHandlerId(id, "onLoad"))
+    if trace then Private.ExitTraceEnd(trace) end
   end
 end
 
@@ -2809,7 +2818,9 @@ function Private.DeactivateAuraEnvironmentLifecycle(id)
   local func = Private.customActionsFunctions[id] and Private.customActionsFunctions[id]["unload"]
   if func then
     Private.ActivateAuraEnvironment(id)
+    local trace = Private.exitTraceActive and Private.ExitTraceBegin("custom On Unload", id)
     xpcall(func, Private.GetErrorHandlerId(id, "onUnload"))
+    if trace then Private.ExitTraceEnd(trace) end
     Private.ActivateAuraEnvironment(nil)
   end
 end
@@ -3146,6 +3157,10 @@ end
 
 function Private.LoadDisplays(toLoad, ...)
   for id in pairs(toLoad) do
+    if Private.exitTraceActive then
+      Private.ExitTraceAction(Private.pacedLoads.running and "paced load" or "load", id)
+    end
+    local trace = Private.exitTraceActive and Private.ExitTraceBegin("load setup", id)
     loadingDisplays[id] = true
     runtimeActiveDisplays[id] = true
     local uid = WeakAuras.GetData(id).uid
@@ -3162,6 +3177,7 @@ function Private.LoadDisplays(toLoad, ...)
       WeakAuras.prettyPrint(L["Debug Logging enabled for '%s'"]:format(id))
       Private.DebugLog.Print(uid, L["Aura loaded"])
     end
+    if trace then Private.ExitTraceEnd(trace) end
   end
   for index, triggerSystem in pairs(triggerSystems) do
     -- Profiling breakdown per trigger system (no cost unless profiling runs).
@@ -3172,19 +3188,24 @@ function Private.LoadDisplays(toLoad, ...)
   end
   Private.StartProfileSystem("load: environments")
   for id in pairs(toLoad) do
+    local trace = Private.exitTraceActive and Private.ExitTraceBegin("load environment", id)
     loadingDisplays[id] = nil
     EnsureAuraEnvironmentLifecycle(id)
+    if trace then Private.ExitTraceEnd(trace) end
   end
   Private.StopProfileSystem("load: environments")
 end
 
 function Private.UnloadDisplays(toUnload, ...)
   for id in pairs(toUnload) do
+    if Private.exitTraceActive then Private.ExitTraceAction("unload", id) end
     local wasActive = runtimeActiveDisplays[id]
     runtimeActiveDisplays[id] = nil
 
     if wasActive then
+      local trace = Private.exitTraceActive and Private.ExitTraceBegin("unload environment", id)
       Private.DeactivateAuraEnvironmentLifecycle(id)
+      if trace then Private.ExitTraceEnd(trace) end
     end
   end
   for _, triggerSystem in pairs(triggerSystems) do
@@ -3192,6 +3213,7 @@ function Private.UnloadDisplays(toUnload, ...)
   end
 
   for id in pairs(toUnload) do
+    local trace = Private.exitTraceActive and Private.ExitTraceBegin("unload cleanup", id)
     if triggerState[id] then
       for i = 1, triggerState[id].numTriggers do
         if (triggerState[id][i]) then
@@ -3226,6 +3248,7 @@ function Private.UnloadDisplays(toUnload, ...)
         Private.CancelAnimation(region, true, true, true, true, true, true)
       end
     end
+    if trace then Private.ExitTraceEnd(trace) end
   end
 end
 
@@ -6195,6 +6218,11 @@ do
           Private.UpdatedTriggerState(id)
         end
       end
+      local entry = Private.regions[id]
+      local region = entry and entry.region
+      if region and region.faSelectedGroupPreview then
+        Private.BlizzardAuraDisplay.ClearGroupOptionsPreview(region)
+      end
     end
     return not visibleFakeStates[id]
   end
@@ -6211,6 +6239,11 @@ do
           end
         end
         Private.UpdatedTriggerState(id)
+        local display = Private.BlizzardAuraDisplay
+        if display and display.RestoreGroupOptionsPreview then
+          local entry = Private.regions[id]
+          if entry then display.RestoreGroupOptionsPreview(entry.region, data) end
+        end
         if WeakAuras.GetMoverSizerId() == id then
           WeakAuras.SetMoverSizer(id)
         end
