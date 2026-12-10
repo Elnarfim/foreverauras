@@ -1,5 +1,8 @@
 # Changelog
 ## VERSIONS
+## 1.4.49
+- Auras set to load in a 20 Man Raid now load inside Mount Hyjal
+
 ## 1.4.48
 - Party and raid aura rows do less work when entering or leaving combat
 - Raid-frame buff reminders use less temporary memory when the roster or assigned roles change
