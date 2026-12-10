@@ -2969,7 +2969,8 @@ Private.instance_difficulty_types = {}
 
 -- Use Forever's client data rather than retail's hard-coded difficulty IDs.
 Private.instance_difficulty_types[0] = L["None"]
-for difficultyID = 1, 240 do
+-- ForeverAuras (1.4.49): raised from 240 so Forever's newer difficulties (242, Mount Hyjal) are listed.
+for difficultyID = 1, 300 do
   local name, instanceType = Try(GetDifficultyInfo, difficultyID)
   if name then
     Private.instance_difficulty_types[difficultyID] = string.format("%s (%s, %d)", name, instanceType or "?", difficultyID)
@@ -4065,6 +4066,13 @@ Private.difficulty_info = {
   [233] = {
     size = "flexible",
     difficulty = "mythic",
+  },
+  -- ForeverAuras (1.4.49): Mount Hyjal (instance 2981) reports difficulty 242, "20 Player".
+  -- Without an entry here the size fell back to the plain "raid", which no Instance Size Type box
+  -- matches, so displays set to load in a 20 Man Raid stayed unloaded inside the raid.
+  [242] = {
+    size = "twenty",
+    difficulty = "normal",
   }
 }
 
