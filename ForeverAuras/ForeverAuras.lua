@@ -2017,7 +2017,8 @@ end
 local function GetInstanceTypeAndSize()
   local size, difficulty
   local inInstance, Type = IsInInstance()
-  local _, instanceType, difficultyIndex, _, _, _, _, instanceId = GetInstanceInfo()
+  -- ForeverAuras (1.4.50): the instance's player limit is read too, for the fallback below.
+  local _, instanceType, difficultyIndex, _, maxPlayers, _, _, instanceId = GetInstanceInfo()
   if inInstance or instanceType ~= "none" then
     size = Type
     -- WORKAROUND Tol'Viron arena returning a difficulty index of 1
@@ -2028,6 +2029,22 @@ local function GetInstanceTypeAndSize()
     if difficultyInfo then
       size, difficulty = difficultyInfo.size, difficultyInfo.difficulty
     else
+      -- ForeverAuras (1.4.50): Forever adds raid difficulties this table does not list (242 in Mount
+      -- Hyjal, another in the 10 player Barrow Deeps). Without an entry the size stayed the plain
+      -- "raid", which no Instance Size Type box matches, so displays set to load in a raid of that
+      -- size did not load. An unlisted raid difficulty now takes its size from the player limit.
+      -- Listed difficulties are untouched, and the difficulty (normal, heroic) stays unknown.
+      if Type == "raid" and type(maxPlayers) == "number" and not (issecretvalue and issecretvalue(maxPlayers)) then
+        if maxPlayers == 10 then
+          size = "ten"
+        elseif maxPlayers == 20 then
+          size = "twenty"
+        elseif maxPlayers == 25 then
+          size = "twentyfive"
+        elseif maxPlayers == 40 then
+          size = "fortyman"
+        end
+      end
       do
         if size == "arena" then
           if C_PvP.IsRatedArena() and not IsArenaSkirmish() then
