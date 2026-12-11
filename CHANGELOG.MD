@@ -1,5 +1,8 @@
 # Changelog
 ## VERSIONS
+## 1.4.50
+- Auras set to load by raid size now load in Forever's new raids, including the 10 player Barrow Deeps.
+
 ## 1.4.49
 - Auras set to load in a 20 Man Raid now load inside Mount Hyjal
 
