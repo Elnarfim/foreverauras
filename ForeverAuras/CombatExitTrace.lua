@@ -12,6 +12,56 @@ local roots, nodes, touched, actions
 local nodeCount, newPaths, seq, covered, broken, lastClock, lastHeap, lastProbe
 local marked, discardBoundary, waitingCPU
 local flags, faction, auras, flagsBefore
+local roster, roles, rosterBefore, rolesBefore, rosterBatches
+local slotObservers, partyFlags, raidFlags, partyBefore, raidBefore
+local function partyDelivery() partyFlags = partyFlags + 1 end
+local function raidDelivery() raidFlags = raidFlags + 1 end
+-- Validate our own registrations once at arm. A successful call can still
+-- leave an unreadable or shorter-than-requested list of tokens.
+local function exactFlagFilter(a, b, registered, ...)
+  if isSecret(registered) or registered ~= true then return false end
+  local sawA, sawB = false, false
+  for i = 1, select("#", ...) do
+    local token = select(i, ...)
+    if isSecret(token) then return false end
+    if token ~= nil then
+      if token == a and not sawA then sawA = true
+      elseif token == b and not sawB then sawB = true
+      else return false end
+    end
+  end
+  return sawA and (not b or sawB)
+end
+local function readFlagFilter(frame, a, b)
+  return exactFlagFilter(a, b, frame:IsEventRegistered("UNIT_FLAGS"))
+end
+local function armSlotFlags()
+  local coverage = {party=0, raid=0}
+  slotObservers = slotObservers or {}
+  for i = 1, 22 do
+    local frame = slotObservers[i]
+    if not frame then frame = CreateFrame("Frame"); slotObservers[i] = frame end
+    local group, n = i <= 2 and "party" or "raid", i <= 2 and 2*i or 2*(i-2)
+    local a, b = group .. (n-1), group .. n
+    local ok, receipt = pcall(frame.RegisterUnitEvent, frame, "UNIT_FLAGS", a, b)
+    local verified, exact
+    if ok and (isSecret(receipt) or receipt ~= false) then
+      verified, exact = pcall(readFlagFilter, frame, a, b)
+    end
+    if verified and exact then
+      coverage[group] = coverage[group] + 2
+      frame:SetScript("OnEvent", group == "party" and partyDelivery or raidDelivery)
+    else
+      frame:UnregisterAllEvents()
+    end
+  end
+  return coverage
+end
+local batchSource = {
+  ["BlizzardAuraDisplay OnEvent PLAYER_REGEN_ENABLED"] = "exit",
+  ["BlizzardAuraDisplay OnEvent ADDON_RESTRICTION_STATE_CHANGED"] = "restriction",
+  ["BlizzardAuraDisplay timer"] = "timer",
+}
 local OTHER = "(additional paths)"
 local LIMIT, MAX_EXITS, MAX_ROWS = 12000, 5, 6
 local function newNode(kind, id, parent)
@@ -61,6 +111,17 @@ local function closeSpan(token, now)
   local span = stack[token]
   local occupied = math.max(0, now - span.start)
   local elapsed = span.stop and math.max(0, span.stop - span.start) or occupied
+  -- Only a nonempty FlushRaidFrameRoster enters this existing scope. Count its
+  -- direct caller, even if the recorder's path table is full or the work is
+  -- too small to rank. An unrelated scope in the same interval is not a caller.
+  if span.kind == "system" and span.id == "aura (modern) - raid frame roster" then
+    local p = stack[token - 1]
+    local source = (p and not p.stop and p.kind == "handler" and batchSource[p.id]) or "other"
+    local b = rosterBatches[source]
+    if not b then b = {}; rosterBatches[source] = b end
+    if b.seq ~= seq then b.seq, b.calls, b.ms = seq, 0, 0 end
+    b.calls, b.ms = b.calls + 1, b.ms + elapsed
+  end
   local n = span.node
   if n.seq ~= seq then
     n.seq, n.self, n.total, n.calls, n.heap = seq, 0, 0, 0, 0
@@ -133,7 +194,14 @@ end
 local function snapshot(wall, heap, offset)
   local f = {offset=offset, wall=wall, heap=heap, covered=covered, priorProbe=lastProbe,
     partial=broken, rows={}, actions={}, flags=flags, flagsBefore=flagsBefore, faction=faction, auras=auras,
-    newPaths=newPaths}
+    newPaths=newPaths, roster=roster, roles=roles, rosterBefore=rosterBefore, rolesBefore=rolesBefore,
+    partyFlags=partyFlags, raidFlags=raidFlags, partyBefore=partyBefore, raidBefore=raidBefore}
+  for source, b in pairs(rosterBatches) do
+    if b.seq == seq then
+      f.rosterBatches = f.rosterBatches or {}
+      f.rosterBatches[source] = {calls=b.calls, ms=b.ms}
+    end
+  end
   local top = {}
   local heapLeader, outer
   local categories, loadTime = {}, 0
@@ -175,6 +243,8 @@ local function event(_, e)
   if e == "UNIT_FLAGS" then flags = flags + 1
   elseif e == "UNIT_FACTION" then faction = faction + 1
   elseif e == "UNIT_AURA" then auras = auras + 1
+  elseif e == "GROUP_ROSTER_UPDATE" then roster = roster + 1
+  elseif e == "PLAYER_ROLES_ASSIGNED" then roles = roles + 1
   elseif e == "PLAYER_REGEN_ENABLED" then
     marked = true
   elseif e == "PLAYER_REGEN_DISABLED" then
@@ -215,6 +285,11 @@ local function boundary()
     if heap - lastHeap >= 1024 then comparison.rises = comparison.rises + 1 end
     if window then
       local wall, delta = now - lastClock, heap - lastHeap
+      -- The first post-exit interval can be quiet enough to miss every
+      -- ranking. Carry just these three numbers on the original edge.
+      if window.index == 1 and window.edge then
+        window.edge.flagsAfter, window.edge.partyAfter, window.edge.raidAfter = flags, partyFlags, raidFlags
+      end
       local worstWall = not window.worst or wall > window.worst.wall
       local worstFA = not window.hot or covered > window.hot.covered
       if worstWall or worstFA then
@@ -232,26 +307,72 @@ local function boundary()
         run.flagControl = snapshot(wall, heap - lastHeap, 0)
         waitingCPU = run.flagControl
       end
+    elseif partyFlags > 0 or raidFlags > 0 then
+      local wall = now - lastClock
+      if not run.slotControl or wall > run.slotControl.wall then
+        run.slotControl = snapshot(wall, heap - lastHeap, 0)
+        waitingCPU = run.slotControl
+      end
     end
   elseif marked then
     run.interrupted = run.interrupted + 1
   end
+  -- A partial interval (arm, loading, re-pull) is not evidence about the
+  -- previous complete interval. Preserve a genuine zero separately.
+  if lastClock and not discardBoundary then
+    flagsBefore, rosterBefore, rolesBefore, partyBefore, raidBefore = flags, roster, roles, partyFlags, raidFlags
+  else flagsBefore, rosterBefore, rolesBefore, partyBefore, raidBefore = nil, nil, nil, nil, nil end
+  partyFlags, raidFlags = 0, 0
+  roster, roles = 0, 0
   marked, discardBoundary = false, false
-  flagsBefore, flags, faction, auras = flags, 0, 0, 0
+  flags, faction, auras = 0, 0, 0
   seq, covered, broken, newPaths = seq + 1, 0, false, 0
   for _, group in pairs(actions) do wipe(group) end
   wipe(touched)
   lastClock, lastHeap = now, heap
   lastProbe = clock() - now
 end
-local function showFrame(label, f)
+local function slotCount(value, coverage, limit)
+  if value == nil or (coverage == 0 and value == 0) then return "?" end
+  return tostring(value) .. (coverage < limit and "+" or "")
+end
+local function showFrame(label, f, slots, edge)
   say(("%s | %.1f ms interval | %.1f ms timed | %.1f ms outside timed scopes | UI heap %+.0f KB | next FA CPU %s | prior observer %.2f ms%s")
     :format(label, f.wall, f.covered, math.max(0,f.wall-f.covered), f.heap,
       f.nextCPU and ("%.1f ms"):format(f.nextCPU) or "unavailable", f.priorProbe,
       f.partial and " | incomplete scope" or ""))
-  say(("  Player events: flags %d (prior interval %d), faction %d, aura %d | next Blizzard_AuraContainer CPU %s | new recorder paths %d")
-    :format(f.flags, f.flagsBefore, f.faction, f.auras,
-      f.nextContainerCPU and ("%.1f ms"):format(f.nextContainerCPU) or "unavailable", f.newPaths))
+  local cpu = f.nextContainerCPU and ("%.1f ms"):format(f.nextContainerCPU) or "unavailable"
+  if slots and f.partyFlags ~= nil then
+    say(("  Player events: faction %d, aura %d | next Blizzard_AuraContainer CPU %s | new recorder paths %d")
+      :format(f.faction, f.auras, cpu, f.newPaths))
+  else
+    say(("  Player events: flags %d (prior interval %s), faction %d, aura %d | next Blizzard_AuraContainer CPU %s | new recorder paths %d")
+      :format(f.flags, tostring(f.flagsBefore or "?"), f.faction, f.auras, cpu, f.newPaths))
+  end
+  if f.roster ~= nil then -- Old saved frames did not observe either event.
+    say(("  Raw events (current/prior): GROUP_ROSTER_UPDATE %d/%s, PLAYER_ROLES_ASSIGNED %d/%s")
+      :format(f.roster, tostring(f.rosterBefore or "?"), f.roles, tostring(f.rolesBefore or "?")))
+    if f.rosterBatches then
+      for _, source in ipairs({"exit", "restriction", "timer", "other"}) do
+        local b = f.rosterBatches[source]
+        if b then
+          say(("  Completed Modern raid-frame roster batches | caller %s | %d calls, %.2f ms inclusive")
+            :format(source, b.calls, b.ms))
+        end
+      end
+    else say("  Completed Modern raid-frame roster batches: 0") end
+  end
+  if slots and f.partyFlags ~= nil then
+    say(("  UNIT_FLAGS deliveries (this/prior): player %s/%s, party slots %s/%s, raid slots %s/%s")
+      :format(slotCount(f.flags, slots.player, 1), slotCount(f.flagsBefore, slots.player, 1),
+        slotCount(f.partyFlags, slots.party, 4), slotCount(f.partyBefore, slots.party, 4),
+        slotCount(f.raidFlags, slots.raid, 40), slotCount(f.raidBefore, slots.raid, 40)))
+    if edge then
+      say(("  UNIT_FLAGS deliveries at +1: player %s, party slots %s, raid slots %s")
+        :format(slotCount(f.flagsAfter, slots.player, 1), slotCount(f.partyAfter, slots.party, 4),
+          slotCount(f.raidAfter, slots.raid, 40)))
+    end
+  end
   if f.outer then
     say(("  Largest outer scope %.1f ms %s | load scans %.1f ms inclusive"):format(f.outer.total, f.outer.path, f.loadScan))
   end
@@ -274,6 +395,10 @@ local function report(r)
   if not r then say("No combat-exit trace saved."); return end
   say(("Combat-exit trace %s | %d saved exits | %d interrupted%s"):format(r.version,#r.exits,r.interrupted,
     r.capped and " | path limit reached" or ""))
+  local slots = r.slotFlagsCoverage
+  if slots then
+    say(("  UNIT_FLAGS filters verified at start: player %d/1, party %d/4, raid %d/40. Slots can alias one member. ? = unavailable; + = incomplete coverage."):format(slots.player,slots.party,slots.raid))
+  end
   for _, label in ipairs({"start", "stop"}) do
     local c = r[label .. "Lists"]
     if c and c.available then
@@ -281,31 +406,40 @@ local function report(r)
         :format(label, c.hosts, c.player, c.otherUnits, c.noUnits, c.unknown, c.unregistered))
     end
   end
-  for _, key in ipairs({"exitFrames", "otherFrames"}) do
-    local a,b = r[key][1],r[key][2]
-    say(("  %s: player flags %d intervals, %d slow, %d grew 1 MiB; no player flags %d intervals, %d slow, %d grew 1 MiB (slow = 25 ms+)")
-      :format(key == "exitFrames" and "Near exit" or "Outside exits",a.total,a.slow,a.rises,b.total,b.slow,b.rises))
-  end
-  for i, w in ipairs(r.exits) do
-    showFrame("Exit " .. i .. " +0", w.edge)
-    if w.worst.offset ~= 0 then showFrame("Worst after exit " .. i .. " +" .. w.worst.offset .. " frames", w.worst) end
-    if w.hot.offset ~= 0 and w.hot.offset ~= w.worst.offset then
-      showFrame("Most timed FA work after exit " .. i .. " +" .. w.hot.offset .. " frames", w.hot)
+  if slots and slots.player == 0 then
+    say("  Player filter unverified. Player flags comparison unavailable.")
+  else
+    for _, key in ipairs({"exitFrames", "otherFrames"}) do
+      local a,b = r[key][1],r[key][2]
+      say(("  %s: player flags %d intervals, %d slow, %d grew 1 MiB; no player flags %d intervals, %d slow, %d grew 1 MiB (slow = 25 ms+)")
+        :format(key == "exitFrames" and "Near exit" or "Outside exits",a.total,a.slow,a.rises,b.total,b.slow,b.rises))
     end
   end
-  if r.flagControl then showFrame("Slowest player flags interval outside exit windows", r.flagControl) end
+  for i, w in ipairs(r.exits) do
+    showFrame("Exit " .. i .. " +0", w.edge, slots, true)
+    if w.worst.offset ~= 0 then showFrame("Worst after exit " .. i .. " +" .. w.worst.offset .. " frames", w.worst, slots) end
+    if w.hot.offset ~= 0 and w.hot.offset ~= w.worst.offset then
+      showFrame("Most timed FA work after exit " .. i .. " +" .. w.hot.offset .. " frames", w.hot, slots)
+    end
+  end
+  if r.flagControl then showFrame("Slowest player flags interval outside exit windows", r.flagControl, slots) end
+  if r.slotControl then showFrame("Slowest slot flags interval outside exits with no player-filter delivery", r.slotControl, slots) end
 end
 local function stop()
   Private.exitTraceActive = false
   observer:SetScript("OnUpdate", nil)
   observer:UnregisterAllEvents()
+  for _, frame in ipairs(slotObservers) do
+    frame:SetScript("OnEvent", nil)
+    frame:UnregisterAllEvents()
+  end
   for name, old in pairs(savedHooks) do Private[name] = old end
   wipe(savedHooks)
   Private.exitTraceFrameNames = nil
   finishWindow()
   local r = run
   r.stopLists = Private.ExitTracePlayerLists()
-  run, window, waitingCPU, roots, touched, actions, overflow = nil,nil,nil,nil,nil,nil,nil
+  run, window, waitingCPU, roots, touched, actions, overflow, rosterBatches = nil,nil,nil,nil,nil,nil,nil,nil
   wipe(stack)
   depth = 0
   ForeverAurasSaved.exitTraceReport = r
@@ -313,15 +447,19 @@ local function stop()
 end
 local function start()
   if Private.ExitTraceProfilerBusy() then say("Stop the active or scheduled FA profile before starting the exit trace."); return end
+  partyFlags, raidFlags, partyBefore, raidBefore = 0, 0, nil, nil
+  local slots = armSlotFlags()
   if not observer then observer = CreateFrame("Frame"); observer:SetScript("OnEvent",event) end
   roots, touched, actions = {}, {}, {}
   overflow = newNode("scope",OTHER)
   run = {version=WeakAuras.versionString or addon, exits={}, interrupted=0, startLists=Private.ExitTracePlayerLists()}
+  run.slotFlagsCoverage = slots
   for _, key in ipairs({"exitFrames","otherFrames"}) do
     run[key] = {{total=0,slow=0,rises=0},{total=0,slow=0,rises=0}}
   end
   seq, covered, depth, broken, nodeCount, newPaths = 1, 0, 0, false, 0, 0
-  flags, flagsBefore, faction, auras = 0, 0, 0, 0
+  flags, flagsBefore, faction, auras = 0, nil, 0, 0
+  roster, roles, rosterBefore, rolesBefore, rosterBatches = 0, 0, nil, nil, {}
   lastClock, lastHeap, lastProbe, marked, discardBoundary = nil, 0, 0, false, false
   for _, pair in ipairs({{"System","system"},{"Aura","aura"},{"UID","animation"}}) do
     local suffix, kind = pair[1], pair[2]
@@ -343,8 +481,17 @@ local function start()
   end
   Private.exitTraceFrameNames = Private.ExitTraceBuildFrameNames()
   Private.exitTraceActive = true
-  for _, e in ipairs({"PLAYER_REGEN_ENABLED","PLAYER_REGEN_DISABLED","PLAYER_LEAVING_WORLD","PLAYER_ENTERING_WORLD"}) do observer:RegisterEvent(e) end
-  for _, e in ipairs({"UNIT_FLAGS","UNIT_FACTION","UNIT_AURA"}) do observer:RegisterUnitEvent(e,"player") end
+  for _, e in ipairs({"PLAYER_REGEN_ENABLED","PLAYER_REGEN_DISABLED","PLAYER_LEAVING_WORLD","PLAYER_ENTERING_WORLD",
+    "GROUP_ROSTER_UPDATE","PLAYER_ROLES_ASSIGNED"}) do observer:RegisterEvent(e) end
+  local registered, receipt = pcall(observer.RegisterUnitEvent, observer, "UNIT_FLAGS", "player")
+  if registered and (isSecret(receipt) or receipt ~= false) then
+    local ok, exact = pcall(readFlagFilter, observer, "player")
+    slots.player = ok and exact and 1 or 0
+  else
+    observer:UnregisterEvent("UNIT_FLAGS")
+    slots.player = 0
+  end
+  for _, e in ipairs({"UNIT_FACTION","UNIT_AURA"}) do observer:RegisterUnitEvent(e,"player") end
   observer:SetScript("OnUpdate",boundary)
   say("Combat-exit trace armed. Play through the hitch, then use /fa exittrace stop between pulls.")
 end

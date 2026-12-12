@@ -344,6 +344,8 @@ function SlashCmdList.WeakAuras(input)
     else
       print("Usage: /fa cdmsetup")
     end
+  elseif msg == "modernlog" then
+    Private.BlizzardAuraDisplay.ModernLog(args[1])
   elseif msg == "modern" then
     -- ForeverAuras: "/fa modern <aura id>" prints an Aura (Modern) display's
     -- state (its spell list, Missing clip and sample) for bug reports.
@@ -2430,6 +2432,7 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
 
   local changed = 0;
   local shouldBeLoaded, couldBeLoaded;
+  local assignedRole
   local parentsToCheck = {}
   wipe(toLoad);
   wipe(toUnload);
@@ -2470,10 +2473,15 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
       -- ForeverAuras: /fa loadmem measures each display's conditions.
       local rowStart, rowMem
       if Private.loadAllocation then rowStart, rowMem = debugprofilestop(), collectgarbage("count") end
-      shouldBeLoaded = not sessionExcluded[id] and loadFunc and loadFunc("ScanForLoads_Auras", inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
+      if assignedRole == nil and data.load and data.load.use_assignedRole ~= nil then
+        local ok, value = pcall(UnitGroupRolesAssigned, "player")
+        -- NONE is an actual game result. Keep an unavailable role distinct.
+        assignedRole = ok and not issecretvalue(value) and value or false
+      end
+      shouldBeLoaded = not sessionExcluded[id] and loadFunc and loadFunc("ScanForLoads_Auras", inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, assignedRole, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
       -- The options check only distinguishes inactive displays. An eligible display
       -- already has its load state decided, even when it is waiting for its batch.
-      couldBeLoaded = not shouldBeLoaded and loadOpt and loadOpt("ScanForLoads_Auras",   inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
+      couldBeLoaded = not shouldBeLoaded and loadOpt and loadOpt("ScanForLoads_Auras",   inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, assignedRole, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
       if Private.loadAllocation then
         -- Measured before the row's own table is made (rc.42 review).
         local rowMs, rowKB = debugprofilestop() - rowStart, collectgarbage("count") - rowMem
@@ -2728,6 +2736,7 @@ do
   loadFrame:RegisterEvent("TRAIT_CONFIG_UPDATED")
   -- Forever 1.60: switching between the Primary and Secondary talent builds.
   pcall(loadFrame.RegisterEvent, loadFrame, "ACTIVE_COMBAT_CONFIG_CHANGED")
+  pcall(loadFrame.RegisterEvent, loadFrame, "ACTIVE_TALENT_GROUP_CHANGED")
   pcall(loadFrame.RegisterEvent, loadFrame, "PLAYER_SPECIALIZATION_CHANGED")
 end
 

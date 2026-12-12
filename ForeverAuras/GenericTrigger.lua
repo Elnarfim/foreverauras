@@ -2722,6 +2722,21 @@ do
       self.spellCdsCharges:HandleSpell(effectiveSpellId, restricted, startTimeCharges, durationCharges, modRateCharges, paused)
     end,
 
+    -- One reference per distinct (requested spell, exact, follow override)
+    -- mapping. Other mappings may still need this spell and its expiry timer.
+    RemoveEffectiveSpellId = function(self, effectiveSpellId, userSpellId)
+      local watched = self.data[effectiveSpellId].watched
+      if watched[userSpellId] == 1 then
+        watched[userSpellId] = nil
+        if not next(watched) then
+          self.data[effectiveSpellId] = nil
+          RecheckHandles:Cancel(effectiveSpellId)
+        end
+      else
+        watched[userSpellId] = watched[userSpellId] - 1
+      end
+    end,
+
     -- Actual api
     CheckSpellKnown = function(self)
       -- Check for spells whose effective spell id changed
@@ -2754,18 +2769,7 @@ do
                 local nowReady = not self.spellCdsOnlyCooldown.readyTime[oldEffectiveSpellId]
                 and self.spellCdsOnlyCooldown.readyTime[newEffectiveSpellId]
 
-                -- For the old effective spell id
-                -- * Remove the spell from watched
-                -- * If we removed the last mapping, remove the spell details of the effective spell id
-                if oldSpellDetail.watched[userSpellId] == 1 then
-                  oldSpellDetail.watched[userSpellId] = nil
-                  if next(self.data[oldEffectiveSpellId].watched) == nil then
-                    self.data[oldEffectiveSpellId] = nil
-                    RecheckHandles:Cancel(oldEffectiveSpellId)
-                  end
-                else
-                  oldSpellDetail.watched[userSpellId] = oldSpellDetail.watched[userSpellId] - 1
-                end
+                self:RemoveEffectiveSpellId(oldEffectiveSpellId, userSpellId)
 
                 -- Finally update the watchedSpellIds mapping
                 self.watchedSpellIds[userSpellId][useExact][followoverride] = newEffectiveSpellId
@@ -3062,15 +3066,18 @@ do
 
       self.watchedSpellIds[userSpellId] = self.watchedSpellIds[userSpellId] or {}
       self.watchedSpellIds[userSpellId][useExact] = self.watchedSpellIds[userSpellId][useExact] or {}
-      if self.watchedSpellIds[userSpellId][useExact][followoverride] == effectiveSpellId then
+      local previous = self.watchedSpellIds[userSpellId][useExact][followoverride]
+      if previous == effectiveSpellId then
         -- We are already watching userSpellId in the exact useExact/followoverride mode, so there's
         -- nothing to do then
         return
       end
 
-      -- We aren't watching userSpellId yet
+      -- A newly loaded trigger can see a different rank or override before
+      -- SPELLS_CHANGED. Retire the superseded mapping here in that case.
       self.watchedSpellIds[userSpellId][useExact][followoverride] = effectiveSpellId
       self:AddEffectiveSpellId(effectiveSpellId, userSpellId)
+      if previous then self:RemoveEffectiveSpellId(previous, userSpellId) end
     end,
 
     SendEventsForSpell = function(self, effectiveSpellId, event, ...)
