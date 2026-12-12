@@ -6,7 +6,7 @@
 ## 1.4.51
 - Entering and leaving combat is smoother when you use Aura (Modern) buff displays. Rows and grids of your own buff icons now read your buffs once, where each icon used to read them separately.
 - Opening and closing the options window no longer undoes that until the next reload.
-- "Aura(s) Missing" reminders in a centred Modern row do less work while they are showing.
+- "Aura(s) Missing" reminders in a centered Modern row do less work while they are showing.
 - Fixed a cooldown "ready" alert that could fire twice after a spell changed rank or was replaced by another spell.
 - Fixed old cooldown checks being left running after such a change.
 
