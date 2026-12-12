@@ -69,12 +69,13 @@ end
 
 -- The selected member must carry every active condition of its containing
 -- group. Comparing both directions for siblings also checks extra conditions.
-local function includesLoad(member, required)
+local function includesLoad(member, required, legacyParent)
   if member == nil then member = emptyLoad end
   if required == nil then required = emptyLoad end
   if type(member) ~= "table" or type(required) ~= "table" then return false end
   for key, value in pairs(required) do
-    if type(key) == "string" and key:sub(1, 4) == "use_" and not (key == "use_never" and value == false) then
+    if type(key) == "string" and key:sub(1, 4) == "use_" and not (key == "use_never" and value == false)
+       and not (legacyParent and key == "use_class_and_spec") then
       if type(value) ~= "boolean" or member[key] ~= value then return false end
       local picker = pickerLoads[key]
       if picker then
@@ -87,8 +88,8 @@ local function includesLoad(member, required)
   return true
 end
 
-local function effects(data)
-  if data.conditions and (type(data.conditions) ~= "table" or next(data.conditions)) then return true end
+local function effects(data, checkedLook)
+  if not checkedLook and data.conditions and (type(data.conditions) ~= "table" or next(data.conditions)) then return true end
   if data.actions and type(data.actions) ~= "table" then return true end
   for _, action in pairs(data.actions or {}) do
     if type(action) ~= "table" then return true end
@@ -132,12 +133,12 @@ local function boundedText(element)
   return true
 end
 
-local function simpleAppearance(data)
+local function simpleAppearance(data, grid)
   local settings = data.blizzardAuraDisplay or {}
   if type(settings) ~= "table" or settings.glow or settings.unitGlow
     or (not settings.actionSounds and settings.soundMode and settings.soundMode ~= "none")
     or Display.AuraAnimation(data, "start") ~= "none" or Display.AuraAnimation(data, "main") ~= "none"
-    or (data.alpha ~= nil and data.alpha ~= 1) or (data.frameStrata ~= nil and data.frameStrata ~= 1)
+    or (data.alpha ~= nil and data.alpha ~= 1) or (data.frameStrata ~= nil and data.frameStrata ~= 1 and not (grid and data.frameStrata == 3))
     or data.frameLevel ~= nil or (data.scale ~= nil and data.scale ~= 1) or data.useTooltip
     or (data.anchorFrameType and data.anchorFrameType ~= "SCREEN") or data.anchorFrameParent
     or tonumber(data.xOffset or 0) ~= 0 or tonumber(data.yOffset or 0) ~= 0 then return false end
@@ -191,7 +192,7 @@ local function plainMember(data)
   return exact and ranks and exact + ranks > 0
 end
 
-local function screenAncestors(group, load, anchorAncestors, rowID)
+local function screenAncestors(group, load, anchorAncestors, rowID, legacy)
   local seen
   while group.parent do
     seen = seen or {}
@@ -200,7 +201,7 @@ local function screenAncestors(group, load, anchorAncestors, rowID)
     group = WeakAuras.GetData(group.parent)
     if not group or group.id == rowID or group.regionType ~= "group" or group.blizzardFlow or group.anchorFrameParent
       or (group.anchorFrameType and group.anchorFrameType ~= "SCREEN")
-      or not includesLoad(load, group.load) or effects(group) then return false end
+      or not includesLoad(load, group.load, legacy) or effects(group) then return false end
     if anchorAncestors then anchorAncestors[#anchorAncestors + 1] = group.id end
   end
   return true
@@ -209,11 +210,16 @@ end
 -- A plan contains only public saved configurations. Its owner discards it on
 -- edits, retirement or roster changes. No aura assignment or live geometry is read.
 function Display.SharedRowPlan(group)
-  if masque or type(group) ~= "table" or group.regionType ~= "group" or not group.blizzardFlow or not Display.FlowGroupOwned(group)
+  if masque or type(group) ~= "table" or group.regionType ~= "group" or not group.blizzardFlow
     or Display.FlowGrid(group) or group.blizzardFlowFrames ~= nil
     or group.anchorFrameParent or Display.FlowSortMode(group) ~= "none"
     or not group.blizzardFlowUseLimit or effects(group) then return end
   local growth = Display.FlowGrowthKey(group)
+  -- Old centered rows start at the first icon's top edge. Only plain
+  -- zero-gap icons with the same load rules can share that origin.
+  local legacy = not Display.FlowGroupOwned(group)
+  if legacy and (group.blizzardFlowOrigin ~= nil or growth ~= "CENTER_HORIZONTAL"
+      or tonumber(group.blizzardFlowSpacing) ~= 0) then return end
   if growth ~= "RIGHT" and growth ~= "CENTER_HORIZONTAL" then return end
   local anchorID, target, externalFrameName
   if group.anchorFrameType and group.anchorFrameType ~= "SCREEN" then
@@ -244,10 +250,13 @@ function Display.SharedRowPlan(group)
     if type(id) ~= "string" or indices[id] then return end
     local child = WeakAuras.GetData(id)
     if not child or child.id ~= id or child.parent ~= group.id or not plainMember(child) then return end
+    if legacy and (child.flowOne or child.selfPoint ~= "CENTER" or child.anchorPoint ~= "CENTER") then return end
     if i == 1 then
       memberLoad = child.load
-      if not includesLoad(memberLoad, memberLoad) or not includesLoad(memberLoad, group.load)
-        or not screenAncestors(group, memberLoad) then return end
+      -- ScanForLoadsGroup derives nonempty group state from the leaves.
+      -- Imported parent class pickers may still describe a different class.
+      if not includesLoad(memberLoad, memberLoad) or not includesLoad(memberLoad, group.load, legacy)
+        or not screenAncestors(group, memberLoad, nil, nil, legacy) then return end
       if target then
         anchorAncestors = {anchorID}
         if not includesLoad(memberLoad, target.load)
@@ -261,7 +270,7 @@ function Display.SharedRowPlan(group)
     width, height = w, h
     members[i], indices[id] = child, i
   end
-  return {group=group, members=members, indices=indices, anchorID=anchorID, anchorAncestors=anchorAncestors, externalFrameName=externalFrameName}
+  return {group=group, legacy=legacy, members=members, indices=indices, anchorID=anchorID, anchorAncestors=anchorAncestors, externalFrameName=externalFrameName}
 end
 
 function Display.SharedRowMatch(data, plan)
@@ -271,4 +280,73 @@ function Display.SharedRowMatch(data, plan)
   if not plan or plan.group ~= group then return end
   local index = plan.indices[data.id]
   if index and plan.members[index] == data then return group, index, plan end
+end
+
+-- A grid cell with a fixed Always look can keep its own position, trigger,
+-- missing artwork and sort order. Only the unit scan belongs to the group.
+local function slotLook(data)
+  local conditions = data.conditions
+  if not conditions or not next(conditions) then return true end
+  if denseLength(conditions) ~= 1 then return false end
+  local rule = conditions[1]
+  local check = rule.check
+  if not check or check.trigger ~= 1 or check.variable ~= "faAuraActive" or check.value ~= 0
+    or check.checks or rule.linked or not denseLength(rule.changes) then return false end
+  for _, change in ipairs(rule.changes) do
+    if change.property ~= "desaturate" and change.property ~= "color" then return false end
+  end
+  return true
+end
+
+local function gridCell(data)
+  if type(data) ~= "table" or data.regionType ~= "icon" or data.anchorFrameType ~= "SCREEN"
+    or type(data.triggers) ~= "table" or data.selfPoint ~= "CENTER" or data.alwaysClone
+    or data.anchorPoint ~= "CENTER" or data.blizzardFlow or data.flowOne
+    or not finite(data.width) or data.width < 12 or data.width > 96
+    or not finite(data.height) or data.height < 12 or data.height > 96
+    or not simpleAppearance(data, true) or effects(data, true) or not slotLook(data) then return false end
+  local ts = data.triggers
+  for k in pairs(ts) do if type(k) == "number" and k ~= 1 then return false end end
+  local t = ts[1] and ts[1].trigger
+  if not t or t ~= Display.GetSavedTrigger(data) or t.unit ~= "player" or t.debuffType ~= "HELPFUL"
+    or Display.ShowOn(t) ~= "showAlways" or not Display.IsSingle(t, data)
+    or Display.MaxAuras(data) ~= 1 or Display.UsesSpellList(t) or Display.HasAdditionalFilters(t)
+    or t.secretUseTotal or t.secretUseStacks or t.secretUseRem or t.secretGained or t.secretTracking
+    or t.useUnitClass or t.useUnitNames or t.useUnitRoles or Display.UsesUnitEligibility(t)
+    or (t.auraTracking and t.auraTracking ~= "native") or t.unitExists
+    or Display.Validate(data) ~= nil or Display.MissingSource(data, t) then return false end
+  if ts.disjunctive == "custom" then
+    -- A fixed on/off preference, never an arbitrary script or live gate.
+    if type(ts.customTriggerLogic) ~= "string"
+      or ts.customTriggerLogic:gsub("%s+", "") ~= "function(t)returnaura_env.config.options.enabledandt[1]end"
+      or not (data.config and data.config.options and data.config.options.enabled == true) then return false end
+  end
+  for _, e in ipairs(data.subRegions or {}) do
+    -- The client's single applications binding belongs to the fallback clip.
+    if e.type == "subtext" and (e.text_text == "%s" or e.text_visible ~= false and e.text_text ~= "%p") then return false end
+    if e.type == "subborder" and ((e.border_offset or 0) ~= 0 or (e.border_size or 1) > 4) then return false end
+  end
+  local exact = numberIDs(Display.UsesSpellIDs(t), t.auraspellids)
+  local ranks = numberIDs(Display.UsesRankSpellIDs(t), t.auraRankSpellIDs)
+  return exact and ranks and exact + ranks > 0
+end
+
+function Display.SharedGridPlan(group)
+  if masque or not group or group.regionType ~= "dynamicgroup" or group.parent or group.blizzardFlow
+    or group.grow ~= "GRID" or group.animate or group.sort ~= "none" or group.useAnchorPerUnit
+    or group.useLimit or group.anchorFrameParent or group.anchorFrameType ~= "SCREEN"
+    or (group.alpha or 1) ~= 1 or group.border or effects(group) or not denseLength(group.controlledChildren)
+    or not (C_StringUtil and C_StringUtil.CreateNumericRuleFormatter) then return end
+  local members, indices = {}, {}
+  for _, id in ipairs(group.controlledChildren) do
+    local entry = Private.regions[id]
+    local region = entry and entry.region
+    if Private.loaded[id] == true and region and region.toShow then
+      local child = WeakAuras.GetData(id)
+      if indices[id] or not gridCell(child) or child.parent ~= group.id or child.id ~= id then return end
+      members[#members + 1], indices[id] = child, #members + 1
+    end
+  end
+  if #members < 2 or #members > 20 then return end
+  return {group=group, slots=true, members=members, indices=indices}
 end

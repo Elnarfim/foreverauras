@@ -721,24 +721,35 @@ do
   talentCheckFrame:RegisterEvent("PLAYER_SPECIALIZATION_CHANGED")
   talentCheckFrame:RegisterEvent("PLAYER_LOGIN")
   talentCheckFrame:RegisterEvent("ACTIVE_TALENT_GROUP_CHANGED")
+  local isDruid = select(2, UnitClass("player")) == "DRUID"
+  if isDruid then pcall(talentCheckFrame.RegisterEvent, talentCheckFrame, "ACTIVE_COMBAT_CONFIG_CHANGED") end
 
   --- @type table<number, {rank: number, spellId: number}>
   local selectedTalentsById = {}
+
+  local function HasReadableThickHideRank(node)
+    local purchased, current, active, entry = node.ranksPurchased, node.currentRank, node.activeRank, node.activeEntry
+    if issecretvalue(purchased) or issecretvalue(current) or issecretvalue(active) or issecretvalue(entry) then return false end
+    if entry and (issecretvalue(entry.entryID) or issecretvalue(entry.rank) or entry.entryID == nil) then return false end
+    return type(purchased) == "number" or type(current) == "number" or type(active) == "number"
+      or (entry and type(entry.rank) == "number")
+  end
 
   Private.CheckTalentsForLoad = function(event)
     Private.StartProfileSystem("talent")
     -- The talents changed: the cached reading of the player's tree is stale.
     if Private.InvalidateTalentData then Private.InvalidateTalentData() end
     selectedTalentsById = {}
+    local thickHide
     local configId = Private.GetTalentConfigID()
     if configId then
       local configInfo = C_Traits.GetConfigInfo(configId)
-      if configInfo then
+      if configInfo and configInfo.treeIDs then
         for _, treeId in ipairs(configInfo.treeIDs) do
           local nodes = C_Traits.GetTreeNodes(treeId)
-          for _, nodeId in ipairs(nodes) do
+          for _, nodeId in ipairs(nodes or {}) do
             local node = C_Traits.GetNodeInfo(configId, nodeId)
-            if node and node.ID ~= 0 then
+            if node and node.ID ~= 0 and node.entryIDs then
               for _, talentId in ipairs(node.entryIDs) do
                 local entryInfo = C_Traits.GetEntryInfo(configId, talentId)
                 if entryInfo and entryInfo.definitionID then
@@ -749,19 +760,30 @@ do
                   -- client a partly filled multi-rank talent did not show up in
                   -- the one that was read, so the highest of them is used.
                   -- Blizzard's own talent frame reads ranksPurchased for "has points".
-                  local rank = math.max(node.ranksPurchased or 0, node.currentRank or 0, node.activeRank or 0)
-                  if node.activeEntry then
-                    rank = node.activeEntry.entryID == talentId and math.max(rank, node.activeEntry.rank or 0) or 0
-                  end
-                  if node.subTreeID then
-                    local subTreeInfo = C_Traits.GetSubTreeInfo(configId, node.subTreeID)
-                    if not subTreeInfo.isActive then
-                      rank = 0
+                  -- Forever's Druid tree uses entry 129602 for Thick Hide.
+                  local isThickHide = isDruid and talentId == 129602
+                  local rank
+                  if not isThickHide or HasReadableThickHideRank(node) then
+                    rank = math.max(node.ranksPurchased or 0, node.currentRank or 0, node.activeRank or 0)
+                    if node.activeEntry then
+                      rank = node.activeEntry.entryID == talentId and math.max(rank, node.activeEntry.rank or 0) or 0
+                    end
+                    if node.subTreeID then
+                      local subTreeInfo = C_Traits.GetSubTreeInfo(configId, node.subTreeID)
+                      if isThickHide and (not subTreeInfo or issecretvalue(subTreeInfo.isActive) or subTreeInfo.isActive == nil) then
+                        rank = nil
+                      elseif not subTreeInfo.isActive then
+                        rank = 0
+                      end
                     end
                   end
+                  local spellID = definitionInfo and definitionInfo.spellID
+                  if isThickHide and not issecretvalue(spellID) and spellID == 16929 and rank ~= nil then
+                    thickHide = rank > 0
+                  end
                   selectedTalentsById[talentId] = {
-                    rank = rank,
-                    spellId = definitionInfo and definitionInfo.spellID
+                    rank = rank or 0,
+                    spellId = spellID
                   }
                 end
               end
@@ -770,6 +792,7 @@ do
         end
       end
     end
+    Private.UpdateFeralBuild(thickHide)
     Private.ScanForLoads(nil, "WA_TALENT_UPDATE")
     Private.ScanEvents("WA_TALENT_UPDATE")
     C_Timer.After(0, function() Private.CleanForeignTalentsAfterLogin() end)
@@ -1713,7 +1736,7 @@ Private.load_prototype = {
       -- between the Primary and Secondary builds re-evaluate the tree.
       events = {"SPELLS_CHANGED", "PLAYER_TALENT_UPDATE", "CHARACTER_POINTS_CHANGED", "PLAYER_ENTERING_WORLD",
         "TRAIT_CONFIG_UPDATED", "ACTIVE_COMBAT_CONFIG_CHANGED", "PLAYER_SPECIALIZATION_CHANGED", "FA_TEST_SPECIALIZATION",
-        "FA_TEST_SPELL_KNOWLEDGE"},
+        "FA_TEST_SPELL_KNOWLEDGE", "FA_FERAL_BUILD_UPDATE", "TRAIT_CONFIG_CREATED", "ACTIVE_TALENT_GROUP_CHANGED", "PLAYER_LOGIN"},
       sorted = true,
       sortOrder = Private.forever_specs_sorted,
       -- Clicking cycles each tree: off, green (load for it), red (never load for it).
@@ -1727,7 +1750,7 @@ Private.load_prototype = {
         end
         return ("Private.ExecEnv.ForeverSpecLoad({%s}, {%s})"):format(table.concat(positive, ", "), table.concat(negative, ", "))
       end,
-      desc = "Your specialization is the talent tree with 21 or more points; with several, the one with the most points. Click a tree once to load for it (green), twice to never load for it (red). With only red trees, every other tree loads. Feral Combat includes both cat and bear builds.",
+      desc = "Your specialization is the talent tree with 21 or more points; with several, the one with the most points. Click a tree once to load for it (green), twice to never load for it (red). With only red trees, every other tree loads. Feral Combat includes both builds. Feral Bear has Thick Hide. Feral Cat has no points in Thick Hide.",
     },
     {
       name = "talent",
@@ -2007,6 +2030,15 @@ Private.load_prototype = {
       enable = true,
       hidden = false,
       events = {"PLAYER_ROLES_ASSIGNED", "PLAYER_TALENT_UPDATE"}
+    },
+    {
+      name = "assignedRole",
+      display = L["Assigned Role"],
+      type = "multiselect",
+      values = "assigned_role_types",
+      init = "arg",
+      events = {"PLAYER_ROLES_ASSIGNED", "GROUP_ROSTER_UPDATE", "WA_SECRET_STATE_UPDATE"},
+      optional = true,
     },
     {
       name = "spec_position",
