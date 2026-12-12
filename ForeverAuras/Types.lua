@@ -3021,6 +3021,9 @@ Private.role_types = {
   HEALER = INLINE_HEALER_ICON.." "..HEALER
 }
 
+Private.assigned_role_types = CopyTable(Private.role_types)
+Private.assigned_role_types.NONE = L["None"]
+
 ---@type table<string, string>
 Private.group_member_types = {
   LEADER = L["Leader"],

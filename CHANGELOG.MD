@@ -1,5 +1,18 @@
 # Changelog
 ## VERSIONS
+## 1.4.53
+- Fixed displays not loading on a Druid with no specialization when Feral Bear or Feral Cat was set to "never load"
+
+## 1.4.51
+- Entering and leaving combat is smoother when you use Aura (Modern) buff displays. Rows and grids of your own buff icons now read your buffs once, where each icon used to read them separately.
+- Opening and closing the options window no longer undoes that until the next reload.
+- "Aura(s) Missing" reminders in a centered Modern row do less work while they are showing.
+- Fixed a cooldown "ready" alert that could fire twice after a spell changed rank or was replaced by another spell.
+- Fixed old cooldown checks being left running after such a change.
+
+## 1.4.50
+- Auras set to load by raid size now load in Forever's new raids, including the 10 player Barrow Deeps.
+
 ## 1.4.49
 - Auras set to load in a 20 Man Raid now load inside Mount Hyjal
 

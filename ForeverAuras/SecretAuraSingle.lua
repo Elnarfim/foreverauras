@@ -698,6 +698,47 @@ local function StyleMissing(missing, region, data)
   Display.StyleMissingIcon(native, data, region.secretAuraGates)
 end
 
+-- The native button continues to own the icon and timer. Its unused stack
+-- label receives one constant string for any application, including 0, and
+-- the client clears it on removal. Anchor only a leaf clip to that label.
+-- No code reads the string, layout, aura identity or application count.
+function Display.SharedGridButton(button, row, owner)
+  local data, region = owner.data, owner.region
+  local width, height = Display.Dimensions(data)
+  local size, fill, margin = Display.GateFill(width, height)
+  local fmt = assert(Display.GateFormatter(0, nil, fill))
+  local strata, level = region:GetFrameStrata(), region:GetFrameLevel()
+  owner.strata, owner.level = strata, level
+  button:SetFrameStrata(strata)
+  button:SetFrameLevel(level + 2)
+  button:SetSize(width, height)
+  button:SetPoint("TOPLEFT", region, "TOPLEFT")
+  -- Skip the ordinary overhanging framebuffer eraser. It would wipe the
+  -- neighbour in a grid whose cells overlap by a pixel.
+  local live = Display.BuildNativeButton(row.container, button, false, nil, true)
+  Display.StyleNative(live, data, region)
+  local text = button:CreateFontString(nil, "BACKGROUND")
+  assert(text:SetFont(STANDARD_TEXT_FONT, size, ""), "grid font unavailable")
+  text:SetWordWrap(false)
+  text:SetWidth(0)
+  Display.PlaceGateText(text, button, margin)
+  text:SetTextColor(0, 0, 0, 0)
+  text:SetAlpha(0)
+  text:Show()
+  -- StyleNative clears bindings. This must be the last count write.
+  button:SetApplicationCount(text, {formatter=fmt})
+  local clip = CreateFrame("Frame", nil, row.viewport, "DisableUntrustedLayoutScriptsTemplate")
+  clip:EnableMouse(false)
+  Display.ClipChildren(clip)
+  clip:SetFrameStrata(strata)
+  clip:SetFrameLevel(level + 1)
+  clip:SetSize(width + 2 * margin + 4, height + 2 * margin + 4)
+  local missing = {native=Display.CreateSampleNative(clip)}
+  StyleMissing(missing, region, data)
+  -- Only the window moves. Its art stays at the member's own control point.
+  clip:SetPoint("LEFT", text, "RIGHT")
+end
+
 local function Warn(data, message)
   Private.AuraWarnings.UpdateWarning(data.uid, "blizzard_aura_single", message and "warning" or nil, message)
 end
@@ -1339,9 +1380,15 @@ local function EnsureMissing(single, region, data, trigger, instance)
     local clipMargin = mainList and mainList.fallbackClipMargin or (px and math.ceil(margin * px) / px or margin)
     local clipCorner, clipOffset = "BOTTOMLEFT", 0
     local flow = region.blizzardAuraDisplay.flow
-    if mainList and not perUnit and data.regionType == "icon" and trigger.unit == "player" and Display.UsesSpellList(trigger)
-      and Display.ShowOn(trigger) == "showOnMissing" and flow and flow.growth == Display.GROWTH.RIGHT
-      and anchor == flow.start and not Display.FlowFrameMode(data) and not Display.FlowGrid(Display.FlowGroup(data)) then
+    if mainList and not perUnit and data.regionType == "icon" and trigger.unit == "player" and flow
+      and Display.ShowOn(trigger) == "showOnMissing" and anchor == flow.start
+      and ((flow.growth == Display.GROWTH.RIGHT and Display.UsesSpellList(trigger))
+        or (flow.growth == Display.GROWTH.CENTER_HORIZONTAL and trigger.debuffType == "HELPFUL"
+          and Display.UsesRankSpellIDs(trigger) and not Display.UsesSpellList(trigger)
+          and not Display.FlowGroupOwned(Display.FlowGroup(data))))
+      and not Display.FlowFrameMode(data) and not Display.FlowGrid(Display.FlowGroup(data)) then
+      -- A centered horizontal row also grows to the right. Its separate
+      -- shadow still measures half a step and places the first member.
       -- The right edge of a right-growing row's presence list is fixed to
       -- the member start. Its width still places the following icon. Its
       -- height can close this clip independently when the same aura matches.

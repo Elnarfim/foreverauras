@@ -344,6 +344,8 @@ function SlashCmdList.WeakAuras(input)
     else
       print("Usage: /fa cdmsetup")
     end
+  elseif msg == "modernlog" then
+    Private.BlizzardAuraDisplay.ModernLog(args[1])
   elseif msg == "modern" then
     -- ForeverAuras: "/fa modern <aura id>" prints an Aura (Modern) display's
     -- state (its spell list, Missing clip and sample) for bug reports.
@@ -2017,7 +2019,8 @@ end
 local function GetInstanceTypeAndSize()
   local size, difficulty
   local inInstance, Type = IsInInstance()
-  local _, instanceType, difficultyIndex, _, _, _, _, instanceId = GetInstanceInfo()
+  -- ForeverAuras (1.4.50): the instance's player limit is read too, for the fallback below.
+  local _, instanceType, difficultyIndex, _, maxPlayers, _, _, instanceId = GetInstanceInfo()
   if inInstance or instanceType ~= "none" then
     size = Type
     -- WORKAROUND Tol'Viron arena returning a difficulty index of 1
@@ -2028,6 +2031,22 @@ local function GetInstanceTypeAndSize()
     if difficultyInfo then
       size, difficulty = difficultyInfo.size, difficultyInfo.difficulty
     else
+      -- ForeverAuras (1.4.50): Forever adds raid difficulties this table does not list (242 in Mount
+      -- Hyjal, another in the 10 player Barrow Deeps). Without an entry the size stayed the plain
+      -- "raid", which no Instance Size Type box matches, so displays set to load in a raid of that
+      -- size did not load. An unlisted raid difficulty now takes its size from the player limit.
+      -- Listed difficulties are untouched, and the difficulty (normal, heroic) stays unknown.
+      if Type == "raid" and type(maxPlayers) == "number" and not (issecretvalue and issecretvalue(maxPlayers)) then
+        if maxPlayers == 10 then
+          size = "ten"
+        elseif maxPlayers == 20 then
+          size = "twenty"
+        elseif maxPlayers == 25 then
+          size = "twentyfive"
+        elseif maxPlayers == 40 then
+          size = "fortyman"
+        end
+      end
       do
         if size == "arena" then
           if C_PvP.IsRatedArena() and not IsArenaSkirmish() then
@@ -2413,6 +2432,7 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
 
   local changed = 0;
   local shouldBeLoaded, couldBeLoaded;
+  local assignedRole
   local parentsToCheck = {}
   wipe(toLoad);
   wipe(toUnload);
@@ -2453,10 +2473,15 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
       -- ForeverAuras: /fa loadmem measures each display's conditions.
       local rowStart, rowMem
       if Private.loadAllocation then rowStart, rowMem = debugprofilestop(), collectgarbage("count") end
-      shouldBeLoaded = not sessionExcluded[id] and loadFunc and loadFunc("ScanForLoads_Auras", inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
+      if assignedRole == nil and data.load and data.load.use_assignedRole ~= nil then
+        local ok, value = pcall(UnitGroupRolesAssigned, "player")
+        -- NONE is an actual game result. Keep an unavailable role distinct.
+        assignedRole = ok and not issecretvalue(value) and value or false
+      end
+      shouldBeLoaded = not sessionExcluded[id] and loadFunc and loadFunc("ScanForLoads_Auras", inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, assignedRole, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
       -- The options check only distinguishes inactive displays. An eligible display
       -- already has its load state decided, even when it is waiting for its batch.
-      couldBeLoaded = not shouldBeLoaded and loadOpt and loadOpt("ScanForLoads_Auras",   inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
+      couldBeLoaded = not shouldBeLoaded and loadOpt and loadOpt("ScanForLoads_Auras",   inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, assignedRole, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
       if Private.loadAllocation then
         -- Measured before the row's own table is made (rc.42 review).
         local rowMs, rowKB = debugprofilestop() - rowStart, collectgarbage("count") - rowMem
@@ -2711,6 +2736,7 @@ do
   loadFrame:RegisterEvent("TRAIT_CONFIG_UPDATED")
   -- Forever 1.60: switching between the Primary and Secondary talent builds.
   pcall(loadFrame.RegisterEvent, loadFrame, "ACTIVE_COMBAT_CONFIG_CHANGED")
+  pcall(loadFrame.RegisterEvent, loadFrame, "ACTIVE_TALENT_GROUP_CHANGED")
   pcall(loadFrame.RegisterEvent, loadFrame, "PLAYER_SPECIALIZATION_CHANGED")
 end
 

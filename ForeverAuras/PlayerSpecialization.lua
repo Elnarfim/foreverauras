@@ -41,12 +41,23 @@ local specializations = {
 Private.forever_spec_types = {}
 Private.forever_specs_sorted = {}
 local byKey = {}
-for _, entry in ipairs(specializations) do
+local choicesByClass = {}
+local FERAL, BEAR, CAT = "DRUID_FERAL_COMBAT", "DRUID_FERAL_BEAR", "DRUID_FERAL_CAT"
+local function AddChoice(entry)
   local key, class, name, icon = entry[1], entry[2], entry[3], entry[4]
   byKey[key] = entry
   local className = LOCALIZED_CLASS_NAMES_MALE and LOCALIZED_CLASS_NAMES_MALE[class] or class
   Private.forever_spec_types[key] = "|TInterface\\Icons\\" .. icon .. ":0|t " .. className .. " - " .. name
   Private.forever_specs_sorted[#Private.forever_specs_sorted + 1] = key
+  choicesByClass[class] = choicesByClass[class] or {}
+  table.insert(choicesByClass[class], entry)
+end
+for _, entry in ipairs(specializations) do
+  AddChoice(entry)
+  if entry[1] == FERAL then
+    AddChoice({BEAR, "DRUID", "Feral Bear", "ability_racial_bearform"})
+    AddChoice({CAT, "DRUID", "Feral Cat", "ability_druid_catform"})
+  end
 end
 
 local function KnownByPlayer(spellID)
@@ -178,7 +189,8 @@ end
 
 local specEvents = CreateFrame("Frame")
 for _, event in ipairs({"SPELLS_CHANGED", "PLAYER_TALENT_UPDATE", "CHARACTER_POINTS_CHANGED", "PLAYER_ENTERING_WORLD",
-  "TRAIT_CONFIG_UPDATED", "ACTIVE_COMBAT_CONFIG_CHANGED", "PLAYER_SPECIALIZATION_CHANGED", "PLAYER_REGEN_ENABLED"}) do
+  "TRAIT_CONFIG_UPDATED", "TRAIT_CONFIG_CREATED", "ACTIVE_TALENT_GROUP_CHANGED", "PLAYER_LOGIN",
+  "ACTIVE_COMBAT_CONFIG_CHANGED", "PLAYER_SPECIALIZATION_CHANGED", "PLAYER_REGEN_ENABLED"}) do
   pcall(specEvents.RegisterEvent, specEvents, event)
 end
 specEvents:SetScript("OnEvent", function(_, event, unit)
@@ -226,6 +238,23 @@ function Private.ExecEnv.ForeverSpecialization()
   return specCache.value
 end
 
+local feralBuild
+-- The active trait scan has already resolved the rank. An unavailable node
+-- leaves the build unknown. Zero purchased points is a positive Cat result.
+function Private.UpdateFeralBuild(hasThickHide)
+  local build
+  if hasThickHide ~= nil then build = hasThickHide and BEAR or CAT end
+  if feralBuild ~= build then
+    feralBuild = build
+    specCache.valid = false
+    Private.ScanForLoads(nil, "FA_FERAL_BUILD_UPDATE")
+  end
+end
+
+function WeakAuras.GetPlayerFeralBuild()
+  if Private.ExecEnv.ForeverSpecialization() == FERAL then return feralBuild end
+end
+
 -- These selections belong to the aura test only. Real talent detection and
 -- spellbook queries keep working if the character learns something mid-test.
 local testSpec
@@ -237,8 +266,9 @@ local function ApplySpecTest(key, knowAll, manual)
   local refreshKnowledge = env.testSpecSpells or knowAll or manual
   local spells, talents
   if knowAll then
-    spells, talents = Private.GetSpecTestKnowledge(key)
+    spells, talents = Private.GetSpecTestKnowledge((key == BEAR or key == CAT) and FERAL or key)
     if not spells or not talents then return false end
+    if key == CAT then spells[16929], talents[129602] = nil, nil end
     if manual then
       for id in pairs(manual) do spells[id] = true end
     end
@@ -289,7 +319,7 @@ function Private.SetTestSpecialization(name)
   end
 
   local _, class = UnitClass("player")
-  local trees = Readable(class) and treesByClass[class]
+  local trees = Readable(class) and choicesByClass[class]
   if not trees then
     print("Could not read your class. Try /fa spec again in a moment.")
     return
@@ -397,17 +427,34 @@ function Private.PrintSpecialization()
   if manualSpells then print("Individual spell IDs are also being tested. Use /fa know to list them.") end
 end
 
+local function CurrentLoadTree()
+  if testSpec == BEAR or testSpec == CAT then return FERAL, testSpec end
+  local tree = testSpec or Private.ExecEnv.ForeverSpecialization()
+  if tree == FERAL then
+    if testSpec then
+      if Private.ExecEnv.testSpecTalents then return FERAL, BEAR end
+      return FERAL, WeakAuras.GetPlayerFeralBuild()
+    end
+    return FERAL, feralBuild
+  end
+  return tree
+end
+
 function Private.ExecEnv.IsForeverSpecialization(key)
-  local entry = byKey[key]
-  if not entry then return false end
-  return (testSpec or Private.ExecEnv.ForeverSpecialization()) == key
+  if not byKey[key] then return false end
+  local tree, build = CurrentLoadTree()
+  return tree == key or build == key
 end
 
 -- Multi selection: green (true) trees load the aura, red (false) trees keep
 -- it from loading. With only red trees, every other tree loads.
 function Private.ExecEnv.ForeverSpecLoad(positive, negative)
-  local current = testSpec or Private.ExecEnv.ForeverSpecialization()
-  if current and negative[current] then return false end
-  if next(positive) then return current ~= nil and positive[current] == true end
+  local current, build = CurrentLoadTree()
+  if negative[current] or negative[build] then return false end
+  -- ForeverAuras (1.4.53): only a Feral Druid whose build cannot be read is
+  -- held back. A character with no tree yet is not Feral, so a red Bear or
+  -- Cat no longer keeps its displays from loading (1.4.52 unloaded them).
+  if not build and current == FERAL and (negative[BEAR] or negative[CAT]) then return false end
+  if next(positive) then return positive[current] == true or positive[build] == true end
   return next(negative) ~= nil
 end

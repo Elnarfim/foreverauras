@@ -1733,6 +1733,7 @@ function Display.EditorRetention(on)
   if on and Display.CancelHeldCentrePass then Display.CancelHeldCentrePass() end
   if on then editorRetaining = true; RetainLiveInstances(); return end
   editorRetaining = false
+  if Display.SharedRowResumeEditor then Display.SharedRowResumeEditor() end
   reconcileLooks = 0
   local generation = retentionGeneration
   C_Timer.After(0, function()
@@ -1854,11 +1855,11 @@ local function QuietInstance(region, instance)
       glow:Hide()
     end
   end
-  -- The Missing parts are switched off by RefreshSingle (the caller), which
-  -- gives up on a locked one; it is retried from here as well.
+  -- RefreshSingle checks the Missing list, clip and active followers as it
+  -- uses them. Keep the original lock checks here for inactive followers.
   local missing = instance.single and instance.single.missing
-  if missing and missing.active and (Locked(missing.container) or Locked(missing.clip)
-    or (missing.presence and Locked(missing.presence)) or (missing.flowShadow and Locked(missing.flowShadow))) then
+  if missing and missing.active and ((missing.presence and not missing.presenceActive and Locked(missing.presence))
+    or (missing.flowShadow and not missing.flowShadowActive and Locked(missing.flowShadow))) then
     locked = true
   end
   if locked then lockedHide[region] = true end
@@ -1873,8 +1874,14 @@ local function QuietHidden(region, instance)
   local owed = lockedHide[region]
   lockedHide[region] = true
   local quiet = QuietInstance(region, instance)
-  Display.RefreshSingle(instance, nil, false)
-  if quiet and not owed then lockedHide[region] = nil end
+  -- A first lock check can fail transiently. Keep the second opportunity
+  -- to quiet the list now, and keep the existing restriction-end retry.
+  local singleReady = Display.RefreshSingle(instance, nil, false)
+  if singleReady == false then
+    Display.RefreshSingle(instance, nil, false)
+  elseif quiet and not owed then
+    lockedHide[region] = nil
+  end
 end
 
 -- The same switch-off as at release time, for a display still hidden when restrictions end;
@@ -2380,7 +2387,9 @@ function Display.RestoreGroupOptionsPreview(region, data)
     return
   end
   local trigger = Display.GetSavedTrigger(data)
-  if not trigger or not Display.GroupMatchMode(data, trigger) or Display.Validate(data) then return end
+  -- Parked player rows have no individual live container to draw their samples.
+  local parked = Display.SharedRowParked and Display.SharedRowParked(region, data)
+  if not trigger or not (parked or Display.GroupMatchMode(data, trigger)) or Display.Validate(data) then return end
   -- A released or not-yet-built group icon can still preview its settings.
   -- Keep the live containers parked and remember only the hooks installed here.
   region.faSelectedGroupPreview = region.faSelectedGroupPreview or {
@@ -6799,7 +6808,7 @@ end
 -- builds made so far (fresh ones by reason, retired frames), the queues and
 -- ledgers, and the same counts recorded at the last transitions (combat
 -- start and end, death, resurrection), so growth across a series of fights
--- shows as rising numbers between entries. Recorded only at those events.
+-- shows as rising numbers between entries. Enable history with /fa modernlog start.
 Display.summaryCounts = {freshBuilds = {}}
 local function CountKeys(t) local n = 0 for _ in pairs(t or {}) do n = n + 1 end return n end
 
@@ -6905,13 +6914,28 @@ local function RecordSummary(label)
 end
 local summaryEvents = CreateFrame("Frame")
 Private.frames["Modern Summary Events"] = summaryEvents
-summaryEvents:RegisterEvent("PLAYER_REGEN_DISABLED")
-summaryEvents:RegisterEvent("PLAYER_REGEN_ENABLED")
-summaryEvents:RegisterEvent("PLAYER_DEAD")
-summaryEvents:RegisterEvent("PLAYER_ALIVE")
-summaryEvents:RegisterEvent("PLAYER_UNGHOST")
+local recordingSummary = false
 local summaryLabels = {PLAYER_REGEN_DISABLED = "+combat", PLAYER_REGEN_ENABLED = "-combat", PLAYER_DEAD = "dead", PLAYER_ALIVE = "alive", PLAYER_UNGHOST = "unghost"}
 summaryEvents:SetScript("OnEvent", function(_, event) RecordSummary(summaryLabels[event] or event) end)
+-- The census walks every active instance and every tracked native host.
+-- Keep this diagnostic off the gameplay path unless explicitly requested.
+function Display.ModernLog(command)
+  if command == "start" then
+    if not recordingSummary then
+      for event in pairs(summaryLabels) do summaryEvents:RegisterEvent(event) end
+      wipe(summaryLog)
+      recordingSummary = true
+    end
+    WeakAuras.prettyPrint("Recording Modern transitions. Use /fa modernlog stop to finish.")
+  elseif command == "stop" then
+    summaryEvents:UnregisterAllEvents()
+    recordingSummary = false
+    WeakAuras.prettyPrint("Modern transition recording is off. Use /fa modern to see the results.")
+  else
+    WeakAuras.prettyPrint("Use /fa modernlog start or /fa modernlog stop.")
+  end
+end
+
 function Display.PrintSummary()
   local now = SummaryCounts()
   local parts = {}
@@ -6922,7 +6946,8 @@ function Display.PrintSummary()
   for why, n in pairs(Display.summaryCounts.freshBuilds) do reasons[#reasons + 1] = why .. " x" .. n end
   table.sort(reasons)
   if #reasons > 0 then print("  containers made new, by reason: " .. table.concat(reasons, "; ")) end
-  if #summaryLog == 0 then print("  no transition recorded yet (combat start/end, death, resurrection)") return end
+  if not recordingSummary then print("  Transition history is off. Use /fa modernlog start to record a new run.") end
+  if #summaryLog == 0 then return end
   print(("  the last %d transitions (each line: what changed since the line before it; a number only when it changed):"):format(#summaryLog))
   local previous
   for _, entry in ipairs(summaryLog) do
