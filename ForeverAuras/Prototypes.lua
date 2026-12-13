@@ -1217,8 +1217,8 @@ function Private.ExecEnv.CheckRaidFlags(flags, flagToCheck)
   end
 end
 
--- Only the load check sets includePet, so both spellbooks share this one base
--- and override lookup. Single-spellbook callers use pet to select their book.
+-- The two-book checks resolve the base and override once. Single-book
+-- callers use pet to select their book.
 local function IsSpellKnownOrOverridesAndBaseIsKnown(spell, pet, includePet)
   if spell == 0 then return false end
   if IsSpellKnown(spell, pet) then
@@ -1365,10 +1365,10 @@ function WeakAuras.IsSpellKnownIncludingPet(spell)
   if (not tonumber(spell)) then
     spell = select(7, Private.ExecEnv.GetSpellInfo(spell));
   end
-  if (not spell) then
+  if not spell or spell == 0 or spell >= 2^31 then
     return false;
   end
-  return WeakAuras.IsSpellKnown(spell, false) or WeakAuras.IsSpellKnown(spell, true)
+  return IsPlayerSpell(spell) or IsSpellKnownOrOverridesAndBaseIsKnown(spell, false, true)
 end
 
 do
@@ -1748,7 +1748,11 @@ Private.load_prototype = {
           if state == true then positive[#positive + 1] = ("[%q] = true"):format(key)
           elseif state == false then negative[#negative + 1] = ("[%q] = true"):format(key) end
         end
-        return ("Private.ExecEnv.ForeverSpecLoad({%s}, {%s})"):format(table.concat(positive, ", "), table.concat(negative, ", "))
+        -- The compiler caches identical predicates. Build their fixed selections once.
+        table.sort(positive)
+        table.sort(negative)
+        local setup = ("local positiveTrees, negativeTrees = {%s}, {%s}"):format(table.concat(positive, ", "), table.concat(negative, ", "))
+        return "Private.ExecEnv.ForeverSpecLoad(positiveTrees, negativeTrees)", setup
       end,
       desc = "Your specialization is the talent tree with 21 or more points; with several, the one with the most points. Click a tree once to load for it (green), twice to never load for it (red). With only red trees, every other tree loads. Feral Combat includes both builds. Feral Bear has Thick Hide. Feral Cat has no points in Thick Hide.",
     },
@@ -7308,35 +7312,19 @@ local rangeState = inRange and "inRange" or (checksRange and "outOfRange") or "n
   ["Stance/Form/Aura"] = {
     type = "unit",
     events = {
-      ["events"] = {
-        "UPDATE_SHAPESHIFT_FORM",
-        "UPDATE_SHAPESHIFT_COOLDOWN"
-      },
-      -- ForeverAuras (1.4.55-dev.1): the power type stands in for a form the
-      -- client fails to report, so its change re-evaluates the trigger too
-      -- (leaving a form normally can report "no form" before the bar turns to mana).
-      ["unit_events"] = {
-        ["player"] = {"UNIT_DISPLAYPOWER"}
-      }
+      events = {"UPDATE_SHAPESHIFT_FORM", "UPDATE_SHAPESHIFT_COOLDOWN"}
     },
     -- ForeverAuras (1.4.54-dev.1): FA_TEST_FORM is sent by /fa form.
-    internal_events = { "WA_DELAYED_PLAYER_ENTERING_WORLD", "FA_TEST_FORM" },
+    internal_events = { "WA_DELAYED_PLAYER_ENTERING_WORLD", "FA_TEST_FORM", "FA_FORM_POWER" },
     force_events = "WA_DELAYED_PLAYER_ENTERING_WORLD",
     name = L["Stance/Form/Aura"],
     init = function(trigger)
       local inverse = trigger.use_inverse;
       local ret = {[[
-        local form = GetShapeshiftForm()
-        -- Moonkin Form reports 31 to 35 depending on race; Dire Bear Form (8) counts as Bear Form.
-        local formID = GetShapeshiftFormID and GetShapeshiftFormID() or nil
-        if formID and formID >= 31 and formID <= 35 then formID = 31 end
-        if formID == 8 then formID = 5 end
-        -- No form (humanoid) is 0, matching the Humanoid choice.
-        formID = formID or 0
-        -- ForeverAuras (1.4.55-dev.1): a power-shifted Druid reads as "no form"; the power type stands in (Types.lua).
-        form, formID = Private.ExecEnv.FormFromPower(form, formID)
-        -- ForeverAuras (1.4.54-dev.1): /fa form replaces both while a test runs.
-        form, formID = Private.ExecEnv.TestForm(form, formID)
+        local id
+        if GetShapeshiftFormID then id = GetShapeshiftFormID() end
+        local form, formID = Private.ExecEnv.TestForm(GetShapeshiftForm(), id)
+        if form == nil then return false end
         local active = false
       ]]}
       -- A form chosen by ID works on every character; the bar position is kept for older auras.
@@ -7428,12 +7416,25 @@ local rangeState = inRange and "inRange" or (checksRange and "outOfRange") or "n
         enable = function(trigger) return type(trigger.use_form) == "boolean" or type(trigger.use_formID) == "boolean" end
       },
     },
-    nameFunc = function(trigger)
+    -- Only the two native metadata callbacks in one activation share this
+    -- sample. Every trigger predicate and every later activation reads afresh.
+    activationNameSampleFunc = function(trigger, nameFunc)
+      local form = GetShapeshiftForm()
+      local name, icon, override = Private.GetFormDisplayOverride(form)
+      if not override then name = nameFunc(trigger, true, form) end
+      return name, form, icon, override
+    end,
+    nameFunc = function(trigger, sampled, form)
+      if not sampled then
+        form = GetShapeshiftForm()
+        local displayName, _, hasDisplay = Private.GetFormDisplayOverride(form)
+        if hasDisplay then return displayName end
+      end
       local _, class = UnitClass("player");
       local name
       if(class == trigger.class) then
-        local form = GetShapeshiftForm();
-        if form > 0 then
+        if issecretvalue and issecretvalue(form) then return end
+        if form and form > 0 then
           local _, name = GetShapeshiftFormInfo(form);
         else
           name = "Humanoid";
@@ -7441,14 +7442,19 @@ local rangeState = inRange and "inRange" or (checksRange and "outOfRange") or "n
         return name;
       else
         local types = WeakAuras[class:lower().."_form_types"];
-        if(types) then
-          return types[GetShapeshiftForm()];
+        if types and not (issecretvalue and issecretvalue(form)) then
+          return types[form];
         end
       end
     end,
-    iconFunc = function(trigger)
+    iconFunc = function(trigger, sampled, form)
+      if not sampled then
+        form = GetShapeshiftForm()
+        local _, displayIcon, hasDisplay = Private.GetFormDisplayOverride(form)
+        if hasDisplay then return displayIcon end
+      end
       local icon = "136116"
-      local form = GetShapeshiftForm()
+      if issecretvalue and issecretvalue(form) then return end
       if form and form > 0 then
         icon = GetShapeshiftFormInfo(form);
       end

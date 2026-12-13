@@ -648,6 +648,7 @@ function Display.StopGroupResultRoster(region)
   live[region] = nil
   region.faGroupRosterState = nil
   local ok = Park(region)
+  if region.faGroupRowWindow and not Display.SetGroupResultRowWindow(region, nil) then ok = false end
   region.faGroupResultRetireOwed = not ok or nil
   region.blizzardAuraDisplay.groupResultOwned = nil
   Subscriptions()

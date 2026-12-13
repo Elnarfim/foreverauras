@@ -1445,10 +1445,12 @@ local function EnsureMissing(single, region, data, trigger, instance)
     local clipMargin = mainList and mainList.fallbackClipMargin or (px and math.ceil(margin * px) / px or margin)
     local clipCorner, clipOffset = "BOTTOMLEFT", 0
     local flow = region.blizzardAuraDisplay.flow
-    if mainList and not perUnit and data.regionType == "icon" and trigger.unit == "player" and flow
+    if mainList and not perUnit and data.regionType == "icon" and flow
       and Display.ShowOn(trigger) == "showOnMissing" and anchor == flow.start
-      and ((flow.growth == Display.GROWTH.RIGHT and Display.UsesSpellList(trigger))
-        or (flow.growth == Display.GROWTH.CENTER_HORIZONTAL and trigger.debuffType == "HELPFUL"
+      and ((flow.growth == Display.GROWTH.RIGHT and trigger.unit == "player" and Display.UsesSpellList(trigger))
+        or (flow.growth == Display.GROWTH.CENTER_HORIZONTAL
+          and (trigger.unit == "player" and trigger.debuffType == "HELPFUL"
+            or trigger.unit == "target" and trigger.debuffType == "HARMFUL")
           and Display.UsesRankSpellIDs(trigger) and not Display.UsesSpellList(trigger)
           and not Display.FlowGroupOwned(Display.FlowGroup(data))))
       and not Display.FlowFrameMode(data) and not Display.FlowGrid(Display.FlowGroup(data)) then

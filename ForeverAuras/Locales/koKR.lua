@@ -1606,7 +1606,6 @@ L["NOT CLOSED (the empty text is not the baseline)"] = "닫히지 않음 (빈 �
 L["NOT OPEN (the markup did not render)"] = "열리지 않음 (마크업을 렌더링하지 않음)"
 L["OK"] = "정상"
 L["OFF by %.2f px"] = "%.2f px 벗어남"
-L["cell %d/%d %s: text [%s, %s] (extent %s for a %d px markup); spans [%s, %s] [%s, %s]; next holder -> %s, expected P + extent/4 = %s -> %s"] = "셀 %d/%d %s: 텍스트 [%s, %s] (%d px 마크업의 범위 %s); 스팬 [%s, %s] [%s, %s]; 다음 홀더 -> %s, 예상값 P + 크기/4 = %s -> %s"
 L["cell check done: %d of %d states OK."] = "셀 검사 완료: %d/%d 상태 정상."
 L["cell check: one text cell (markup %d px, L = %d px, q = 4: two spans) and its follower; %d states, each set in one frame and read in the next; the verdict compares the follower with P + extent/4 within %.2f px."] = "셀 검사: 텍스트 셀 하나(마크업 %d px, L = %d px, q = 4: 스팬 2개)와 후속 셀; %d개 상태를 한 프레임에서 설정하고 다음 프레임에서 읽으며, 후속 셀과 예상값 P + 크기/4의 오차가 %.2f px 이내인지 판정합니다."
 L["cell %d/%d %s: holder near edge P = %s; empty text [%s, %s] -> baseline b = %s"] = "셀 %d/%d %s: 홀더 인접 가장자리 P = %s; 빈 텍스트 [%s, %s] -> 기준선 b = %s"
@@ -1755,7 +1754,6 @@ L["CROWD_CONTROL"] = "CROWD_CONTROL"
 L["Can Apply Aura"] = "시전 가능 오라"
 L["Can apply / dispel"] = "시전 / 해제 가능"
 L["Cancelable"] = "취소 가능"
-L["Cannot load Blizzard_AuraContainer: %s"] = "Blizzard_AuraContainer를 불러올 수 없습니다: %s"
 L["Cannot load Blizzard_AuraContainer: %s"] = "게임의 오라 디스플레이가 (%s)|1을;를; 불러올 수 없습니다."
 L["Cast by a Player"] = "플레이어가 시전"
 L["Choose Action Button Glow, Pixel Glow, Autocast Shine or Proc Glow."] = "스킬 버튼 반짝임, 픽셀 모양 반짝임, 자동시전 반짝임 또는 스킬 발동 반짝임 중 선택하세요."
@@ -1905,13 +1903,6 @@ L["Hitch capture armed for the next reload: frames slower than %dms are reported
 L["Entered the world; hitch capture continues for %d s."] = "월드에 접속했습니다. 랙 감지가 %d초 동안 계속됩니다."
 L["/wa phitch login [ms] [seconds] - Run the hitch capture through the next reload and login, then print the load time and profile"] = "/wa phitch login [ms] [초] - 다음 UI 재시작 및 로그인 과정에서 랙 감지를 실행한 뒤 로딩 시간과 프로필을 출력합니다."
 
-
-
--- ForeverAuras: an entry written as L["Text"] = true (AceLocale style) would
--- hand the boolean to the UI, which this client's SetText refuses; use the key.
-for key, value in pairs(WeakAuras.L) do
-  if value == true then WeakAuras.L[key] = key end
-end
 L["The IDs you entered are tracked, and spells with the same name. To track another rank, add its ID under Exact Spell ID(s)."] = "입력한 ID와 같은 이름을 가진 주문들이 추적됩니다. 다른 등급을 추적하려면 ID를 정확한 주문 ID 아래에 추가하세요."
 L["Enter an Aura Name or Spell ID. A Spell ID will match any spells with the same name."] = "주문 이름이나 ID를 입력하세요. ID로 같은 이름을 가진 모든 주문을 가져옵니다."
 L["Enter a Spell ID. Only auras with exactly this ID match; other ranks and spells with the same name do not."] = "주문 ID와 정확히 일치하는 것만 가져옵니다. 다른 레벨의 주문도 원하면 따로 추가할 수 있습니다."

@@ -40,11 +40,13 @@ do
     end
     local entry = infoCache[spell]
     if entry == nil then
-      entry = {GetSpellInfoRaw(spell)}
-      entry.n = 8
+      local name, rank, icon, castTime, minRange, maxRange, id, originalIcon = GetSpellInfoRaw(spell)
       -- A miss is not cached: spell data loads lazily on this client, and a
       -- spell asked for before its data arrived answered nil once, not for good.
-      if entry[1] ~= nil then infoCache[spell] = entry end
+      if name ~= nil then
+        infoCache[spell] = {name, rank, icon, castTime, minRange, maxRange, id, originalIcon}
+      end
+      return name, rank, icon, castTime, minRange, maxRange, id, originalIcon
     end
     return entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7], entry[8]
   end

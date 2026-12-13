@@ -673,11 +673,31 @@ function Private.ActivateEvent(id, triggernum, data, state, errorHandler)
     end
   end
 
-  if data.nameFunc then
-    callFunctionForActivateEvent(data.nameFunc, data.trigger, state, "name", errorHandler or Private.GetErrorHandlerId(id, L["Name Function"]))
-  end
-  if data.iconFunc then
-    callFunctionForActivateEvent(data.iconFunc, data.trigger, state, "icon", errorHandler or Private.GetErrorHandlerId(id, L["Icon Function"]))
+  if data.activationNameSampleFunc and data.nameFunc and data.iconFunc
+      and data.nameFunc == data.prototype.nameFunc and data.iconFunc == data.prototype.iconFunc then
+    local nameError = errorHandler or Private.GetErrorHandlerId(id, L["Name Function"])
+    local ok, name, form, icon, override = xpcall(data.activationNameSampleFunc, nameError, data.trigger, data.nameFunc)
+    if ok and (hasanysecretvalues(state.name, name) or state.name ~= name) then
+      state.name, state.changed = name, true
+    end
+    -- A failed name lookup can invoke the user's error handler. The icon
+    -- must perform its own lookup after that handler, as before.
+    local iconError = errorHandler or Private.GetErrorHandlerId(id, L["Icon Function"])
+    if not ok then
+      ok, icon = xpcall(data.iconFunc, iconError, data.trigger)
+    elseif not override then
+      ok, icon = xpcall(data.iconFunc, iconError, data.trigger, true, form)
+    end
+    if ok and (hasanysecretvalues(state.icon, icon) or state.icon ~= icon) then
+      state.icon, state.changed = icon, true
+    end
+  else
+    if data.nameFunc then
+      callFunctionForActivateEvent(data.nameFunc, data.trigger, state, "name", errorHandler or Private.GetErrorHandlerId(id, L["Name Function"]))
+    end
+    if data.iconFunc then
+      callFunctionForActivateEvent(data.iconFunc, data.trigger, state, "icon", errorHandler or Private.GetErrorHandlerId(id, L["Icon Function"]))
+    end
   end
   if data.textureFunc then
     callFunctionForActivateEvent(data.textureFunc, data.trigger, state, "texture", errorHandler or Private.GetErrorHandlerId(id, L["Texture Function"]))
@@ -963,6 +983,18 @@ function Private.ScanEvents(event, arg1, arg2, ...)
   Private.StartProfileSystem("generictrigger " .. system)
   Private.ScanEventsInternal(event_list, event, arg1, arg2, ...);
   Private.StopProfileSystem("generictrigger " .. system)
+end
+
+-- A primary resource update can arrive after the native stance events. Wake
+-- Form triggers only when the effective form or its bar position changed.
+if select(2, UnitClass("player")) == "DRUID" then
+  local powerFrame = CreateFrame("Frame")
+  powerFrame:RegisterUnitEvent("UNIT_DISPLAYPOWER", "player")
+  powerFrame:SetScript("OnEvent", function()
+    if loaded_events.FA_FORM_POWER and not WeakAuras.IsPaused() and Private.PlayerFormPowerChanged() then
+      Private.ScanEvents("FA_FORM_POWER")
+    end
+  end)
 end
 
 function WeakAuras.ScanEvents(event, arg1, arg2, ...)
@@ -2203,6 +2235,7 @@ function GenericTrigger.Add(data, region)
           overlayFuncs = overlayFuncs,
           overlayUnderlays = overlayUnderlays,
           nameFunc = nameFunc,
+          activationNameSampleFunc = prototype and prototype.activationNameSampleFunc,
           iconFunc = iconFunc,
           textureFunc = textureFunc,
           stacksFunc = stacksFunc,
@@ -6191,8 +6224,7 @@ do
     end
   elseif class == "DRUID" then
     function WeakAuras.CalculatedGcdDuration()
-      -- ForeverAuras (1.4.55-dev.1): a power-shifted cat reads as "no form" (Types.lua).
-      local _, id = Private.ExecEnv.FormFromPower(0, GetShapeshiftFormID() or 0)
+      local id = GetShapeshiftFormID()
       local haste = GetHaste()
       return id == 1 and 1 or max(0.75, 1.5 * 100 / (100+haste))
     end
