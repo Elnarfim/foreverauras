@@ -538,6 +538,10 @@ local function getDimension(regionData, dim)
   return regionData.dimensions[dim]
 end
 
+-- Internal format for a straight horizontal row: y is zero and every entry is shown.
+-- Public grow functions continue to return {x, y, shown} for each member.
+local horizontalOffsets = {}
+
 local growers = {
   LEFT = function(data)
     local stagger = -(data.stagger or 0)
@@ -674,7 +678,7 @@ local growers = {
     end
     local FirstIndex = centeredIndexerStart[data.centerType]
     local NextIndex = centeredIndexerNext[data.centerType]
-    return function(newPositions, activeRegions)
+    return function(newPositions, activeRegions, format)
       local frames = {}
       if anchorPerUnitFunc then
         anchorPerUnitFunc(frames, activeRegions)
@@ -696,7 +700,11 @@ local growers = {
         while i do
           local regionData = regionDatas[i]
           x = x + (regionData.dimensions.width) / 2
-          newPositions[frame][regionData] = { x, y, true }
+          if format == horizontalOffsets then
+            newPositions[frame][regionData] = x
+          else
+            newPositions[frame][regionData] = { x, y, true }
+          end
           x = x + (regionData.dimensions.width) / 2 + space
           y = y + stagger
           i = NextIndex(i, numVisible)
@@ -1014,6 +1022,7 @@ local growers = {
     end, growOn
   end
 }
+local stockHorizontalGrower = growers.HORIZONTAL
 WeakAuras.GrowFunctions = growers
 
 local function createGrowFunc(data)
@@ -1355,6 +1364,8 @@ local function modify(parent, region, data)
   end
 
   region.growFunc, region.growOn = createGrowFunc(data)
+  local flatGrow = data.grow == "HORIZONTAL" and growers.HORIZONTAL == stockHorizontalGrower
+    and (data.stagger or 0) == 0 and not data.useAnchorPerUnit and not data.animate and region.growFunc
   region.anchorPerUnit = data.useAnchorPerUnit and data.anchorPerUnit
 
   local animate = data.animate
@@ -1378,15 +1389,20 @@ local function modify(parent, region, data)
     end
   end
 
-  function region:DoPositionChildrenPerFrame(frame, positions, handledRegionData)
+  function region:DoPositionChildrenPerFrame(frame, positions, handledRegionData, format)
     for regionData, pos in pairs(positions) do
       if type(regionData) ~= "table" then
         break;
       end
       handledRegionData[regionData] = true
-      local x, y, show =  type(pos[1]) == "number" and pos[1] or 0,
-                          type(pos[2]) == "number" and pos[2] or 0,
-                          type(pos[3]) ~= "boolean" and true or pos[3]
+      local x, y, show
+      if format == horizontalOffsets then
+        x, y, show = pos, 0, true
+      else
+        x, y, show = type(pos[1]) == "number" and pos[1] or 0,
+                     type(pos[2]) == "number" and pos[2] or 0,
+                     type(pos[3]) ~= "boolean" and true or pos[3]
+      end
 
       local controlPoint = regionData.controlPoint
       controlPoint:ClearAnchorPoint()
@@ -1532,6 +1548,7 @@ local function modify(parent, region, data)
     end
   end
 
+  local stockPositionPerFrame = region.DoPositionChildrenPerFrame
   function region:DoPositionChildren()
     Private.StartProfileSystem("dynamicgroup")
     Private.StartProfileAura(data.id)
@@ -1542,7 +1559,13 @@ local function modify(parent, region, data)
     local handledRegionData = {}
 
     local newPositions = {}
-    self.growFunc(newPositions, self.sortedChildren)
+    local format
+    if self.growFunc == flatGrow and self.DoPositionChildrenPerFrame == stockPositionPerFrame then
+      format = horizontalOffsets
+      self.growFunc(newPositions, self.sortedChildren, format)
+    else
+      self.growFunc(newPositions, self.sortedChildren)
+    end
     if #newPositions > 0 then
       for index = 1, #newPositions do
         if type(newPositions[index]) == "table" then
@@ -1558,7 +1581,11 @@ local function modify(parent, region, data)
       region:DoPositionChildrenPerFrame("", newPositions, handledRegionData)
     else
       for frame, positions in pairs(newPositions) do
-        region:DoPositionChildrenPerFrame(frame, positions, handledRegionData)
+        if format then
+          region:DoPositionChildrenPerFrame(frame, positions, handledRegionData, format)
+        else
+          region:DoPositionChildrenPerFrame(frame, positions, handledRegionData)
+        end
       end
     end
 

@@ -19,12 +19,16 @@ local function Park(entry)
   entry.active, entry.parked = false, true
 end
 
+local function HideStage(stage)
+  stage:Hide()
+end
+
 local function Hide(region)
   local result = region.faGroupResult
   if not result then ClearDetails(region); return true end
   -- A permanently bounded stage owns every DISABLE-blend texture for its
   -- lifetime. No eraser is reparented onto the UI or another display.
-  local ok = not result.stage or pcall(result.stage.Hide, result.stage)
+  local ok = not result.stage or pcall(HideStage, result.stage)
   result.shown = false
   if not pcall(ClearDetails, region) then ok = false end
   for _,entry in pairs(result.entries) do
@@ -46,6 +50,67 @@ local function Layer(parent)
   local f = CreateFrame("Frame", nil, parent, "DisableUntrustedLayoutScriptsTemplate")
   f:EnableMouse(false)
   return f
+end
+
+-- A clipped ancestor can squeeze the private framebuffer when only part of its
+-- padded surface intersects the row. Apply that same rectangular cut as the
+-- last draw inside the framebuffer. The four bands fill the viewport outside
+-- the row's window and follow its actual anchors as the row moves or resizes.
+-- Nothing samples positions, roster assignments or native buttons here.
+local outerCorners = {"TOPLEFT", "BOTTOMLEFT", "BOTTOMRIGHT", "TOPRIGHT"}
+local innerCorners = {"BOTTOMLEFT", "BOTTOMRIGHT", "TOPRIGHT", "TOPLEFT"}
+local opposite = {"BOTTOMRIGHT", "TOPRIGHT", "TOPLEFT", "BOTTOMLEFT"}
+local function SetRowCrop(result, window)
+  if not window then
+    result.cropWindow = nil
+    if result.rowCrop then
+      result.rowCrop:Hide()
+      for _, band in ipairs(result.rowCropBands) do band:ClearAllPoints() end
+    end
+    return
+  end
+  if not result.rowCrop then
+    result.rowCropBands = {}
+    result.rowCrop = Layer(result.stage)
+  end
+  if result.cropWindow ~= window then
+    -- Any refused write must leave the old window ineligible for reuse.
+    result.cropWindow = nil
+    result.rowCrop:Hide()
+    result.rowCrop:SetAllPoints(result.stage)
+    for i = 1, 4 do
+      local band = result.rowCropBands[i]
+      if not band then
+        band = result.rowCrop:CreateTexture(nil, "OVERLAY")
+        result.rowCropBands[i] = band
+      end
+      band:SetColorTexture(0, 0, 0, 0)
+      band:SetBlendMode("DISABLE")
+      band:ClearAllPoints()
+      band:SetPoint(outerCorners[i], UIParent, outerCorners[i])
+      band:SetPoint(opposite[i], window, innerCorners[i])
+    end
+  end
+  -- The public detail labels draw above the swipe, itself above details.
+  result.rowCrop:SetFrameLevel(result.details:GetFrameLevel() + 5)
+  result.rowCrop:Show()
+  result.cropWindow = window
+end
+
+function Display.SetGroupResultRowWindow(region, window)
+  local result = region.faGroupResult
+  if region.faGroupRowWindow == window and (not window or not result or not result.rowCrop
+      or result.cropWindow == window) then return true end
+  if result and (result.ready or not window and result.rowCrop) and not pcall(SetRowCrop, result, window) then
+    result.ready, result.shown = false, false
+    -- A partially installed window can already own band anchors. Remember
+    -- it until retirement can clear them, including a failed first install.
+    region.faGroupRowWindow = region.faGroupRowWindow or window
+    Display.HideGroupResult(region)
+    return false
+  end
+  region.faGroupRowWindow = window
+  return true
 end
 
 local function Configure(region, data)
@@ -168,6 +233,7 @@ local function Configure(region, data)
       if issecretvalue(texture) or texture~=result.icon then result.needsPreferredIcon=true; break end
     end
   end
+  if region.faGroupRowWindow or result.rowCrop then SetRowCrop(result, region.faGroupRowWindow) end
   result.generation = result.generation + 1
   result.ready = true
 end

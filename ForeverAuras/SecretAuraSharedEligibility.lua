@@ -133,15 +133,21 @@ local function boundedText(element)
   return true
 end
 
-local function simpleAppearance(data, grid)
+local function simpleAppearance(data, grid, reference)
+  -- In a first-child row a common offset moves the origin once. Different
+  -- offsets still need the ordinary per-member anchors.
+  local x, y = tonumber(data.xOffset or 0), tonumber(data.yOffset or 0)
+  if reference then
+    if not finite(x) or not finite(y) or x ~= tonumber(reference.xOffset or 0)
+      or y ~= tonumber(reference.yOffset or 0) then return false end
+  elseif x ~= 0 or y ~= 0 then return false end
   local settings = data.blizzardAuraDisplay or {}
   if type(settings) ~= "table" or settings.glow or settings.unitGlow
     or (not settings.actionSounds and settings.soundMode and settings.soundMode ~= "none")
     or Display.AuraAnimation(data, "start") ~= "none" or Display.AuraAnimation(data, "main") ~= "none"
     or (data.alpha ~= nil and data.alpha ~= 1) or (data.frameStrata ~= nil and data.frameStrata ~= 1 and not (grid and data.frameStrata == 3))
     or data.frameLevel ~= nil or (data.scale ~= nil and data.scale ~= 1) or data.useTooltip
-    or (data.anchorFrameType and data.anchorFrameType ~= "SCREEN") or data.anchorFrameParent
-    or tonumber(data.xOffset or 0) ~= 0 or tonumber(data.yOffset or 0) ~= 0 then return false end
+    or (data.anchorFrameType and data.anchorFrameType ~= "SCREEN") or data.anchorFrameParent then return false end
   local elements = data.subRegions
   if elements == nil then return true end
   local count = denseLength(elements)
@@ -161,7 +167,7 @@ local function simpleAppearance(data, grid)
   return true
 end
 
-local function plainMember(data)
+local function plainMember(data, reference)
   if type(data) ~= "table" or data.regionType ~= "icon"
     or effects(data) or type(data.triggers) ~= "table" then return false end
   if (data.width ~= nil and not finite(data.width)) or (data.height ~= nil and not finite(data.height))
@@ -184,7 +190,7 @@ local function plainMember(data)
     or (trigger.nativeFilters and type(trigger.nativeFilters) ~= "table")
     or (trigger.includeDispelTypes and type(trigger.includeDispelTypes) ~= "table")
     or (trigger.excludeDispelTypes and type(trigger.excludeDispelTypes) ~= "table")
-    or Display.HasAdditionalFilters(trigger) or not simpleAppearance(data) then return false end
+    or Display.HasAdditionalFilters(trigger) or not simpleAppearance(data, nil, reference) then return false end
   local exact = numberIDs(Display.UsesSpellIDs(trigger), trigger.auraspellids)
   -- The authored selection must be numeric. Its expanded ranks can change
   -- after a name scan; the shared renderer listens for its completion.
@@ -215,12 +221,13 @@ function Display.SharedRowPlan(group)
     or group.anchorFrameParent or Display.FlowSortMode(group) ~= "none"
     or not group.blizzardFlowUseLimit or effects(group) then return end
   local growth = Display.FlowGrowthKey(group)
-  -- Old centered rows start at the first icon's top edge. Only plain
-  -- zero-gap icons with the same load rules can share that origin.
+  -- The first icon supplies TOP for a centered row or TOPRIGHT for
+  -- a leftward row. Both require zero gap and matching load rules.
   local legacy = not Display.FlowGroupOwned(group)
-  if legacy and (group.blizzardFlowOrigin ~= nil or growth ~= "CENTER_HORIZONTAL"
+  local left = legacy and growth == "LEFT"
+  if legacy and (group.blizzardFlowOrigin ~= nil or (growth ~= "CENTER_HORIZONTAL" and not left)
       or tonumber(group.blizzardFlowSpacing) ~= 0) then return end
-  if growth ~= "RIGHT" and growth ~= "CENTER_HORIZONTAL" then return end
+  if growth ~= "RIGHT" and growth ~= "CENTER_HORIZONTAL" and not left then return end
   local anchorID, target, externalFrameName
   if group.anchorFrameType and group.anchorFrameType ~= "SCREEN" then
     if group.anchorFrameType ~= "SELECTFRAME" or group.anchorFrameParent ~= false or not Private.AuraFrameTarget then return end
@@ -249,7 +256,8 @@ function Display.SharedRowPlan(group)
   for i, id in ipairs(group.controlledChildren) do
     if type(id) ~= "string" or indices[id] then return end
     local child = WeakAuras.GetData(id)
-    if not child or child.id ~= id or child.parent ~= group.id or not plainMember(child) then return end
+    if not child or child.id ~= id or child.parent ~= group.id
+      or not plainMember(child, left and (members[1] or child)) then return end
     if legacy and (child.flowOne or child.selfPoint ~= "CENTER" or child.anchorPoint ~= "CENTER") then return end
     if i == 1 then
       memberLoad = child.load
@@ -417,6 +425,7 @@ function Display.SharedGridPlan(group, targetSettingsOnly)
     if problem then return nil, problem, parentID end
   end
   local members, indices = {}, {}
+  local waitingFor
   for _, id in ipairs(group.controlledChildren) do
     local entry = Private.regions[id]
     local region = entry and entry.region
@@ -436,8 +445,22 @@ function Display.SharedGridPlan(group, targetSettingsOnly)
       if Private.loaded[id] ~= true then return nil, "member not loaded at check", id end
       if not region then return nil, "member region unavailable", id end
       return nil, "member not marked to show at check", id
+    elseif not waitingFor then
+      -- pAdd creates a clones table even for a non-cloning or deferred icon.
+      -- A registered cell with no current load may stay absent. An eligible
+      -- sibling still awaiting Add, its paced load or its first show can arrive.
+      local pendingLoad = Private.pacedLoads and Private.pacedLoads.queued[id]
+      local awaitingAdd = not region and Private.loaded[id] == nil and Private.clones and not Private.clones[id]
+        and not (Private.IsDeferredDisplay and Private.IsDeferredDisplay(id))
+      if Private.loaded[id] == true or pendingLoad or awaitingAdd then
+        local child = WeakAuras.GetData(id)
+        if gridCell(child) and not (awaitingAdd and Private.NeverLoadableHere and Private.NeverLoadableHere(child)) then
+          waitingFor = id
+        end
+      end
     end
   end
+  if waitingFor and #members <= 20 then return nil, "player grid member not ready", waitingFor end
   if #members < 2 or #members > 20 then return nil, "grid needs 2 to 20 members" end
   return {group=group, slots=true, target=target, members=members, indices=indices}
 end

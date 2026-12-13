@@ -1,5 +1,29 @@
 # Changelog
 ## VERSIONS
+## 1.4.60
+- Updated Korean translation (thanks to Elnarfim)
+- Updated French translation (thanks to Firnael)
+
+## 1.4.59
+- Reduced stutter when entering combat
+- Faster login: auras for other classes are no longer set up until you open the options
+- Rows of personal buff icons that grow to the left now use far less work and memory
+- Missing-debuff reminders on your target use less work
+- Opening the options for the first time does less work
+- Reduced memory use for group buff auras
+
+## 1.4.58
+- Reduced memory use when checking specialization load conditions
+- Reduced memory use when looking up spell information
+
+## 1.4.57
+- Fixed the target debuff tracker quietly going back to one reader per icon after a loading screen. It now returns to a single shared reader once the game's restrictions clear.
+- Fixed a Lua error when a target debuff icon unloaded in combat, which could leave the remaining icons half switched over.
+- Fixed a whole-group reminder icon keeping a partly attached clipping window if the game refused a step during setup.
+
+## 1.4.56
+- Shifting forms is lighter: less repeated work in the bar layout, form checks, spellbook checks and Cooldown Manager lookups.
+
 ## 1.4.55
 - Fixed the Druid UI dropping to caster bars after a power shift. The game reports "no form" after recasting the form you are in; Bear and Cat are now recognized from the rage or energy bar
 

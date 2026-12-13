@@ -474,7 +474,7 @@ end
 
 ---@diagnostic disable-next-line: duplicate-set-field
 function WeakAuras.StartProfile(startType)
-  if Private.exitTraceActive then prettyPrint("Stop /fa exittrace first."); return end
+  if Private.exitTraceActive then prettyPrint("Stop the active combat trace first."); return end
   if currentProfileState == "profiling" then
     prettyPrint(L["Profiling already started."])
     return
@@ -886,7 +886,7 @@ local function FinishHitchCapture()
 end
 
 function WeakAuras.ToggleHitchCapture(threshold, quiet)
-  if Private.exitTraceActive then prettyPrint("Stop /fa exittrace first."); return end
+  if Private.exitTraceActive then prettyPrint("Stop the active combat trace first."); return end
   if hitch.active then
     local cooldownCapture = cooldownTiming.Stop()
     FinishHitchCapture()

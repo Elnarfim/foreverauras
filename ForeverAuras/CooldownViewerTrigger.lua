@@ -242,7 +242,7 @@ local function NoteSecretField(entryID, field)
   record[field] = true
 end
 local function EntryAuraSpellIDs(entryID, info)
-  local ids = Private.CDMAuraSpellIDs(info)
+  local ids = Private.CDMAuraSpellIDs(info, rememberedEntrySpells[entryID])
   -- ForeverAuras (Astra's dev.9 review, item 2): an unreadable entry spell
   -- is noted even on a first sight with nothing remembered, so its later
   -- readability restarts the rebuild budget (a cold buff stayed unresolved).
@@ -312,12 +312,12 @@ local function BuffNameIndex(entries)
   if resolved.buffNames then return resolved.buffNames end
   Private.StartProfileSystem("cdm: resolve: name index")
   local names, spells = {}, {}
+  local getName = C_Spell.GetSpellName
   local frames = Private.CDMFrames()
   for entryID, entry in pairs(entries) do
     if Private.CDMIsBuff(entry.category) then
       local info = EntryInfoOf(entries, entryID)
       if info then
-        local displayed = entry.displayed == true
         local known = EntryAuraSpellIDs(entryID, info)
         local frame = frames[entryID]
         local frameSpell = frame and frame.GetSpellID and frame:GetSpellID()
@@ -333,23 +333,34 @@ local function BuffNameIndex(entries)
           local spellID = known[index] or extraSpell
           if not spellID then break end
           if spellID == extraSpell then extraSpell = nil end
-          local spell = spells[spellID]
-          if spell == nil then
-            local info = C_Spell.GetSpellInfo(spellID)
-            spell = info and {name = info.name:lower(), id = spellID} or false
-            spells[spellID] = spell
+          local name = spells[spellID]
+          if name == nil then
+            if getName then
+              name = getName(spellID)
+            end
+            if IsReadable(name) and (name == nil or name == "") then
+              local data = C_Spell.GetSpellInfo(spellID)
+              name = data and data.name
+            end
+            name = IsReadable(name) and type(name) == "string" and name:lower() or false
+            spells[spellID] = name
           end
-          if spell then
-            local candidates = names[spell.name]
-            if not candidates then candidates = {}; names[spell.name] = candidates end
-            candidates[#candidates + 1] = {spell = spell, entryID = entryID, displayed = displayed,
-              direct = IsReadable(info.spellID) and info.spellID == spellID and 1 or 0}
+          if name then
+            local candidates = names[name]
+            if not candidates then candidates = {}; names[name] = candidates end
+            -- Keep each candidate's three values inline. A shape change can
+            -- rebuild this entire index just to look up one or two names.
+            local nextIndex = #candidates + 1
+            candidates[nextIndex] = spellID
+            candidates[nextIndex + 1] = entryID
+            candidates[nextIndex + 2] = IsReadable(info.spellID) and info.spellID == spellID and 1 or 0
           end
         end
       end
     end
   end
   resolved.buffNames = names
+  resolved.buffRanks = {}
   Private.StopProfileSystem("cdm: resolve: name index")
   return names
 end
@@ -433,30 +444,28 @@ function ResolveCDMSpellInner(trigger, event)
   local exact = trigger.cdmExact == true
   if event ~= "OPTIONS" and trigger.event == "Blizzard CDM Buff" and not exact then
     local bestEntry, bestSpell, bestRank, bestDirect
-    for _, candidate in ipairs(BuffNameIndex(entries)[name] or {}) do
-      local spell = candidate.spell
-      -- Rank/known checks are lazy: unrelated names never need them. Duplicate
-      -- linked IDs share this record, but each entry keeps its own tie-breakers.
-      if spell.known == nil then
-        spell.known = WeakAuras.IsSpellKnownIncludingPet(spell.id) == true
-        if spell.known then spell.rank = SpellRank(spell.id) or 0 end
+    local candidates = BuffNameIndex(entries)[name]
+    for i = 1, candidates and #candidates or 0, 3 do
+      local spellID, entryID, direct = candidates[i], candidates[i + 1], candidates[i + 2]
+      local rank = resolved.buffRanks[spellID]
+      if rank == nil then
+        rank = WeakAuras.IsSpellKnownIncludingPet(spellID) == true and (SpellRank(spellID) or 0) or false
+        resolved.buffRanks[spellID] = rank
       end
       -- An entry's own spell can be a stand-in that no one learns (Blizzard's
       -- "Curses", 1319652, linking every curse): the entry being known counts.
-      local known = spell.known
-      if not known and entries[candidate.entryID] and entries[candidate.entryID].known == true then
-        local info = EntryInfoOf(entries, candidate.entryID)
-        if info and (IsReadable(info.spellID) and info.spellID == spell.id or IsReadable(info.overrideSpellID) and info.overrideSpellID == spell.id) then
-          known = true
-          spell.rank = spell.rank or 0
+      local entry = entries[entryID]
+      if rank == false and entry.known == true then
+        local info = EntryInfoOf(entries, entryID)
+        if info and (IsReadable(info.spellID) and info.spellID == spellID or IsReadable(info.overrideSpellID) and info.overrideSpellID == spellID) then
+          rank = 0
         end
       end
-      if known then
-        local rank, direct, entryID = spell.rank, candidate.direct, candidate.entryID
-        local displayed = candidate.displayed
+      if rank then
+        local displayed = entry.displayed == true
         if not bestSpell or rank > bestRank or (rank == bestRank and displayed
             and (not bestEntry or direct > bestDirect or (direct == bestDirect and entryID < bestEntry))) then
-          bestEntry, bestSpell, bestRank, bestDirect = displayed and entryID or nil, spell.id, rank, direct
+          bestEntry, bestSpell, bestRank, bestDirect = displayed and entryID or nil, spellID, rank, direct
         end
       end
     end
@@ -574,20 +583,44 @@ function Private.CDMEntryMatches(trigger, entry, info, preview)
   return entry.category == c.Essential or entry.category == c.Utility
 end
 
-function Private.CDMAuraSpellIDs(info)
-  local ids, seen = {}, {}
-  local function Add(id)
-    if IsReadable(id) and type(id) == "number" and id > 0 and not seen[id] then
-      seen[id] = true; ids[#ids + 1] = id
-    end
+local scratchAuraIDs, scratchSeen = {}, {}
+local function AddAuraID(ids, seen, id)
+  if IsReadable(id) and type(id) == "number" and id > 0 and not seen[id] then
+    seen[id] = true
+    ids[#ids + 1] = id
   end
-  Add(info.spellID); Add(info.overrideSpellID); Add(info.overrideTooltipSpellID); Add(info.linkedSpellID)
+end
+function Private.CDMAuraSpellIDs(info, previous)
+  local ids, seen
+  if previous then
+    wipe(scratchAuraIDs)
+    wipe(scratchSeen)
+    ids, seen = scratchAuraIDs, scratchSeen
+  else
+    ids, seen = {}, {}
+  end
+  AddAuraID(ids, seen, info.spellID)
+  AddAuraID(ids, seen, info.overrideSpellID)
+  AddAuraID(ids, seen, info.overrideTooltipSpellID)
+  AddAuraID(ids, seen, info.linkedSpellID)
   local linked = info.linkedSpellIDs
   if IsReadable(linked) and type(linked) == "table" then
-    for _, id in ipairs(linked) do Add(id) end
+    for _, id in ipairs(linked) do AddAuraID(ids, seen, id) end
   end
   table.sort(ids)
-  return ids
+  if not previous then return ids end
+  if #ids == #previous then
+    local same = true
+    for i = 1, #ids do
+      if ids[i] ~= previous[i] then same = false; break end
+    end
+    if same then return previous end
+  end
+  -- Old selections can still own the previous array. Return a fresh snapshot
+  -- only if the current public IDs differ; the scratch arrays never escape.
+  local snapshot = {}
+  for i = 1, #ids do snapshot[i] = ids[i] end
+  return snapshot
 end
 
 -- ForeverAuras (1.4.6-dev.17, "Druid shapeshift stutter" report: one icon picking 21 entries, 190 KB and
