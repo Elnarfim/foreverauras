@@ -340,14 +340,14 @@ end
 local chainProblemTexts
 function Display.ChainProblem(data)
   local spec, why = Display.FlowChain(data)
-  if spec or not why then return nil end
+  -- A Remaining Time icon taking one position is its normal layout.
+  if spec or not why or why == "remaining" then return nil end
   chainProblemTexts = chainProblemTexts or {
     stacks = L["Row cells: a Stack Count filter that can never match keeps one spot in the row."],
     deferred = L["Row cells: built as one spot during combat (the client allows no packed construction under aura restrictions); laid out side by side when the restrictions end."],
     stacksConjunction = L["Row cells: a Stack Count filter together with a Total Duration = / >= or Remaining Time filter is not supported yet (its side-by-side construction was withdrawn); the display is not shown. Each filter alone lays out side by side."],
     stacksText = L["Row cells: Stack Count >= n and <= n use the display's one stack-count binding, so a display with a %s stack text keeps one spot in the row; remove the stack text to lay it out side by side (= n keeps it: the count is known)."],
     glow = L["Row cells: a Total Duration filter and a Remaining Time glow condition share one measurement; this display keeps one spot in the row."],
-    remaining = L["Row cells: Remaining Time on an Icon draws one aura and keeps one spot in the row (the row closes up while no aura is in the window); on bars, textures and texts the list lays out side by side."],
     unit = L["Row cells: a list of several units keeps one spot in the row; only single-unit lists lay out side by side."],
     reach = L["Row cells: this display's elements reach further than 8 row steps around the icon; the display keeps one spot in the row. Move the elements closer or make the spacing larger."],
     growth = L["Row cells: a Centered row keeps one spot for this display."],

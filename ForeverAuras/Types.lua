@@ -1500,6 +1500,119 @@ do
     Private.form_id_types[formID] = (className and (className .. ": ") or "") .. name
     Private.form_id_order[#Private.form_id_order + 1] = formID
   end
+
+  -- ForeverAuras (1.4.55-dev.1, Dan's power shift report): after a Druid
+  -- recasts the form they are already in (a "power shift" macro), Forever's
+  -- client reports no form: GetShapeshiftFormID is nil, GetShapeshiftForm is
+  -- 0, no stance button is active, and no later event corrects it (measured:
+  -- still nil 2 s later, while the character is a bear with rage and the
+  -- form buff). The displayed power type stays right, so it stands in, and
+  -- only when the client says "no form": a Druid outside every form always
+  -- shows mana, so rage can only be Bear and energy only Cat. An unreadable
+  -- power type changes nothing. Forms that show mana cannot be told apart
+  -- this way and are left alone.
+  local isDruid = select(2, UnitClass("player")) == "DRUID"
+  local powerForms = {RAGE = {5, 5487, 9634}, ENERGY = {1, 768}}
+  function Private.ExecEnv.FormFromPower(position, formID)
+    if not isDruid or formID ~= 0 then return position, formID end
+    local _, power = UnitPowerType("player")
+    if (issecretvalue and issecretvalue(power)) or type(power) ~= "string" then return position, formID end
+    local found = powerForms[power]
+    if not found then return position, formID end
+    -- The bar position, for displays that still select by position. Dire
+    -- Bear Form shares Bear Form's place. Not on the bar: -1 matches nothing.
+    for index = 1, GetNumShapeshiftForms() do
+      local _, _, _, id = GetShapeshiftFormInfo(index)
+      if id and not (issecretvalue and issecretvalue(id)) and (id == found[2] or id == found[3]) then return index, found[1] end
+    end
+    return -1, found[1]
+  end
+
+  -- ForeverAuras (1.4.54-dev.1): /fa form <name> makes the Stance/Form/Aura
+  -- trigger answer as if the player were in that form, to check displays
+  -- without shapeshifting. Only that trigger is affected: the game still
+  -- knows the real form, so spell usability and cooldowns do not change.
+  -- The choice lasts until /fa form off or a reload.
+  local testFormID
+  -- Called by the trigger with the real bar position and form ID. While a
+  -- test runs, both are replaced. The bar position is looked up on this
+  -- character's stance bar; a form that is not learned gets -1, which
+  -- matches no position.
+  function Private.ExecEnv.TestForm(position, formID)
+    if testFormID == nil then return position, formID end
+    if testFormID == 0 then return 0, 0 end
+    local spellID, fallback
+    for _, form in ipairs(forms) do
+      if form[1] == testFormID then spellID, fallback = form[2], form[4] end
+    end
+    local wanted = Try(Private.ExecEnv.GetSpellName, spellID) or fallback
+    for index = 1, GetNumShapeshiftForms() do
+      local _, _, _, id = GetShapeshiftFormInfo(index)
+      if id and not (issecretvalue and issecretvalue(id)) then
+        if id == spellID or Try(Private.ExecEnv.GetSpellName, id) == wanted then return index, testFormID end
+      end
+    end
+    return -1, testFormID
+  end
+
+  local function FormLabel(formID)
+    if formID == 0 then return "Humanoid" end
+    for _, form in ipairs(forms) do
+      if form[1] == formID then return Try(Private.ExecEnv.GetSpellName, form[2]) or form[4] end
+    end
+  end
+
+  local function Refresh()
+    -- The trigger listens for this internal event.
+    Private.ScanEvents("FA_TEST_FORM")
+  end
+
+  -- Names are matched without regard to case, with or without the trailing
+  -- "Form" or "Stance" ("bear", "Bear Form").
+  local function Simplify(text)
+    text = text:lower():gsub("^%s+", ""):gsub("%s+$", "")
+    text = text:gsub("%s+form$", ""):gsub("%s+stance$", "")
+    return text
+  end
+
+  function Private.SetTestForm(text)
+    local wanted = Simplify(text or "")
+    if wanted == "" then
+      if testFormID ~= nil then
+        print("Testing form: " .. FormLabel(testFormID) .. ". Use /fa form off to stop.")
+      else
+        print("No form is being tested. Use /fa form <name>, for example /fa form Bear Form.")
+      end
+      local names = {"Humanoid"}
+      for _, form in ipairs(forms) do names[#names + 1] = form[4] end
+      print("Forms: " .. table.concat(names, ", "))
+      return
+    end
+    if wanted == "off" or wanted == "stop" or wanted == "clear" then
+      if testFormID ~= nil then
+        testFormID = nil
+        Refresh()
+      end
+      print("Form test stopped. Displays follow your real form again.")
+      return
+    end
+    local found
+    if wanted == "humanoid" or wanted == "none" or wanted == "caster" then
+      found = 0
+    else
+      for _, form in ipairs(forms) do
+        local localized = Try(Private.ExecEnv.GetSpellName, form[2])
+        if Simplify(form[4]) == wanted or (localized and Simplify(localized) == wanted) then found = form[1] end
+      end
+    end
+    if found == nil then
+      print("Unknown form \"" .. text .. "\". Use /fa form to list the forms.")
+      return
+    end
+    testFormID = found
+    Refresh()
+    print("Testing form: " .. FormLabel(found) .. ". Only displays that use the Form trigger react. Use /fa form off to stop.")
+  end
 end
 
 local form_frame = CreateFrame("Frame");

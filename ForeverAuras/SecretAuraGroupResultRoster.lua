@@ -561,7 +561,12 @@ local function OnRosterEvent(_, event, unit)
     local labels=state.labels
     if labels then
       if event=="UNIT_NAME_UPDATE" and labels.name and publicUnit then
-        Display.RefreshGroupCloneLabels(region,token,"name")
+        -- A targeted name event needs at most one public identity at a time.
+        local entry = region.faGroupClones and region.faGroupClones.entries[token]
+        if shareLabelNames and not labelReads and entry and entry.active then
+          labelReads = Display.AcquireGroupLabelReads(true)
+        end
+        Display.RefreshGroupCloneLabels(region,token,"name",labelReads)
       elseif event=="PLAYER_ROLES_ASSIGNED" and labels.role then Display.RefreshGroupCloneLabels(region,nil,"role")
       elseif event=="RAID_TARGET_UPDATE" and labels.mark then Display.RefreshGroupCloneLabels(region,nil,"mark")
       elseif (event=="PLAYER_REGEN_DISABLED" or event=="PLAYER_REGEN_ENABLED" or event=="ADDON_RESTRICTION_STATE_CHANGED")

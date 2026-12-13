@@ -1571,6 +1571,7 @@ local function modify(parent, region, data)
     Private.StopProfileSystem("dynamicgroup")
     Private.StopProfileAura(data.id)
     self:Resize()
+    if self.faCheckTargetGridLayout then self:faCheckTargetGridLayout() end
   end
 
 

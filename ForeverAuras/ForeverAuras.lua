@@ -467,6 +467,9 @@ function SlashCmdList.WeakAuras(input)
     end
   elseif msg == "know" then
     Private.TestKnownSpell(table.concat(args, " "))
+  elseif msg == "form" then
+    -- ForeverAuras (1.4.54-dev.1): test a form on the Stance/Form/Aura trigger.
+    Private.SetTestForm(table.concat(args, " "))
   elseif msg == "spec" then
     if args[1] then
       Private.SetTestSpecialization(table.concat(args, " "))

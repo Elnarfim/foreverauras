@@ -1117,8 +1117,6 @@ function Display.Validate(data)
   -- Show On and Remaining Time have their own unit and display rules.
   local singleProblem = Display.ValidateSingle(data, trigger)
   if singleProblem then return singleProblem end
-  -- A Dynamic Group is allowed, with a warning (DynamicGroupWarning). A
-  -- Modern Aura Group has its own rules (SecretAuraFlow.lua).
   local flowProblem = Display.FlowProblem(data, trigger)
   if flowProblem then return flowProblem end
   local conditionProblem = Display.ValidateConditions(data)
@@ -1988,7 +1986,6 @@ function Display.Release(region)
     for _, instance in ipairs(native.instances) do QuietHidden(region, instance) end
     -- A released display draws nothing, so no Missing or Remaining Time part can be failing.
     Private.AuraWarnings.UpdateWarning(native.data.uid, "blizzard_aura_single", nil)
-    Private.AuraWarnings.UpdateWarning(native.data.uid, "blizzard_aura_dynamicgroup", nil)
     -- ForeverAuras (cell chain): nor a row cell (PublishChainWarnings keys).
     for _, key in ipairs({"blizzard_aura_chain_why", "blizzard_aura_chain", "blizzard_aura_chain_more"}) do
       Private.AuraWarnings.UpdateWarning(native.data.uid, key, nil)
@@ -3857,18 +3854,6 @@ function Display.UnitFramesChanged()
   end)
 end
 
--- The display's frames stay shown (their contents cannot be known in combat),
--- so a Dynamic Group keeps its place even when no aura is there.
-Display.dynamicGroupWarning = L["Aura (Modern) in a Dynamic Group: It keeps its position even when no aura is shown. Use a Modern Aura Group to keep dynamic behaviour."]
--- Information, not a warning: a Modern display in a Dynamic Group is a
--- deliberate layout in the class packs, and a warning there climbed up to
--- every pack's icon and hid real ones. The note stays in the tooltip.
-local function DynamicGroupWarning(data)
-  local inGroup = Display.Enabled(data) and Display.InDynamicGroup(data)
-  Private.AuraWarnings.UpdateWarning(data.uid, "blizzard_aura_dynamicgroup", inGroup and "info" or nil,
-    inGroup and Display.dynamicGroupWarning or nil)
-end
-
 -- ForeverAuras (dev.90, Dan's A icons; Astra's order-stability note): what the
 -- container's aura group is configured with, as one key: a build whose key
 -- is the one already applied to a live container leaves the container alone
@@ -4769,8 +4754,55 @@ function Display.SharedRowRestore(region, data)
   end
 end
 
+-- A delayed target grid stages its new buttons while these ordinary readers
+-- still draw. Only a finished, single-unit list with its own grey fallback
+-- can be parked. The same instances can then be restored without a new pool.
+function Display.CanTakeTargetOrdinary(region, data)
+  local native = region.blizzardAuraDisplay
+  if not native or not native.active or native.data ~= data or native.parkedTargetInstances
+    or native.applying or native.instanceQueue or native.rebuildFresh or native.probeBuild
+    or native.probeHeld or native.editorApplyOwed or not activeRegions[region]
+    or editorRetaining or pending[region] or lockedHide[region]
+    or lockedUnits[region] or pendingTokens[region] or abandonedFrames[region] or Restricted() then return false end
+  local instance = native.instances and native.instances[1]
+  local missing = instance and instance.single and instance.single.missing
+  return instance and not native.instances[2] and instance.applied and not instance.retainedMuted
+    and not instance.previewMuted and missing and missing.active and missing.container and missing.clip ~= nil
+end
+
+function Display.TakeTargetOrdinary(region, data)
+  if not Display.CanTakeTargetOrdinary(region, data) then return false end
+  local native = region.blizzardAuraDisplay
+  local instance = native.instances[1]
+  local missing = instance.single.missing
+  -- Save ownership before the first client write. A failure halfway through
+  -- disabling either reader takes the same rollback path as a successful park.
+  native.parkedTargetInstances = native.instances
+  QuietHidden(region, instance)
+  if lockedHide[region] or instance.container.faEnabled ~= false or instance.container.faPending ~= nil
+    or missing.container.faEnabled ~= false or missing.container.faPending ~= nil then return false end
+  native.instances = {}
+  native.active = false
+  activeRegions[region] = nil
+  if plateObservers then Display.RemoveUnitObservers(region) end
+  if statusObservers then statusObservers[region] = nil end
+  Display.ReleaseAuraLearning(region)
+  return true
+end
+
+-- Called after the staged/shared viewport is muted and its owner removed.
+-- Reattach even on unload. The next normal activation can reuse the pool.
+function Display.RestoreTargetOrdinary(region, data, restoreLive)
+  local native = region.blizzardAuraDisplay
+  if not native or not native.parkedTargetInstances then return native and native.active end
+  native.instances, native.parkedTargetInstances = native.parkedTargetInstances, nil
+  if not restoreLive then return true end
+  if native.data ~= data or Private.loaded[data.id] ~= true or WeakAuras.GetData(data.id) ~= data then return false end
+  local ok = pcall(Display.Activate, region, data)
+  return ok and native.active and not lockedHide[region] and not lockedUnits[region]
+end
+
 function ApplyDisplay(region, data)
-  DynamicGroupWarning(data)
   if not Display.Enabled(data) then Display.Release(region); Warn(data); SoundWarning(data); return end
   -- Remember rejected layouts too. A parent-only edit can make its child
   -- eligible again without changing the child's saved settings.
@@ -4844,7 +4876,7 @@ function ApplyDisplay(region, data)
     if not loaded then Warn(data, L["Cannot load Blizzard_AuraContainer: %s"]:format(tostring(reason))); return end
   end
   if aggregate then
-    if Display.SharedRowFallback and Display.SharedRowFallback(region, data, false) then return end
+    if Display.SharedRowFallback and Display.SharedRowFallback(region, data, false, "group-result renderer") then return end
     local native = region.blizzardAuraDisplay
     if not native then
       native = {instances = {}, data = data}
@@ -4876,7 +4908,8 @@ function ApplyDisplay(region, data)
     local editing = IsPreview() or WeakAuras.IsOptionsOpen()
     local ordinary = existing and #existing.instances > 0
     if editing or ordinary or Restricted() then
-      handled = Display.SharedRowFallback(region, data, not editing and not ordinary)
+      handled = Display.SharedRowFallback(region, data, not editing and not ordinary,
+        editing and "options preview" or ordinary and "ordinary reader already present" or "restricted build")
     else
       handled = Display.SharedRowTry(region, data, Style)
     end
@@ -5157,6 +5190,7 @@ function ApplyDisplay(region, data)
   -- earlier stopped build would have rebuilt it once more).
   retryAfterRestrictions[region] = nil
   Private.StopProfileSystem("aura (modern) - build: finish")
+  if region.faLateTargetReady then region.faLateTargetReady() end
   if native.instanceQueue and not instanceDraining then
     instanceDraining = true
     C_Timer.After(0, DrainInstanceQueues)
@@ -5278,6 +5312,7 @@ function Display.Activate(region, data)
     Display.RechainFlow(Display.FlowGroup(data))
     RefreshUnits(region)
     SyncSounds(region)
+    if region.faLateTargetReady then region.faLateTargetReady() end
   else
     Display.Apply(region, data)
   end

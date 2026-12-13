@@ -182,9 +182,6 @@ function OptionsPrivate.GetSecretAuraSettings(data)
       return disabled
     end
   end
-  args.singleNotice = {type = "description", width = "full", fontSize = "small",
-    name = function() return Display.dynamicGroupWarning end,
-    hidden = function() return not Display.InDynamicGroup(data) end}
   args.maxIconsNotice = {type = "description", width = "full", fontSize = "small",
     name = function() return OptionsPrivate.ModernAuraLimitNotice(data, true) end,
     hidden = function() return not Single() end}
@@ -194,9 +191,6 @@ function OptionsPrivate.GetSecretAuraSettings(data)
   -- (dev.23) A Group Auras display has the Aura (Modern) settings as they are; only the section's name differs.
   if OptionsPrivate.Private.CDMGroupAuras.IsTrigger(Display.GetSavedTrigger(data)) then
     args.__title = L["Group Auras Settings"]
-    -- (dev.26, Dan: "this text is VERY annoying / not needed") the note about Show On Always and
-    -- Remaining Time drawing one aura is not shown on a Group Auras display.
-    if args.singleNotice then args.singleNotice.hidden = true end
   end
   args.textHeight = {type = "range", name = L["Text Area Height"], min = 4, softMax = 300, step = 1,
     hidden = function() return data.regionType ~= "text" end,
@@ -205,7 +199,7 @@ function OptionsPrivate.GetSecretAuraSettings(data)
     set = function(_, value) Save("textHeight", value, true) end}
   args.status = {type = "description", width = "full", name = function() return Display.Validate(data) or "" end,
     hidden = function() return Display.Validate(data) == nil end}
-  local order = {"status", "singleNotice", "growth", "spacing", "perRow", "rowGrowth", "maxIcons", "maxIconsNotice", "sortMethod", "sortReverse", "sortNotice", "textHeight"}
+  local order = {"status", "growth", "spacing", "perRow", "rowGrowth", "maxIcons", "maxIconsNotice", "sortMethod", "sortReverse", "sortNotice", "textHeight"}
   for index, key in ipairs(order) do
     args[key].order = index
     args[key].width = args[key].width or WeakAuras.normalWidth

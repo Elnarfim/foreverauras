@@ -103,22 +103,39 @@ end
 
 -- Consecutive rows often label the same members. Lend each roster event a
 -- separate workspace so a nested event cannot replace its caller's reads.
-local spareLabelReads
-function D.AcquireGroupLabelReads()
+local spareLabelReads, spareSingleLabelRead
+function D.AcquireGroupLabelReads(single)
+  if single then
+    local reads = spareSingleLabelRead or {member={}, generation=0}
+    spareSingleLabelRead = nil
+    return reads
+  end
   local reads=spareLabelReads or {members={}, generation=0}
   spareLabelReads=nil
   return reads
 end
 
 function D.ReleaseGroupLabelReads(reads)
+  if reads.member then
+    wipe(reads.member)
+    spareSingleLabelRead = reads
+    return
+  end
   for _,identity in pairs(reads.members) do wipe(identity) end
   spareLabelReads=reads
 end
 
 local function LabelIdentity(result, unit, needsClass, reads)
   if not reads then return D.ReadRosterIdentity(unit,result.nameScratch,needsClass) end
-  local identity=reads.members[unit]
-  if not identity then identity={}; reads.members[unit]=identity end
+  local identity = reads.member
+  if identity then
+    if identity.unit ~= unit then
+      identity.unit, identity.generation = unit, nil
+    end
+  else
+    identity = reads.members[unit]
+    if not identity then identity={}; reads.members[unit]=identity end
+  end
   if identity.generation==reads.generation and (not needsClass or identity.class or identity.isPet) then return identity end
   identity.generation, identity.label = nil, nil
   local public=D.ReadRosterIdentity(unit,identity,needsClass)

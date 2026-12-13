@@ -275,7 +275,7 @@ end
 
 -- The icon drawn while the aura is absent or by the Remaining Time icon: the
 -- manual icon, else the first selected spell's icon. Plain spell data only.
-function Display.SingleIcon(data)
+function Display.SingleIcon(data, requireTexture)
   if data.iconSource == 0 and data.displayIcon and data.displayIcon ~= "" then return data.displayIcon end
   -- A Spell List may picture the display itself.
   local list = Display.SpellList(Display.GetTrigger(data))
@@ -283,7 +283,7 @@ function Display.SingleIcon(data)
   local id = Display.GetSpellIDs(Display.GetTrigger(data) or {}, false)[1]
   local texture = id and C_Spell.GetSpellTexture(id)
   if texture and not issecretvalue(texture) then return texture end
-  return 134400
+  if not requireTexture then return 134400 end
 end
 
 -- A secret answer keeps the display shown rather than guessing that the unit
@@ -413,9 +413,6 @@ function Display.TriggerStatus(data, trigger)
   local text = GREEN .. L["Works in combat."] .. "|r"
   if severity == "note" then
     text = text .. " " .. ORANGE .. (trigger.debuffType == "HARMFUL" and L["Hostile units only."] or L["Friendly units only."]) .. "|r"
-  end
-  if Display.InDynamicGroup(data) then
-    text = text .. " " .. ORANGE .. L["In a Dynamic Group it keeps a fixed position; a Modern Aura Group is recommended."] .. "|r"
   end
   -- ForeverAuras (1.3.9): Blizzard plays Actions sounds when the aura is gained,
   -- lost or gains a stack; a Stack Count / Total Duration / Remaining Time
@@ -694,7 +691,11 @@ local function StyleMissing(missing, region, data)
   local id = Display.GetSpellIDs(trigger, false)[1]
   local info = id and C_Spell.GetSpellInfo(id)
   local list = Display.SpellList(trigger)
-  Display.FillSampleBindings(native.button, Display.SingleIcon(data), list and list.name or info and info.name or "", data, false)
+  local icon = Display.SingleIcon(data, missing.sourceGate ~= nil)
+  -- A static target fallback cannot replace temporary artwork after handover.
+  -- Leave this row ordinary if its selected picture is not ready.
+  if not icon then error("target fallback picture unavailable", 0) end
+  Display.FillSampleBindings(native.button, icon, list and list.name or info and info.name or "", data, false)
   Display.StyleMissingIcon(native, data, region.secretAuraGates)
 end
 
@@ -702,7 +703,7 @@ end
 -- label receives one constant string for any application, including 0, and
 -- the client clears it on removal. Anchor only a leaf clip to that label.
 -- No code reads the string, layout, aura identity or application count.
-function Display.SharedGridButton(button, row, owner)
+function Display.SharedGridButton(button, row, owner, presenceOnly)
   local data, region = owner.data, owner.region
   local width, height = Display.Dimensions(data)
   local size, fill, margin = Display.GateFill(width, height)
@@ -715,8 +716,12 @@ function Display.SharedGridButton(button, row, owner)
   button:SetPoint("TOPLEFT", region, "TOPLEFT")
   -- Skip the ordinary overhanging framebuffer eraser. It would wipe the
   -- neighbour in a grid whose cells overlap by a pixel.
-  local live = Display.BuildNativeButton(row.container, button, false, nil, true)
-  Display.StyleNative(live, data, region)
+  if not presenceOnly then
+    local live = Display.BuildNativeButton(row.container, button, false, nil, true)
+    Display.StyleNative(live, data, region)
+  else
+    button:EnableMouse(false)
+  end
   local text = button:CreateFontString(nil, "BACKGROUND")
   assert(text:SetFont(STANDARD_TEXT_FONT, size, ""), "grid font unavailable")
   text:SetWordWrap(false)
@@ -727,16 +732,26 @@ function Display.SharedGridButton(button, row, owner)
   text:Show()
   -- StyleNative clears bindings. This must be the last count write.
   button:SetApplicationCount(text, {formatter=fmt})
-  local clip = CreateFrame("Frame", nil, row.viewport, "DisableUntrustedLayoutScriptsTemplate")
+  -- The target companion follows a public Unit Characteristics trigger. Put
+  -- its visibility on a parent independent of the native placement below.
+  local sourceGate
+  if presenceOnly then
+    sourceGate = CreateFrame("Frame", nil, row.viewport)
+    sourceGate:SetAllPoints(row.viewport)
+    sourceGate:EnableMouse(false)
+    sourceGate:Hide()
+  end
+  local clip = CreateFrame("Frame", nil, sourceGate or row.viewport, "DisableUntrustedLayoutScriptsTemplate")
   clip:EnableMouse(false)
   Display.ClipChildren(clip)
   clip:SetFrameStrata(strata)
   clip:SetFrameLevel(level + 1)
   clip:SetSize(width + 2 * margin + 4, height + 2 * margin + 4)
-  local missing = {native=Display.CreateSampleNative(clip)}
+  local missing = {native=Display.CreateSampleNative(clip), sourceGate=sourceGate}
   StyleMissing(missing, region, data)
   -- Only the window moves. Its art stays at the member's own control point.
   clip:SetPoint("LEFT", text, "RIGHT")
+  return missing
 end
 
 local function Warn(data, message)
@@ -980,9 +995,58 @@ local function ApplyMissingSource(region, missing, data, source)
   Display.SetMissingVisible(missing.native, (not missing.foundMode or missing.following) and 1 or 0)
 end
 
+-- A target list can have several matches in one cell. The native layout owns
+-- the buttons' positions. Translate the artwork on each button by the same
+-- cell offset so the client still places successive matches at the normal pitch.
+function Display.SharedTargetGroupButton(button, row, owner)
+  local region, data = owner.region, owner.data
+  button:SetFrameStrata(region:GetFrameStrata())
+  -- An ordinary target button is a child of the reader underneath its region.
+  -- Keep its original level so other cells' live art and fallback art interleave.
+  button:SetFrameLevel(region:GetFrameLevel() + 2)
+  local native = Display.BuildNativeButton(row.container, button, true, nil, true)
+  native.region = region
+  assert(Display.SetBoxOffset(native, owner.offsetX, owner.offsetY), "target artwork placement refused")
+  Display.StyleNative(native, data, region)
+end
+
+local function SetTargetSourceShown(gate, shown)
+  if Locked(gate) then return false end
+  gate:SetShown(shown)
+  return true
+end
+
+-- Eligible target grids have exactly one fallback source, Unit Characteristics
+-- at index 2. It supplies visibility only. Its configured picture, static
+-- Missing conditions and empty timer were painted before the clip was anchored.
+function Display.RefreshSharedTargetFallback(owner)
+  local missing = owner.fallback
+  if not missing then return true end
+  local states = owner.region.states
+  local state = states and states[2]
+  local shown = type(state) == "table" and state.show == true
+  if missing.following ~= shown then
+    local ok, applied = pcall(SetTargetSourceShown, missing.sourceGate, shown)
+    if not ok or not applied then return false end
+    missing.following = shown
+  end
+  return true
+end
+
+-- The companion slot belongs to the same reader as the live matches. Its
+-- assignment controls the ordinary fallback sample's clip. FoundFollow still
+-- decides whether the public secondary trigger supplies anything to draw.
+function Display.SharedTargetFallbackButton(button, row, owner)
+  local missing = Display.SharedGridButton(button, row, owner, true)
+  missing.foundMode = true
+  owner.fallback = missing
+  assert(Display.RefreshSharedTargetFallback(owner), "target fallback visibility refused")
+end
+
 -- Paints the Missing samples again after a condition gate changed
 -- (Display.SetConditionGate); the samples are the addon's own frames.
 function Display.RestyleMissing(region)
+  if region.faSharedTargetOwner then return Display.UpdateSharedTargetFallback(region.faSharedTargetOwner) end
   local native = region.blizzardAuraDisplay
   if not native or not native.active then return end
   local data = native.data
@@ -997,6 +1061,7 @@ function Display.RestyleMissing(region)
 end
 
 function Display.UpdateMissingSource(region)
+  if region.faSharedTargetOwner then return Display.UpdateSharedTargetFallback(region.faSharedTargetOwner) end
   local native = region.blizzardAuraDisplay
   if not native or not native.active then return end
   local data = native.data

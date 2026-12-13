@@ -6191,7 +6191,8 @@ do
     end
   elseif class == "DRUID" then
     function WeakAuras.CalculatedGcdDuration()
-      local id = GetShapeshiftFormID()
+      -- ForeverAuras (1.4.55-dev.1): a power-shifted cat reads as "no form" (Types.lua).
+      local _, id = Private.ExecEnv.FormFromPower(0, GetShapeshiftFormID() or 0)
       local haste = GetHaste()
       return id == 1 and 1 or max(0.75, 1.5 * 100 / (100+haste))
     end

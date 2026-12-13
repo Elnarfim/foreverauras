@@ -1,5 +1,15 @@
 # Changelog
 ## VERSIONS
+## 1.4.55
+- Fixed the Druid UI dropping to caster bars after a power shift. The game reports "no form" after recasting the form you are in; Bear and Cat are now recognized from the rage or energy bar
+
+## 1.4.54
+- Target debuff icons are much lighter: one shared reader for the whole row instead of one per icon
+- Fixed errors from the grey "not on target" icon inside instances
+- Fewer name lookups for group displays when the roster changes
+- Removed the warning triangle and info badges that appeared on Modern Aura rows and Dynamic Groups
+- Removed the "Cooldown Manager marks these entries as unknown" text from the Trigger tab
+
 ## 1.4.53
 - Fixed displays not loading on a Druid with no specialization when Feral Bear or Feral Cat was set to "never load"
 

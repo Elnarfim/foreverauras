@@ -66,58 +66,9 @@ function OptionsPrivate.AddCooldownViewerOptions(options, data, triggernum)
     Add("alwaysActive", {type = "description", fontSize = "medium", width = "full",
       name = L["Note: Trigger Always Active."]})
   end
-  -- Blizzard's Cooldown Manager flags some entries as not known although the
-  -- spell is (its Bane of Agony entry, 199777): it builds no viewer item for
-  -- them, so their aura is secret in combat and the trigger falls back to the
-  -- native slot (Aura(s) Missing cannot be told with a target then). Named
-  -- here so the limitation is not mistaken for a ForeverAuras fault.
-  local function UnrecognisedEntries()
-    if trigger.cdmSource ~= "buff" or not C_CooldownViewer or not OptionsPrivate.Private.CDMCatalog then return end
-    local wanted = {}
-    for _, list in ipairs({trigger.cdmUseNames and trigger.cdmNames or {}, trigger.cdmUseExactIDs and trigger.cdmExactIDs or {}}) do
-      for _, value in ipairs(type(list) == "table" and list or {}) do
-        local id = tonumber(value)
-        if id then wanted[id] = true
-        elseif type(value) == "string" and value:find("%S") then wanted[value:lower()] = true end
-      end
-    end
-    if trigger.cdmSelection == "spell" and trigger.cdmSpell then
-      local id = tonumber(trigger.cdmSpell)
-      if id then wanted[id] = true else wanted[tostring(trigger.cdmSpell):lower()] = true end
-    end
-    if not next(wanted) then return end
-    local names = {}
-    for entryID, entry in pairs(OptionsPrivate.Private.CDMCatalog()) do
-      if entry.known == false then
-        local info = C_CooldownViewer.GetCooldownViewerCooldownInfo(entryID)
-        local ids = {}
-        if info then
-          if type(info.spellID) == "number" then ids[#ids + 1] = info.spellID end
-          if type(info.overrideSpellID) == "number" then ids[#ids + 1] = info.overrideSpellID end
-          for _, id in ipairs(type(info.linkedSpellIDs) == "table" and info.linkedSpellIDs or {}) do if type(id) == "number" then ids[#ids + 1] = id end end
-        end
-        local hit
-        for _, id in ipairs(ids) do
-          if wanted[id] or wanted[entryID] then hit = id; break end
-          local spell = C_Spell.GetSpellInfo(id)
-          if spell and spell.name and wanted[spell.name:lower()] then hit = id; break end
-        end
-        if hit then
-          local spell = C_Spell.GetSpellInfo(hit)
-          names[#names + 1] = (spell and spell.name or tostring(hit)) .. " (" .. tostring(entryID) .. ")"
-        end
-      end
-    end
-    if #names == 0 then return end
-    table.sort(names)
-    return table.concat(names, ", ")
-  end
-  Add("unrecognised", {type = "description", width = "full", fontSize = "medium",
-    hidden = function() return UnrecognisedEntries() == nil end,
-    name = function()
-      local names = UnrecognisedEntries()
-      return names and ("|cffff8000" .. L["Blizzard's Cooldown Manager does not recognise this spell, so its aura cannot be read in combat: %s. Aura(s) Missing cannot be told with a target in combat."]:format(names) .. "|r") or ""
-    end})
+  -- ForeverAuras (1.4.54-dev.2, Dan): the orange "Cooldown Manager marks these
+  -- entries as unknown" text on the Trigger tab is removed. It only described
+  -- the setup and changed nothing about how the display works.
   Add("open", {type = "execute", name = L["Open CDM"], width = WeakAuras.normalWidth,
     disabled = function() return InCombatLockdown() or not C_CooldownViewer end,
     func = function()

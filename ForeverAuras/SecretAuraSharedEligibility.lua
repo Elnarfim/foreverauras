@@ -284,7 +284,7 @@ end
 
 -- A grid cell with a fixed Always look can keep its own position, trigger,
 -- missing artwork and sort order. Only the unit scan belongs to the group.
-local function slotLook(data)
+local function slotLook(data, target)
   local conditions = data.conditions
   if not conditions or not next(conditions) then return true end
   if denseLength(conditions) ~= 1 then return false end
@@ -293,7 +293,11 @@ local function slotLook(data)
   if not check or check.trigger ~= 1 or check.variable ~= "faAuraActive" or check.value ~= 0
     or check.checks or rule.linked or not denseLength(rule.changes) then return false end
   for _, change in ipairs(rule.changes) do
-    if change.property ~= "desaturate" and change.property ~= "color" then return false end
+    if target and change.property == "alpha" then
+      if not finite(change.value) or change.value < 0 or change.value > 1 then return false end
+    elseif change.property ~= "desaturate" and (target or change.property ~= "color") then
+      return false
+    end
   end
   return true
 end
@@ -331,22 +335,109 @@ local function gridCell(data)
   return exact and ranks and exact + ranks > 0
 end
 
-function Display.SharedGridPlan(group)
-  if masque or not group or group.regionType ~= "dynamicgroup" or group.parent or group.blizzardFlow
-    or group.grow ~= "GRID" or group.animate or group.sort ~= "none" or group.useAnchorPerUnit
-    or group.useLimit or group.anchorFrameParent or group.anchorFrameType ~= "SCREEN"
-    or (group.alpha or 1) ~= 1 or group.border or effects(group) or not denseLength(group.controlledChildren)
-    or not (C_StringUtil and C_StringUtil.CreateNumericRuleFormatter) then return end
+-- The regular target list shows every matching debuff and follows the second
+-- trigger for its inactive picture. Only share layouts with that same contract.
+local function targetCellProblem(data)
+  if type(data) ~= "table" or data.regionType ~= "icon" then return "member is not an icon" end
+  if data.anchorFrameType ~= "SCREEN" or data.selfPoint ~= "CENTER" or data.anchorPoint ~= "CENTER" then
+    return "icon anchor or anchor point"
+  end
+  if data.alwaysClone or data.flowOne then return "icon clone or flow setting" end
+  if not finite(data.width) or data.width < 12 or data.width > 96
+    or not finite(data.height) or data.height < 12 or data.height > 96 then return "icon size outside 12 to 96" end
+  if not simpleAppearance(data, true) then return "icon appearance or sub-elements" end
+  if effects(data, true) then return "icon actions or animation" end
+  if not slotLook(data, true) then return "icon fallback conditions" end
+  local triggers = data.triggers
+  if type(triggers) ~= "table" or not triggers[1] or not triggers[2] or triggers.disjunctive ~= "any"
+    or triggers.activeTriggerMode ~= 1 then return "expected two triggers, Any, with Trigger 1 active" end
+  for key in pairs(triggers) do
+    if type(key) == "number" and key ~= 1 and key ~= 2 then return "additional trigger" end
+  end
+  local trigger, follow = triggers[1].trigger, triggers[2].trigger
+  if not trigger or trigger ~= Display.GetSavedTrigger(data) or trigger.type ~= "secretAura"
+    or trigger.unit ~= "target" or trigger.debuffType ~= "HARMFUL" or trigger.auraTracking ~= "native" then
+    return "Trigger 1 is not a native target debuff"
+  end
+  if Display.IsSingle(trigger, data) or not Display.FoundFollow(data, trigger) then return "Trigger 1 clone or fallback setting" end
+  if not follow or follow.type ~= "unit" or follow.event ~= "Unit Characteristics" or follow.unit ~= "target"
+    or follow.use_unit ~= true or follow.use_hostility ~= true or follow.hostility ~= "hostile" or follow.use_attackable ~= true then
+    return "Trigger 2 is not hostile attackable target"
+  end
+  if trigger.unitExists or trigger.useHostility or Display.UsesUnitEligibility(trigger)
+    or trigger.useUnitNames or trigger.useUnitRoles or trigger.ignoreDead or trigger.ignoreDisconnected or trigger.ignoreInvisible then
+    return "Trigger 1 unit filter"
+  end
+  if trigger.secretUseTotal or trigger.secretUseStacks or trigger.secretUseRem or trigger.secretGained or trigger.secretTracking then
+    return "duration, stack, gained or tracking filter"
+  end
+  if Display.UsesSpellList(trigger) or Display.HasAdditionalFilters(trigger) then return "spell list or additional aura filter" end
+  local problem = Display.Validate(data)
+  if problem then return problem end
+  if Display.Growth(data) ~= "RIGHT" or Display.IconsPerRow(data) then return "icon growth or wrapping" end
+  local cap, spacing = Display.MaxAuras(data), (data.blizzardAuraDisplay or {}).spacing or 6
+  if not finite(cap) or cap < 1 or cap > 10 or cap ~= math.floor(cap) or not finite(spacing) or spacing < 0 then
+    return "icon limit or spacing"
+  end
+  local exact = numberIDs(Display.UsesSpellIDs(trigger), trigger.auraspellids)
+  local ranks = numberIDs(Display.UsesRankSpellIDs(trigger), trigger.auraRankSpellIDs)
+  if not exact or not ranks or exact + ranks <= 0 then return "missing or invalid numeric spell selection" end
+end
+
+local function targetGridProblem(group)
+  if group.sharedFrameLevel then return "grid shares frame levels" end
+  if group.gridType ~= "LU" or not finite(group.gridWidth) or group.gridWidth < 1
+    or group.gridWidth ~= math.floor(group.gridWidth) then return "grid direction or width" end
+  if (group.rowSpace or 0) ~= 0 or (group.columnSpace or 0) ~= 0 or (group.scale or 1) ~= 1 then
+    return "grid spacing or scale"
+  end
+  local parent = WeakAuras.GetData(group.parent)
+  if not parent or parent.regionType ~= "group" or parent.parent or parent.blizzardFlow then return "outer group type or nesting", group.parent end
+  if parent.anchorFrameParent or (parent.anchorFrameType ~= "UIPARENT" and parent.anchorFrameType ~= "SCREEN") then
+    return "outer group anchor", group.parent
+  end
+  if (parent.alpha or 1) ~= 1 or effects(parent) then return "outer group alpha, conditions, actions or animation", group.parent end
+end
+
+-- Additional returns describe the first failed check using public configuration
+-- and addon bookkeeping already needed to build the plan.
+function Display.SharedGridPlan(group, targetSettingsOnly)
+  if masque then return nil, "Masque loaded" end
+  if not group or group.regionType ~= "dynamicgroup" or group.blizzardFlow then return nil, "group type" end
+  if group.grow ~= "GRID" or group.animate or group.sort ~= "none" then return nil, "grid growth, animation or sorting" end
+  if group.useAnchorPerUnit or group.useLimit or group.anchorFrameParent or group.anchorFrameType ~= "SCREEN" then
+    return nil, "grid anchor or limit"
+  end
+  if (group.alpha or 1) ~= 1 or group.border or effects(group) then return nil, "grid alpha, border, conditions, actions or animation" end
+  if not denseLength(group.controlledChildren) then return nil, "invalid grid member list" end
+  if not (C_StringUtil and C_StringUtil.CreateNumericRuleFormatter) then return nil, "numeric rule formatter unavailable" end
+  local target = group.parent ~= nil
+  if target then
+    local problem, parentID = targetGridProblem(group)
+    if problem then return nil, problem, parentID end
+  end
   local members, indices = {}, {}
   for _, id in ipairs(group.controlledChildren) do
     local entry = Private.regions[id]
     local region = entry and entry.region
-    if Private.loaded[id] == true and region and region.toShow then
+    if (targetSettingsOnly and target) or (Private.loaded[id] == true and region and region.toShow) then
       local child = WeakAuras.GetData(id)
-      if indices[id] or not gridCell(child) or child.parent ~= group.id or child.id ~= id then return end
+      if indices[id] or not child or child.parent ~= group.id or child.id ~= id then return nil, "member identity or parent", id end
+      if target then
+        local problem = targetCellProblem(child)
+        if problem then return nil, problem, id end
+        if members[1] and (child.width ~= members[1].width or child.height ~= members[1].height) then
+          return nil, "icon dimensions differ from the first member", id
+        end
+      elseif not gridCell(child) then return nil, "player grid member settings", id end
       members[#members + 1], indices[id] = child, #members + 1
+    elseif target then
+      -- A skipped cell could later move the other members to another column.
+      if Private.loaded[id] ~= true then return nil, "member not loaded at check", id end
+      if not region then return nil, "member region unavailable", id end
+      return nil, "member not marked to show at check", id
     end
   end
-  if #members < 2 or #members > 20 then return end
-  return {group=group, slots=true, members=members, indices=indices}
+  if #members < 2 or #members > 20 then return nil, "grid needs 2 to 20 members" end
+  return {group=group, slots=true, target=target, members=members, indices=indices}
 end

@@ -7311,9 +7311,16 @@ local rangeState = inRange and "inRange" or (checksRange and "outOfRange") or "n
       ["events"] = {
         "UPDATE_SHAPESHIFT_FORM",
         "UPDATE_SHAPESHIFT_COOLDOWN"
+      },
+      -- ForeverAuras (1.4.55-dev.1): the power type stands in for a form the
+      -- client fails to report, so its change re-evaluates the trigger too
+      -- (leaving a form normally can report "no form" before the bar turns to mana).
+      ["unit_events"] = {
+        ["player"] = {"UNIT_DISPLAYPOWER"}
       }
     },
-    internal_events = { "WA_DELAYED_PLAYER_ENTERING_WORLD" },
+    -- ForeverAuras (1.4.54-dev.1): FA_TEST_FORM is sent by /fa form.
+    internal_events = { "WA_DELAYED_PLAYER_ENTERING_WORLD", "FA_TEST_FORM" },
     force_events = "WA_DELAYED_PLAYER_ENTERING_WORLD",
     name = L["Stance/Form/Aura"],
     init = function(trigger)
@@ -7326,6 +7333,10 @@ local rangeState = inRange and "inRange" or (checksRange and "outOfRange") or "n
         if formID == 8 then formID = 5 end
         -- No form (humanoid) is 0, matching the Humanoid choice.
         formID = formID or 0
+        -- ForeverAuras (1.4.55-dev.1): a power-shifted Druid reads as "no form"; the power type stands in (Types.lua).
+        form, formID = Private.ExecEnv.FormFromPower(form, formID)
+        -- ForeverAuras (1.4.54-dev.1): /fa form replaces both while a test runs.
+        form, formID = Private.ExecEnv.TestForm(form, formID)
         local active = false
       ]]}
       -- A form chosen by ID works on every character; the bar position is kept for older auras.

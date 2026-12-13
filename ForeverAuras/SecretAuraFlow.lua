@@ -3309,18 +3309,14 @@ function Display.FlowOrder(group)
   return order
 end
 
--- What the order above cannot solve, said in the editor: a second gated
--- member still hangs from the first one's measurement, and in a Centered
--- row the gated member's own shadow is in the chain every member's start
--- hangs from (the row's centre is a secret distance from its start).
+-- In a directional row, a second filtered member can still hang from the
+-- first one's measurement. Centered growth alone does not warrant a badge.
 function Display.FlowAfterGateProblem(data)
   local group = Display.FlowGroup(data)
-  if not group or Display.FlowGrid(group) or group.blizzardFlowFrames ~= nil or not Display.FlowGated(data) then return end
+  if not group or Display.FlowGrid(group) or group.blizzardFlowFrames ~= nil then return end
+  if (GROWTH[group.blizzardFlowGrowth] or GROWTH.RIGHT).shadow or not Display.FlowGated(data) then return end
   -- ForeverAuras (cell chain): a chained list hangs from no measurement.
   if Display.FlowChain and Display.FlowChain(data) then return end
-  if (GROWTH[group.blizzardFlowGrowth] or GROWTH.RIGHT).shadow then
-    return L["This aura's time or stack filter may leave it blank during combat in a Centered row.\n\nChoose another Grow setting, or move this aura out of the group."]
-  end
   for _, childID in ipairs(group.controlledChildren or {}) do
     if childID == data.id then return end
     if Display.FlowGated(WeakAuras.GetData(childID)) then
