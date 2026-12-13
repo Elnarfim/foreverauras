@@ -87,7 +87,7 @@ end
 -- to right in the catalog's tab order; a band's points are the purchased
 -- ranks of its nodes. Returns the bands as tabs, or nil when the data is
 -- not there (no config yet, secret values, or not three bands).
-local function TraitPoints()
+local function TraitPoints(trace)
   if not (C_ClassTalents and C_ClassTalents.GetActiveConfigID and C_Traits and C_Traits.GetConfigInfo
     and C_Traits.GetTreeNodes and C_Traits.GetNodeInfo) then return nil end
   local ok, configID = pcall(C_ClassTalents.GetActiveConfigID)
@@ -98,7 +98,8 @@ local function TraitPoints()
   local okNodes, nodes = pcall(C_Traits.GetTreeNodes, treeID)
   if not okNodes or type(nodes) ~= "table" or #nodes == 0 then return nil end
   local columns, xs = {}, {}
-  for _, nodeID in ipairs(nodes) do
+  for index, nodeID in ipairs(nodes) do
+    if trace then trace.nodes = index end
     local okNode, node = pcall(C_Traits.GetNodeInfo, configID, nodeID)
     if okNode and type(node) == "table" and Readable(node.posX) and type(node.posX) == "number" then
       local ranks = Readable(node.ranksPurchased) and tonumber(node.ranksPurchased) or 0
@@ -129,10 +130,10 @@ end
 -- API, or secret values). Modern clients answer through C_SpecializationInfo;
 -- the classic global returns the points as its fifth value; Forever 1.60
 -- through its trait tree (TraitPoints).
-local function TalentPoints()
+local function TalentPoints(trace)
   local count = C_SpecializationInfo and C_SpecializationInfo.GetNumTalentTabs and C_SpecializationInfo.GetNumTalentTabs()
     or GetNumTalentTabs and GetNumTalentTabs()
-  if not Readable(count) or type(count) ~= "number" or count == 0 then return TraitPoints() end
+  if not Readable(count) or type(count) ~= "number" or count == 0 then return TraitPoints(trace) end
   local points = {}
   for tab = 1, count do
     local spent, name
@@ -154,7 +155,21 @@ local function TalentPoints()
   -- instead. Without a readable trait tree the single tab is of no use either.
   local total = 0
   for _, info in ipairs(points) do total = total + info.spent end
-  if #points < 2 or total == 0 then return TraitPoints() end
+  if #points < 2 or total == 0 then return TraitPoints(trace) end
+  return points
+end
+
+local function SpecializationPoints()
+  if not (Private.HitchCounting and Private.HitchCounting() and Private.StartProfileSystem
+    and Private.StopProfileSystem and Private.HitchCount) then return TalentPoints() end
+  local trace = {nodes=0}
+  Private.StartProfileSystem("specialization talent points")
+  local ok, points = pcall(TalentPoints,trace)
+  Private.StopProfileSystem("specialization talent points")
+  -- Pinned with the shift diagnostics even on crowded frames. The event
+  -- which invalidated the specialization cache can also be unrelated to form.
+  Private.HitchCount("shapeshift: specialization trait node reads (all causes)",trace.nodes)
+  if not ok then error(points,0) end
   return points
 end
 
@@ -203,7 +218,7 @@ local function ComputeSpecialization()
   if not Readable(class) then return nil end
   local trees = treesByClass[class]
   if not trees then return nil end
-  local points = TalentPoints()
+  local points = SpecializationPoints()
   if points then
     local best, bestPoints
     for tab, info in ipairs(points) do

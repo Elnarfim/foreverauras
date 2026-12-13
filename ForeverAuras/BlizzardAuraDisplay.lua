@@ -390,14 +390,19 @@ function Display.GetSavedTrigger(data)
   if trigger and trigger.type == "secretAura" then return trigger end
 end
 
+local function WithoutDisplayFilters(trigger)
+  trigger = CopyTable(trigger)
+  trigger.processedAuraType = nil
+  if trigger.sortMethod == "UnitFrameDebuff" then trigger.sortMethod = "Default" end
+  for _, field in ipairs(Display.processingOptions) do trigger[field[1]] = nil end
+  return trigger
+end
+
 function Display.GetTrigger(data, displayFilters)
   local trigger = Display.GetSavedTrigger(data)
   if trigger then
     if displayFilters then
-      trigger = CopyTable(trigger)
-      trigger.processedAuraType = nil
-      if trigger.sortMethod == "UnitFrameDebuff" then trigger.sortMethod = "Default" end
-      for _, field in ipairs(Display.processingOptions) do trigger[field[1]] = nil end
+      return WithoutDisplayFilters(trigger)
     end
     -- ForeverAuras (1.4.3-dev.7, combat garbage review): "any" is the classification every
     -- new Aura (Modern) trigger is saved with, and it means no classification
@@ -567,19 +572,27 @@ Display.nativeFilters = {
   {L["DISPELLABLE"], L["Dispellable"], L["Dispellable regardless of your or your raid's current abilities."]},
 }
 
-function Display.FilterApplies(key, trigger)
+do
   local buffOnly = {CANCELABLE=true, EXTERNAL_DEFENSIVE=true, BIG_DEFENSIVE=true, IMPORTANT=true, isStealable=true}
   local debuffOnly = {CROWD_CONTROL=true, isPriorityAura=true, isBossAura=true, isRoleAura=true, isBossOrRoleAura=true}
-  return not (buffOnly[key] and trigger.debuffType ~= "HELPFUL") and not (debuffOnly[key] and trigger.debuffType ~= "HARMFUL")
+  function Display.FilterApplies(key, trigger)
+    return not (buffOnly[key] and trigger.debuffType ~= "HELPFUL") and not (debuffOnly[key] and trigger.debuffType ~= "HARMFUL")
+  end
 end
 
 local function FilterString(trigger)
+  local selected = trigger.nativeFilters
+  local nameplateOnly = trigger.includeNameplateOnly and trigger.unit == "nameplate"
+  if not selected and not nameplateOnly and type(trigger.debuffType) == "string" then
+    return trigger.debuffType
+  end
   local filters = {trigger.debuffType}
   for _, field in ipairs(Display.nativeFilters) do
-    local value = (trigger.nativeFilters or {})[field[1]]
+    local value
+    if selected then value = selected[field[1]] end
     if value ~= nil and Display.FilterApplies(field[1], trigger) then filters[#filters + 1] = (value and "" or "!") .. field[1] end
   end
-  if trigger.includeNameplateOnly and trigger.unit == "nameplate" then filters[#filters + 1] = "INCLUDE_NAME_PLATE_ONLY" end
+  if nameplateOnly then filters[#filters + 1] = "INCLUDE_NAME_PLATE_ONLY" end
   return table.concat(filters, "|")
 end
 Display.sortMethods = {
@@ -1047,6 +1060,20 @@ local function UnsupportedGroupCount(data, trigger)
   end
 end
 
+-- Validation only reads its trigger. Keep the usual stripped copy when any
+-- setting would differ; the common case is already in that form.
+local function ValidationTrigger(data)
+  local trigger = Display.GetSavedTrigger(data)
+  if not trigger then return end
+  if trigger.processedAuraType ~= nil or trigger.sortMethod == "UnitFrameDebuff" then
+    return WithoutDisplayFilters(trigger)
+  end
+  for _, field in ipairs(Display.processingOptions) do
+    if trigger[field[1]] ~= nil then return WithoutDisplayFilters(trigger) end
+  end
+  return trigger
+end
+
 function Display.Validate(data)
   if not Display.Eligible(data) then
     if Display.HasTrigger(data) and not eligibleTypes[data.regionType] then
@@ -1057,7 +1084,7 @@ function Display.Validate(data)
   if data.regionType == "progresstexture" and Private.ProgressTextureNative.IsCircular(data.orientation) and not Enum.StatusBarRenderMode then
     return L["This client does not support native circular Progress Textures."]
   end
-  local trigger = Display.GetTrigger(data, true)
+  local trigger = ValidationTrigger(data)
   local countProblem = UnsupportedGroupCount(data, trigger)
   if countProblem then return countProblem end
   local appearanceProblem = Display.ValidateAppearance(Display.PrepareConditionAppearance(data))
@@ -1101,10 +1128,12 @@ function Display.Validate(data)
     return L["Unit-frame debuff sorting requires the Debuff or Dispellable raid debuff classification."]
   end
   if trigger.processedAuraType and not Display.processedTypes[trigger.processedAuraType] then return L["Choose a supported Blizzard classification."] end
-  local nativeKeys = {}
-  for _, field in ipairs(Display.nativeFilters) do nativeKeys[field[1]] = true end
-  for key, value in pairs(trigger.nativeFilters or {}) do
-    if not nativeKeys[key] or type(value) ~= "boolean" then return L["Choose supported Blizzard aura filters."] end
+  if trigger.nativeFilters and next(trigger.nativeFilters) then
+    local nativeKeys = {}
+    for _, field in ipairs(Display.nativeFilters) do nativeKeys[field[1]] = true end
+    for key, value in pairs(trigger.nativeFilters) do
+      if not nativeKeys[key] or type(value) ~= "boolean" then return L["Choose supported Blizzard aura filters."] end
+    end
   end
   if AuraUtil and AuraUtil.IsValidFilterString and not AuraUtil.IsValidFilterString(FilterString(trigger)) then
     return L["This client does not support the selected Blizzard aura filters."]

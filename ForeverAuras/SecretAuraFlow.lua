@@ -3877,13 +3877,17 @@ end
 -- its displays are set to; each display keeps its own strata and level.
 local strataRank = {BACKGROUND = 1, LOW = 2, MEDIUM = 3, HIGH = 4, DIALOG = 5, FULLSCREEN = 6, FULLSCREEN_DIALOG = 7, TOOLTIP = 8}
 
-local function MatchClipStrata(clip, groupRegion)
-  local lowest
+local function RowStrata(data, groupRegion)
+  local strata = Private.frame_strata_types and Private.frame_strata_types[data.frameStrata or 1]
+  return strataRank[strata] and strata or groupRegion:GetFrameStrata()
+end
+
+local function MatchClipStrata(clip, groupRegion, detached)
+  local lowest = detached and RowStrata(detached, groupRegion)
   for _, child in ipairs({clip:GetChildren()}) do
     local data = child.id and WeakAuras.GetData and WeakAuras.GetData(child.id)
     if data then
-      local strata = Private.frame_strata_types and Private.frame_strata_types[data.frameStrata or 1]
-      if not strataRank[strata] then strata = groupRegion:GetFrameStrata() end
+      local strata = RowStrata(data, groupRegion)
       if strataRank[strata] and (not lowest or strataRank[strata] < strataRank[lowest]) then lowest = strata end
     end
   end
@@ -3917,15 +3921,44 @@ local function EnsureClip(group)
   return clip
 end
 
+-- Keep the live group result's framebuffer outside the row clip. Its private
+-- last layer applies the very same window. All other displays, including
+-- options samples, keep the normal clipped parent.
+local function SimpleResultRow(group)
+  if group.sharedFrameLevel or (tonumber(group.blizzardFlowSpacing) or 0) < 0 then return false end
+  local strata
+  for _, id in ipairs(group.controlledChildren or {}) do
+    local child = WeakAuras.GetData(id)
+    if not child or child.regionType ~= "icon" or (child.xOffset or 0) ~= 0 or (child.yOffset or 0) ~= 0 then return false end
+    local nextStrata = child.frameStrata or 1
+    if strata and strata ~= nextStrata then return false end
+    strata = nextStrata
+  end
+  return strata ~= nil
+end
+
+local function RowClipParent(region, clip, group, allowCrop)
+  if not region then return clip end
+  local native = region.blizzardAuraDisplay
+  if clip and native and native.active and native.groupResultOwned == "aggregate"
+    and not (WeakAuras.IsOptionsOpen() and not InCombatLockdown())
+    and (allowCrop == true or allowCrop == nil and region.faGroupRowWindow == clip) then
+    if Display.SetGroupResultRowWindow(region, clip) then return GroupRegion(group) end
+  end
+  if region.faGroupRowWindow then Display.SetGroupResultRowWindow(region, nil) end
+  return clip
+end
+
 -- The frame a display of the group is parented to, or nil for the group itself.
-function Display.FlowClipParent(data)
+function Display.FlowClipParent(data, region)
   local group = Display.FlowGroup(data)
-  if not ClipWanted(group) or KeepsParent(data) then return end
+  if not ClipWanted(group) or KeepsParent(data) then return RowClipParent(region, nil) end
   -- With Centered growth only icons and texts join a legacy row; the rest keep
   -- their own place. A group-owned row takes every display (FlowGroupOwned).
   local inRow = Display.Enabled(data) or Display.FlowNormal(data)
     and (Display.FlowGroupOwned(group) or not GROWTH[GrowthKey(group)].shadow or Display.UsesStand ~= nil and Display.UsesStand(data))
-  if inRow then return EnsureClip(group) end
+  if inRow then return RowClipParent(region, EnsureClip(group), group) end
+  return RowClipParent(region, nil)
 end
 
 local function FlowData(flow)
@@ -4082,7 +4115,7 @@ Display.SharedRowWrapSpacing = 2 * CLIP_MARGIN
 
 function Display.SharedRowOrigin(group, firstRegion, cellHeight)
   local g = GROWTH[GrowthKey(group)]
-  if not firstRegion or not (g == GROWTH.RIGHT or g == GROWTH.CENTER_HORIZONTAL) then return end
+  if not firstRegion or not (g == GROWTH.RIGHT or g == GROWTH.LEFT or g == GROWTH.CENTER_HORIZONTAL) then return end
   local origin, point = RowOrigin(group)
   if not origin or Locked(origin) then return end
   local sx, sy = SnapOffset(origin, point, true)
@@ -4111,7 +4144,13 @@ function Display.SharedRowClip(clip, group, firstRegion, data)
     x = capOrigin - math.floor(length * px / 2 + 0.501) / px
   end
   local g = GROWTH[GrowthKey(group)]
-  SetWindow(clip, g, "TOPLEFT", origin, length, width, height, spacing, point, x, y)
+  if g == GROWTH.LEFT then
+    -- Legacy clip uses the unsnapped first corner. SetWindow rounds the
+    -- margin and nudges the resulting edge onto a physical pixel.
+    SetWindow(clip, g, g.start, origin, length, width, height, spacing)
+  else
+    SetWindow(clip, g, "TOPLEFT", origin, length, width, height, spacing, point, x, y)
+  end
   return true
 end
 
@@ -4141,6 +4180,17 @@ function Display.UpdateFlowClip(group, flows, g)
   local groupRegion = GroupRegion(group)
   if not wanted or not groupRegion then
     if not InCombatLockdown() then
+      -- Grid growth and an empty row both arrive without a flow list.
+      if clip.faHadGroupRowCrop then
+        clip.faHadGroupRowCrop = nil
+        for _, id in ipairs(group.controlledChildren or {}) do
+          local entry = Private.regions[id]
+          local region = entry and entry.region
+          if region and region.faGroupRowWindow == clip and not Display.SetGroupResultRowWindow(region, nil) then
+            clip.faHadGroupRowCrop = true
+          end
+        end
+      end
       for _, child in ipairs({clip:GetChildren()}) do Reparent(child, groupRegion or clip:GetParent()) end
     end
     -- In combat the displays may still be inside it; they leave after combat.
@@ -4152,9 +4202,29 @@ function Display.UpdateFlowClip(group, flows, g)
   end
   if not InCombatLockdown() then
     local inRow = {}
+    local simple, detached
     for _, flow in ipairs(flows or {}) do
       inRow[flow.region] = true
-      if flow.region:GetParent() ~= clip and not KeepsParent(FlowData(flow)) then Reparent(flow.region, clip) end
+      local region = flow.region
+      local current = region:GetParent()
+      local native = region.blizzardAuraDisplay
+      if current ~= clip or region.faGroupRowWindow or native and native.groupResultOwned == "aggregate" then
+        if not KeepsParent(FlowData(flow)) then
+          local allowCrop = false
+          if native and native.groupResultOwned == "aggregate" and g.shadow then
+            local trigger = native.appliedTrigger or Display.GetSavedTrigger(native.data)
+            if trigger and trigger.secretShowOn == "showOnMissing" then
+              if simple == nil then simple = SimpleResultRow(group) end
+              allowCrop = simple
+            end
+          end
+          local parent = RowClipParent(region, clip, group, allowCrop)
+          if current ~= parent then Reparent(region, parent) end
+          if region.faGroupRowWindow == clip then detached = native.data end
+        elseif region.faGroupRowWindow then
+          Display.SetGroupResultRowWindow(region, nil)
+        end
+      end
     end
     -- A centred row's display that could not be copied keeps its own place.
     if g.shadow then
@@ -4165,7 +4235,8 @@ function Display.UpdateFlowClip(group, flows, g)
         end
       end
     end
-    MatchClipStrata(clip, groupRegion)
+    if detached then clip.faHadGroupRowCrop = true end
+    MatchClipStrata(clip, groupRegion, detached)
   end
   -- ForeverAuras: the row's reference display (RechainFlow, rowFlow), where
   -- the old row layout starts; the first chained display when none is noted.

@@ -278,8 +278,8 @@ function SlashCmdList.WeakAuras(input)
   elseif msg == "pfocus" then
     -- ForeverAuras (dev.99): "/fa pfocus <aura name>" breaks one aura's time down in the next profile.
     WeakAuras.ProfileFocus(input:match("^%s*%S+%s+(.-)%s*$"))
-  elseif msg == "exittrace" then
-    Private.ExitTraceCommand(args[1])
+  elseif msg == "exittrace" or msg == "entrytrace" then
+    Private.ExitTraceCommand(args[1], msg)
   elseif msg == "phitch" then
     -- Hitch capture: per-frame breakdown of slow frames, optional threshold in ms.
     -- "/fa phitch login [ms] [seconds]" arms it for the next reload instead.
@@ -580,6 +580,18 @@ Private.memoryRootAccessors["load functions (options)"] = function() return load
 -- (kept on Private: the file's main chunk is at Lua's limit of local variables)
 Private.deferredDisplays = {}
 Private.memoryRootAccessors["deferred displays"] = function() return Private.deferredDisplays end
+-- The load compiler reads .single here, even when the editor left an old .multi.
+-- Other specs of the player's class and unknown IDs must remain eligible.
+function Private.SingleLoadClassMismatch(load, playerClass)
+  if type(load) ~= "table" or load.use_class_and_spec ~= true or type(load.class_and_spec) ~= "table"
+    or not Private.spec_class or type(playerClass) ~= "string" or (issecretvalue and issecretvalue(playerClass)) then
+    return false
+  end
+  local single = load.class_and_spec.single
+  if type(single) ~= "number" and type(single) ~= "string" then return false end
+  local class = Private.spec_class[tonumber(single)]
+  return class ~= nil and class ~= playerClass
+end
 function Private.NeverLoadableHere(data)
   local load = data.load
   if type(load) ~= "table" then return false end
@@ -600,6 +612,7 @@ function Private.NeverLoadableHere(data)
   local _, playerClass = UnitClass("player")
   local _, playerRace = UnitRace("player")
   local playerFaction = UnitFactionGroup("player")
+  if Private.SingleLoadClassMismatch(load, playerClass) then return true end
   if Private.spec_class and playerClass and Excludes("use_class_and_spec", "class_and_spec", function(specId)
     local class = Private.spec_class[specId] or Private.spec_class[tonumber(specId)]
     -- an unknown specialization id is not an exclusion
@@ -1091,8 +1104,8 @@ local function singleTest(arg, trigger, use, name, value, operator, use_exact, c
         -- One test over the whole selection (positives and negatives together),
         -- for arguments whose entries cannot be combined one by one.
         if arg.multiSetTest then
-          local whole = arg.multiSetTest(value.multi, trigger)
-          if whole then return "(" .. whole .. ")" end
+          local whole, setup = arg.multiSetTest(value.multi, trigger)
+          if whole then return "(" .. whole .. ")", setup end
         end
         local test = "(";
         for value, positive in pairs(value.multi) do
@@ -1190,6 +1203,23 @@ local function singleTest(arg, trigger, use, name, value, operator, use_exact, c
   end
 end
 
+-- A prepared display can still be restricted to a different character class.
+-- Keep full scans, direct editor checks and its class event. Ordinary game
+-- events cannot change the outcome of that mandatory class condition.
+function Private.IndexDisplayLoadEvents(id, load, events)
+  for _, eventData in pairs(loadEvents) do eventData[id] = nil end
+  local foreign = load and load.use_class_and_spec == true
+    and Private.SingleLoadClassMismatch(load, select(2, UnitClass("player")))
+  for event in pairs(events) do
+    if not foreign or event == "PLAYER_TALENT_UPDATE" then
+      loadEvents[event] = loadEvents[event] or {}
+      loadEvents[event][id] = true
+    end
+  end
+  loadEvents.SCAN_ALL = loadEvents.SCAN_ALL or {}
+  loadEvents.SCAN_ALL[id] = true
+end
+
 -- Used for the load function, could be simplified a bit
 -- It used to be also used for the generic trigger system
 local function ConstructFunction(prototype, trigger, skipOptional)
@@ -1201,6 +1231,7 @@ local function ConstructFunction(prototype, trigger, skipOptional)
   local init;
   local preambles = ""
   local orConjunctionGroups = {}
+  local needsOptionsPass = false
   if(prototype.init) then
     init = prototype.init(trigger);
   else
@@ -1253,7 +1284,16 @@ local function ConstructFunction(prototype, trigger, skipOptional)
           local caseInsensitive = name and trigger[name.."_caseInsensitive"]
           local use_exact = name and trigger["use_exact_" .. name]
           local use = name and trigger["use_"..name]
-          test = singleTest(arg, trigger, use, name, value, operator, use_exact, caseInsensitive)
+          local setup
+          test, setup = singleTest(arg, trigger, use, name, value, operator, use_exact, caseInsensitive)
+          if setup then preambles = preambles .. setup .. "\n" end
+        end
+
+        -- The editor drops optional tests. With none to drop the generated
+        -- source is identical. Recheck talent controls that can migrate a
+        -- saved single selection while building the first expression.
+        if arg.multiNoSingle or (arg.optional and (test or arg.preamble or arg.debug)) then
+          needsOptionsPass = true
         end
 
         if (arg.preamble) then
@@ -1301,7 +1341,7 @@ local function ConstructFunction(prototype, trigger, skipOptional)
   end
   table.insert(ret, "return true else return false end end");
 
-  return table.concat(ret), events;
+  return table.concat(ret), events, needsOptionsPass;
 end
 
 function WeakAuras.GetActiveConditions(id, cloneId)
@@ -4529,18 +4569,9 @@ function pAdd(data, simpleChange)
         triggerSystem.Add(data);
       end
 
-      local loadFuncStr, events = ConstructFunction(load_prototype, data.load);
-      for event, eventData in pairs(loadEvents) do
-        eventData[id] = nil
-      end
-      for event in pairs(events) do
-        loadEvents[event] = loadEvents[event] or {}
-        loadEvents[event][id] = true
-      end
-      loadEvents["SCAN_ALL"] = loadEvents["SCAN_ALL"] or {}
-      loadEvents["SCAN_ALL"][id] = true
-
-      local loadForOptionsFuncStr = ConstructFunction(load_prototype, data.load, true);
+      local loadFuncStr, events, needsOptionsPass = ConstructFunction(load_prototype, data.load);
+      Private.IndexDisplayLoadEvents(id, data.load, events)
+      local loadForOptionsFuncStr = needsOptionsPass and ConstructFunction(load_prototype, data.load, true) or loadFuncStr;
       local loadFunc = Private.LoadFunction(loadFuncStr, id);
       local loadForOptionsFunc = Private.LoadFunction(loadForOptionsFuncStr, id);
       local triggerLogicFunc;
@@ -4637,17 +4668,11 @@ function WeakAuras.UpdateLoadConditions(data)
   -- The load table changed without pAdd: cached GetData copies are stale.
   Private.InvalidateDataCopies()
   local id = data.id
-  local loadFuncStr, events = ConstructFunction(load_prototype, data.load)
-  local optionsStr = ConstructFunction(load_prototype, data.load, true)
+  local loadFuncStr, events, needsOptionsPass = ConstructFunction(load_prototype, data.load)
+  local optionsStr = needsOptionsPass and ConstructFunction(load_prototype, data.load, true) or loadFuncStr
   loadFuncs[id] = Private.LoadFunction(loadFuncStr, id)
   loadFuncsForOptions[id] = Private.LoadFunction(optionsStr, id)
-  for _, eventData in pairs(loadEvents) do eventData[id] = nil end
-  for event in pairs(events) do
-    loadEvents[event] = loadEvents[event] or {}
-    loadEvents[event][id] = true
-  end
-  loadEvents.SCAN_ALL = loadEvents.SCAN_ALL or {}
-  loadEvents.SCAN_ALL[id] = true
+  Private.IndexDisplayLoadEvents(id, data.load, events)
   db.displays[id] = data
   -- "Not in combat" may have been set or cleared: the secure combat-hide driver
   -- (RegionPrototype.lua) follows it on the region and every clone.
@@ -7702,7 +7727,7 @@ function Private.AnchorFrame(data, region, parent, force)
       xpcall(region.SetParent, Private.GetErrorHandlerId(data.id, L["Anchoring"]), region, wantParent);
       if Private.HitchCount then Private.HitchCount("region SetParent") end
     end
-    local flowClip = Private.BlizzardAuraDisplay.FlowClipParent and Private.BlizzardAuraDisplay.FlowClipParent(data)
+    local flowClip = Private.BlizzardAuraDisplay.FlowClipParent and Private.BlizzardAuraDisplay.FlowClipParent(data, region)
     if flowClip and region:GetParent() ~= flowClip then region:SetParent(flowClip) end
 
     local anchorPoint = data.anchorPoint

@@ -44,15 +44,21 @@ local function HasOrdinary(region)
   return ordinary and ordinary.instances and next(ordinary.instances) ~= nil
 end
 
--- Only a compatible target grid that arrived before its load scan finished
--- gets this second opportunity. The ordinary renderer remains responsible
--- for its displays until the hidden replacement passes its complete check.
-local function ClearLate(late)
-  if lateTargets[late.group.id] ~= late then return end
-  lateTargets[late.group.id], afterCombat[late] = nil, nil
+local function WatchLateLayout(late, host)
+  if late.host == host then return end
   if late.host and late.host.faCheckTargetGridLayout == late.wake then
     late.host.faCheckTargetGridLayout = nil
   end
+  late.host = host
+  if host then host.faCheckTargetGridLayout = late.wake end
+end
+
+-- A compatible grid can wait for its next ordinary build or layout. The
+-- ordinary renderer draws until the hidden replacement passes its checks.
+local function ClearLate(late)
+  if lateTargets[late.group.id] ~= late then return end
+  lateTargets[late.group.id], afterCombat[late] = nil, nil
+  WatchLateLayout(late)
   for region in pairs(late.bound) do
     if region.faLateTargetReady == late.wake then region.faLateTargetReady = nil end
   end
@@ -247,15 +253,20 @@ local function QueueRepair(row)
   QueueRepairTimer()
 end
 
+-- A restricted frame can refuse the method lookup before the call starts.
+local function FrameAction(frame, method, ...)
+  frame[method](frame, ...)
+end
+
 local function FinishRetirement(row)
   -- A refused Hide and a refused disable can coincide in combat. Keep
   -- ownership until one of them succeeds, so stock cannot overlap the row.
-  local hidden = not row.viewport or pcall(row.viewport.Hide, row.viewport)
-  local muted = hidden or (row.slots and pcall(row.viewport.SetAlpha, row.viewport, 0))
+  local hidden = not row.viewport or pcall(FrameAction, row.viewport, "Hide")
+  local muted = hidden or (row.slots and pcall(FrameAction, row.viewport, "SetAlpha", 0))
   -- Without a successful mute, clearing a grid reader would show all
   -- its fallback pictures. Retain ownership and retry at restriction end.
   local disabled = not row.container or (muted or not row.slots)
-    and pcall(row.container.SetEnabled, row.container, false)
+    and pcall(FrameAction, row.container, "SetEnabled", false)
   -- Unassigned grid art lives outside the native reader. Disabling that
   -- reader alone would still leave the grey pictures on screen.
   if muted or (disabled and not row.slots) then
@@ -359,6 +370,13 @@ local function TargetChanged(row)
   assert(accepted == 1, "target refresh refused")
 end
 
+local function ResumeAfterRestrictions()
+  for row in pairs(retiring) do FinishRetirement(row) end
+  for late in pairs(afterCombat) do afterCombat[late] = nil; QueueLate(late) end
+  ScheduleRankUpdate()
+  QueueRepairTimer()
+end
+
 local function OnEvent(_, event)
   if event == "PLAYER_TARGET_CHANGED" or event == "PLAYER_ENTERING_WORLD" then
     for row in pairs(targetRows) do
@@ -369,7 +387,7 @@ local function OnEvent(_, event)
   end
   if event == "PLAYER_ENTERING_WORLD" then
     worldReadyAt = GetTime() + settle
-    QueueRepairTimer()
+    if recoveryEvents and not Restricted() then ResumeAfterRestrictions() end
   elseif event == "PLAYER_LEAVING_WORLD" then
     worldReadyAt = nil
   elseif event == "UI_SCALE_CHANGED" or event == "DISPLAY_SIZE_CHANGED" then
@@ -380,10 +398,7 @@ local function OnEvent(_, event)
       elseif not row.complete then Stop(row, nil, "restrictions began during setup") end
     end
   else
-    for row in pairs(retiring) do FinishRetirement(row) end
-    for late in pairs(afterCombat) do afterCombat[late] = nil; QueueLate(late) end
-    ScheduleRankUpdate()
-    QueueRepairTimer()
+    ResumeAfterRestrictions()
   end
   UpdateEvents()
 end
@@ -393,7 +408,7 @@ UpdateEvents = function()
   local needBuild = constructing > 0
   local needRecovery = next(retiring) ~= nil or next(pendingRankUpdates) ~= nil or firstRepair ~= nil or next(afterCombat) ~= nil
   local needTarget = next(targetRows) ~= nil
-  local needWorld = watchWorld or needTarget
+  local needWorld = watchWorld or needTarget or needRecovery
   if scaleEvents == needScale and buildEvents == needBuild and recoveryEvents == needRecovery
     and worldEvents == needWorld and targetEvents == needTarget then return end
   if not events then
@@ -437,7 +452,9 @@ end
 
 local function Configure(row, region, data)
   local w, h, spacing, limit, px, height = Geometry(row.group, region, data)
-  row.centred = Display.FlowGrowthKey(row.group) == "CENTER_HORIZONTAL"
+  row.growth = Display.FlowGrowthKey(row.group)
+  row.centred = row.growth == "CENTER_HORIZONTAL"
+  row.corner = row.growth == "LEFT" and "TOPRIGHT" or "TOPLEFT"
   if row.centred then
     -- The stock capped row switches to a fixed rounded left edge once it
     -- overflows. A wrapped native line has the same width both at and above
@@ -469,8 +486,9 @@ local function Configure(row, region, data)
   container:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
   container:SetUnit("player")
   container:SetFlowLayoutAxis(AnchorUtil.FlowLayoutAxis.Horizontal)
-  container:SetFlowLayoutAnchorPoint("TOPLEFT")
-  container:SetFlowLayoutGrowthDirection(AnchorUtil.FlowDirection.Right, AnchorUtil.FlowDirection.Down)
+  container:SetFlowLayoutAnchorPoint(row.corner)
+  local horizontal = row.growth == "LEFT" and AnchorUtil.FlowDirection.Left or AnchorUtil.FlowDirection.Right
+  container:SetFlowLayoutGrowthDirection(horizontal, AnchorUtil.FlowDirection.Down)
   container:SetFlowLayoutPadding(0, 0, 0, 0)
   local span = w + (limit - 1) * (w + spacing)
   container:SetFlowLayoutMaximumLineSize(span + (w + spacing) / 2)
@@ -484,9 +502,11 @@ end
 
 local function BuildButton(context, button)
   local container = context.row.container
-  button:SetPoint("TOPLEFT", container, "TOPLEFT", 0, 0)
+  button:SetPoint(context.row.corner, container, context.row.corner, 0, 0)
   local native = Display.BuildNativeButton(container, button, false)
-  native.previewRowOwner = context.region
+  -- Legacy leftward lists round the placement interval but give the
+  -- artwork its authored size for cropping, borders and text.
+  if context.row.growth ~= "LEFT" then native.previewRowOwner = context.region end
   context.buttons[#context.buttons + 1] = native
   context.style(native, context.data, context.region)
 end
@@ -717,6 +737,7 @@ end
 
 
 local function CheckFlow(row, group, resume)
+  assert(row.growth == Display.FlowGrowthKey(group), "row direction changed")
   if resume then
     local plan = Display.SharedRowPlan(group)
     assert(plan and plan.legacy and plan.anchorID == row.plan.anchorID
@@ -740,11 +761,10 @@ local function CheckFlow(row, group, resume)
 end
 
 local function PositionFlow(row, group, first, parent)
-  -- In the old layout RechainFlow snaps the first icon's TOP, including
-  -- its vertical position. Use that same reference for the line and clip.
+  -- RechainFlow snaps the first icon's starting point in the old layout.
   local layout = group
   if row.plan.legacy then
-    layout = {id=first.data.id, selfPoint="TOP", blizzardFlowGrowth=group.blizzardFlowGrowth,
+    layout = {id=first.data.id, selfPoint=row.centred and "TOP" or row.corner, blizzardFlowGrowth=group.blizzardFlowGrowth,
       blizzardFlowUseLimit=true, blizzardFlowLimit=group.blizzardFlowLimit, blizzardFlowSpacing=0}
   end
   local origin, point, x, y = Display.SharedRowOrigin(layout, first.region, row.authoredHeight)
@@ -766,7 +786,7 @@ local function PositionFlow(row, group, first, parent)
   end
   if row.viewport:GetParent() ~= parent.region then row.viewport:SetParent(parent.region) end
   assert(Display.SharedRowClip(row.viewport, layout, first.region, first.data), "row clip unavailable")
-  row.container:SetPoint(row.centred and "TOP" or "TOPLEFT", origin, point, x, y)
+  row.container:SetPoint(row.centred and "TOP" or row.corner, origin, point, x, y)
 end
 
 Commit = function(row, resume)
@@ -812,9 +832,11 @@ Commit = function(row, resume)
       owners[owner.region] = owner
     end
     row.failureMember = nil
-    for region, owner in pairs(row.members) do
-      region.faSharedTargetOwner = owner
-      firstFallback[owner.data] = nil
+    if row.plan.target then
+      for region, owner in pairs(row.members) do
+        region.faSharedTargetOwner = owner
+        firstFallback[owner.data] = nil
+      end
     end
   end
   row.viewport:Show()
@@ -822,8 +844,8 @@ Commit = function(row, resume)
   row.host = parent.region
   hosts[row.host] = row
   row.host.faSharedAuraRowMembers = row.count
+  if row.late then ClearLate(row.late); row.late = nil end
   if row.plan.target then
-    if row.late then ClearLate(row.late); row.late = nil end
     row.host.faCheckTargetGridLayout = AfterTargetLayout
     targetRows[row] = true
   end
@@ -950,18 +972,33 @@ end
 
 local function TryLate(late)
   local group, row = late.group, late.row
-  if WeakAuras.GetData(group.id) ~= group or editorOpen or (suspended and not combatLogin) then
+  if WeakAuras.GetData(group.id) ~= group or (not group.parent) ~= late.player
+    or editorOpen or (suspended and not combatLogin) then
     FailLate(late, "target setup was superseded")
     return
   end
   if not row then
-    if not late.plan then
-      local plan, reason, member = Display.SharedGridPlan(group, true)
-      if not plan or not plan.target then
-        FailLate(late, reason or "incompatible target grid", member)
+    if not late.plan or late.player then
+      -- Target layout requires every configured member. A personal grid
+      -- uses the current loaded, shown subset, which may change while waiting.
+      local plan, reason, member = Display.SharedGridPlan(group, not late.player)
+      late.plan = plan
+      late.waitingMember = nil
+      if not plan then
+        if late.player and reason == "player grid member not ready" then
+          -- Only this member's registration, load or show can advance the plan.
+          late.waitingMember = member
+          WatchLateLayout(late)
+          local entry = Private.regions[member]
+          if entry and entry.region then
+            BindLate(late, entry.region)
+            WatchMember(entry.region)
+          end
+        else
+          FailLate(late, reason or "incompatible grid", member)
+        end
         return
       end
-      late.plan = plan
       for _, data in ipairs(plan.members) do
         local entry = Private.regions[data.id]
         if entry and entry.region then BindLate(late, entry.region) end
@@ -969,25 +1006,32 @@ local function TryLate(late)
     end
     local host = Private.regions[group.id]
     if not host or not host.region then return end
-    if late.host ~= host.region then
-      if late.host and late.host.faCheckTargetGridLayout == late.wake then late.host.faCheckTargetGridLayout = nil end
-      late.host = host.region
-      late.host.faCheckTargetGridLayout = late.wake
-    end
+    host = host.region
+    if not late.player then WatchLateLayout(late, host) end
     -- Wait for the normal load and layout callbacks. An optional cell may
     -- remain unloaded for the whole session; there is no periodic timer.
     for _, data in ipairs(late.plan.members) do
       local entry = Private.regions[data.id]
       local region = entry and entry.region
-      if not region or Private.loaded[data.id] ~= true then return end
-      if not region.toShow or not ExplicitlyShown(region) then return end
-      if not Display.CanTakeTargetOrdinary(region, data) then return end
-      local points = late.host.controlledChildren and late.host.controlledChildren[data.id]
+      if not region or Private.loaded[data.id] ~= true or not region.toShow or not ExplicitlyShown(region)
+        or not Display.CanTakeTargetOrdinary(region, data) then
+        if late.player then WatchLateLayout(late) end
+        return
+      end
+      local points = host.controlledChildren and host.controlledChildren[data.id]
       local cp = points and points[""]
-      if late.host:IsSuspended() or not cp or not cp.regionData or not cp.regionData.shown then return end
+      if host:IsSuspended() or not cp or not cp.regionData or (late.player and not ExplicitlyShown(cp))
+        or (not late.player and not cp.regionData.shown) then
+        WatchLateLayout(late, host)
+        return
+      end
     end
-    local plan, reason, member = Display.SharedGridPlan(group)
-    if not plan then FailLate(late, reason or "incompatible target grid", member); return end
+    local plan = late.plan
+    if not late.player then
+      local reason, member
+      plan, reason, member = Display.SharedGridPlan(group)
+      if not plan then FailLate(late, reason or "incompatible target grid", member); return end
+    end
     row = StartRow(group, plan)
     late.row, row.late, row.promotion = row, late, true
   end
@@ -998,7 +1042,7 @@ local function TryLate(late)
   if data then
     local entry = Private.regions[data.id]
     assert(entry and entry.region and Private.loaded[data.id] == true and WeakAuras.GetData(data.id) == data,
-      "target member changed during setup")
+      "grid member changed during setup")
     row.failureMember = data.id
     Add(row, entry.region, data, index)
     row.failureMember = nil
@@ -1013,7 +1057,7 @@ AdvanceLate = function(late)
   if lateTargets[late.group.id] ~= late then return end
   if Restricted() then afterCombat[late] = true; UpdateEvents(); return end
   local ok, err = pcall(TryLate, late)
-  if not ok then FailLate(late, "preparing the target reader", nil, err) end
+  if not ok then FailLate(late, late.player and "preparing the player reader" or "preparing the target reader", nil, err) end
 end
 
 QueueLate = function(late)
@@ -1023,16 +1067,26 @@ QueueLate = function(late)
   end
 end
 
+-- pAdd also finishes for a saved sibling whose load is now known to be
+-- inactive. It has no region to send a build or show notification.
+Private.callbacks:RegisterCallback("Add", function(_, _, id, data)
+  local late = data and data.parent and lateTargets[data.parent]
+  if late and late.waitingMember == id then QueueLate(late) end
+end)
+
 local function ArmLate(data, region)
   if editorOpen or (suspended and not combatLogin) or not data or not data.parent then return false end
   local group = WeakAuras.GetData(data.parent)
-  if not group or not group.parent or group.regionType ~= "dynamicgroup" or group.grow ~= "GRID"
+  if not group or group.regionType ~= "dynamicgroup" or group.grow ~= "GRID"
     or excluded[group] or rows[group.id] then return false end
   local trigger = Display.GetSavedTrigger(data)
-  if not trigger or trigger.unit ~= "target" or trigger.debuffType ~= "HARMFUL" then return false end
+  if not trigger then return false end
+  if group.parent then
+    if trigger.unit ~= "target" or trigger.debuffType ~= "HARMFUL" then return false end
+  elseif trigger.unit ~= "player" or trigger.debuffType ~= "HELPFUL" then return false end
   local late = lateTargets[group.id]
   if not late then
-    late = {group=group, bound=setmetatable({}, {__mode="k"})}
+    late = {group=group, player=not group.parent, bound=setmetatable({}, {__mode="k"})}
     late.advance = function() AdvanceLate(late) end
     late.wake = function() if not late.row then QueueLate(late) end end
     lateTargets[group.id] = late
@@ -1083,7 +1137,7 @@ function Display.SharedRowTry(region, data, style)
           plan = candidate
           if not plan then
             local transient = reason == "member not loaded at check" or reason == "member region unavailable"
-              or reason == "member not marked to show at check"
+              or reason == "member not marked to show at check" or reason == "player grid member not ready"
             if not transient or not ArmLate(data, region) then Exclude(group, reason or "grid configuration is ineligible", member) end
           end
         else
@@ -1117,10 +1171,11 @@ function Display.SharedRowTry(region, data, style)
         local reason = Private.loaded[id] ~= true and "member not loaded at initial setup"
           or (not entry or not entry.region) and "member frame missing at initial setup"
           or "member frame not explicitly shown at initial setup"
-        if not plan.target or not ArmLate(data, region) then Exclude(group, reason, id) end
+        if not plan.slots or not ArmLate(data, region) then Exclude(group, reason, id) end
         return false
       end
       if entry and HasOrdinary(entry.region) then
+        if plan.slots and not plan.target and ArmLate(data, region) then return false end
         local fallback = firstFallback[planned]
         Exclude(group, fallback and fallback.reason or "ordinary reader already present before shared setup", id)
         return false
@@ -1195,7 +1250,7 @@ function Display.SharedRowBeforeEdit(data)
   if not data then return end
   for _, late in pairs(lateTargets) do
     local group = late.group
-    if group.id == data.id or group.id == data.parent or group.parent == data.id
+    if group.id == data.id or group.id == data.parent or group.parent == data.id or late.waitingMember == data.id
       or late.plan and late.plan.indices[data.id] then
       FailLate(late, "waiting target grid edited", data.id)
     end
@@ -1221,7 +1276,7 @@ function Display.SharedRowBeforeEdit(data)
   if children then for child in pairs(children) do Stop(child, nil, "ancestor edited", data.id) end end
 end
 
--- Only an already committed legacy centred row or fixed grid can survive a preview.
+-- Only an already committed legacy row or fixed grid can survive a preview.
 -- Do not allocate a replacement pool on close. Stop remains the fallback
 -- for a real edit, a missing member, changed geometry or a client refusal.
 local function Park(row)
@@ -1273,6 +1328,16 @@ function Display.SharedRowResumeEditor()
 end
 
 -- Called only on request. Do not rerun eligibility or inspect native aura data.
+function Private.SharedPlayerGridCounts()
+  local counts = {}
+  for id, row in pairs(rows) do
+    if row.slots and row.complete and not row.parked and not row.plan.target then
+      counts[id] = row.count
+    end
+  end
+  return counts
+end
+
 function WeakAuras.GetSharedTargetStatus(id)
   local group = WeakAuras.GetData(id)
   if not group then return 0, "group not found" end

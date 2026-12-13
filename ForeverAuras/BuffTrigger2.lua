@@ -1973,7 +1973,9 @@ local function DeactivateScanFuncs(toDeactivate)
       local matches = GetSubTable(matchDataByTrigger, id, triggernum, unit)
       if (matches) then
         for index, match in pairs(matches) do
-          match.auras[id][triggernum] = nil
+          local owners = match.auras[id]
+          owners[triggernum] = nil
+          if not next(owners) then match.auras[id] = nil end
         end
         matchDataByTrigger[id][triggernum][unit] = nil
         matchDataChanged[id] = matchDataChanged[id] or {}
@@ -2321,6 +2323,7 @@ local function RecheckActive(triggerInfo, unit, unitsToRemoveScan)
       activeGroupScanFuncs[unit][triggerInfo] = nil
       matchDataChanged[triggerInfo.id] = matchDataChanged[triggerInfo.id] or {}
       matchDataChanged[triggerInfo.id][triggerInfo.triggernum] = true
+      return true
     end
   end
 end
@@ -2328,9 +2331,13 @@ end
 local function RecheckActiveForUnitType(unitType, unit, unitsToRemoveScan)
   if groupScanFuncs[unitType] then
     for i, triggerInfo in ipairs(groupScanFuncs[unitType]) do
-      RecheckActive(triggerInfo, unit, unitsToRemoveScan)
+      local removed = RecheckActive(triggerInfo, unit, unitsToRemoveScan)
+      if removed and not unitsToRemoveScan then
+        unitsToRemoveScan = {[unit] = {[triggerInfo] = true}}
+      end
     end
   end
+  return unitsToRemoveScan
 end
 
 local Buff2Frame = CreateFrame("Frame")
@@ -2374,6 +2381,17 @@ local function EventHandler(frame, event, arg1, arg2, ...)
       end
     else
       ScanUnit(time, arg1)
+    end
+    Private.StopProfileSystem("bufftrigger2 - ".. event)
+    return
+  end
+
+  -- Flags and names revisit a single member. Only links that actually ceased
+  -- to match need the deferred cleanup, after every trigger has been checked.
+  if event == "UNIT_FLAGS" or event == "PLAYER_FLAGS_CHANGED" or event == "UNIT_NAME_UPDATE" then
+    if Private.multiUnitUnits.group[arg1] then
+      local removed = RecheckActiveForUnitType("group", arg1)
+      if removed then DeactivateScanFuncs(removed) end
     end
     Private.StopProfileSystem("bufftrigger2 - ".. event)
     return
@@ -2435,9 +2453,7 @@ local function EventHandler(frame, event, arg1, arg2, ...)
       end
     end
     ScanGroupRoleScanFunc(matchDataChanged)
-  elseif event == "UNIT_FLAGS" or event == "UNIT_NAME_UPDATE" or event == "PLAYER_FLAGS_CHANGED"
-      or event == "PARTY_MEMBER_ENABLE" or event == "PARTY_MEMBER_DISABLE"
-  then
+  elseif event == "PARTY_MEMBER_ENABLE" or event == "PARTY_MEMBER_DISABLE" then
     if event == "PARTY_MEMBER_ENABLE" then
       unitVisible[arg1] = true
     elseif event == "PARTY_MEMBER_DISABLE" then
@@ -2857,25 +2873,31 @@ function BuffTrigger.LoadDisplays(toLoad)
 end
 
 
-function BuffTrigger.UnloadDisplays(toUnload)
-  local updateGroupScanFuncs = false
-  -- Each table is walked once for the whole batch, not once per aura:
-  -- entering or leaving combat can unload dozens of auras at once.
-  UnloadAura(scanFuncName, toUnload)
-  UnloadAura(scanFuncSpellId, toUnload)
-  UnloadGeneral(scanFuncGeneral, toUnload)
-
-  UnloadAura(scanFuncNameGroup, toUnload)
-  UnloadAura(scanFuncSpellIdGroup, toUnload)
-  UnloadGeneral(scanFuncGeneralGroup, toUnload)
-
-  UnloadGeneral(scanFuncNameMulti, toUnload)
-  UnloadGeneral(scanFuncSpellIdMulti, toUnload)
-
-  for unit, unitData in pairs(unitExistScanFunc) do
+local function ReleaseMatches(toUnload)
+  -- On combat changes most retiring displays have no Legacy matches or
+  -- one trigger's matches. The assignment index already names their records.
+  local indexed = not next(matchDataMulti)
+  if indexed then
     for id in pairs(toUnload) do
-      unitData[id] = nil
+      local triggers = matchDataByTrigger[id]
+      local first = triggers and next(triggers)
+      -- Multiple triggers can all point at the same large set of records.
+      -- Keep the single existing sweep in that case.
+      if first and next(triggers, first) then indexed = false; break end
     end
+  end
+  if indexed then
+    for id in pairs(toUnload) do
+      local triggers = matchDataByTrigger[id]
+      if triggers then
+        for _, units in pairs(triggers) do
+          for _, matches in pairs(units) do
+            for _, match in pairs(matches) do match.auras[id] = nil end
+          end
+        end
+      end
+    end
+    return
   end
 
   for unit, unitData in pairs(matchData) do
@@ -2897,6 +2919,29 @@ function BuffTrigger.UnloadDisplays(toUnload)
       end
     end
   end
+end
+
+function BuffTrigger.UnloadDisplays(toUnload)
+  -- Each table is walked once for the whole batch, not once per aura:
+  -- entering or leaving combat can unload dozens of auras at once.
+  UnloadAura(scanFuncName, toUnload)
+  UnloadAura(scanFuncSpellId, toUnload)
+  UnloadGeneral(scanFuncGeneral, toUnload)
+
+  UnloadAura(scanFuncNameGroup, toUnload)
+  UnloadAura(scanFuncSpellIdGroup, toUnload)
+  UnloadGeneral(scanFuncGeneralGroup, toUnload)
+
+  UnloadGeneral(scanFuncNameMulti, toUnload)
+  UnloadGeneral(scanFuncSpellIdMulti, toUnload)
+
+  for unit, unitData in pairs(unitExistScanFunc) do
+    for id in pairs(toUnload) do
+      unitData[id] = nil
+    end
+  end
+
+  ReleaseMatches(toUnload)
 
   for id in pairs(toUnload) do
     groupRoleScanFunc[id] = nil

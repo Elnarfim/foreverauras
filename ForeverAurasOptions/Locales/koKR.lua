@@ -1,4 +1,5 @@
--- Modified for ForeverAuras, 2026-09-18.
+-- Modified for ForeverAuras, 2026-12-12.
+-- Credit: Elnarfim
 if not WeakAuras.IsLibsOK() then return end
 
 if (GAME_LOCALE or GetLocale()) ~= "koKR" then
@@ -106,19 +107,12 @@ local L = WeakAuras.L
 |cffff0000Note|r: Without a direct relationship to actual unitIDs, results may vary.
 
 |cffffff00*|r Yellow Unit settings can match multiple units and will default to being active even while no affected units are found without a Unit Count or Match Count setting.]=] ] = [=[• |cff00ff00플레이어|r, |cff00ff00대상|r, |cff00ff00주시 대상|r 및 |cff00ff00소환수|r는 각각의 유닛ID에 직접 대응됩니다.
-
 • |cff00ff00유닛 직접 지정|r으로 추적할 유닛ID를 직접 입력할 수 있습니다.
-
 |cffff0000참고|r: 게임에선 모든 유닛ID에 대해 이벤트를 발동하지 않으므로 일부 유닛ID는 이 활성 조건에서 추적되지 않습니다.
-
 • |cffffff00파티|r, |cffffff00공격대|r, |cffffff00우두머리|r, |cffffff00투기장|r 및 |cffffff00이름표|r는 여러개의 유닛ID와 일치할 수 있습니다.
-
 • |cffffff00스마트 그룹|r은 현재 그룹 형태에 맞춰 조정되는데 그룹이 아니면 "player", 파티일 때 "party" 유닛 ("player" 포함), 공격대일 때 "raid" 유닛으로 맞춰집니다.
-
 • |cffffff00다중 대상|r은 오라가 걸린 유닛 추적을 위해 유닛ID보다 전투 로그 이벤트를 먼저 사용해보려 할 것입니다.
-
 |cffff0000참고|r: 실제 유닛ID와 직접적인 관계가 없기 때문에 다른 결과가 나올 수 있습니다.
-
 
 |cffffff00*|r 노란색 유닛 설정은 여러개의 유닛과 일치할 수 있으며 유닛 수 또는 조건 일치 유닛 수 설정이 적용되지 않은 경우, 오라에 걸린 유닛이 없어도 기본적으로 활성화 상태를 유지합니다.]=]
 	L["A 20x20 pixels icon"] = "20x20 픽셀 아이콘"
@@ -128,7 +122,8 @@ local L = WeakAuras.L
 	L["A 64x64 pixels icon"] = "64x64 픽셀 아이콘"
 	L["A group that dynamically controls the positioning of its children"] = "자식 위크오라의 위치를 동적으로 제어하는 그룹입니다"
 	L[ [=[A timer will automatically be displayed according to default Interface Settings (overridden by some addons).
-Enable this setting if you want this timer to be hidden, or when using a WeakAuras text to display the timer]=] ] = "타이머가 기본 인터페이스 설정(일부 애드온에 의해 설정이 무시됨)에 따라 자동으로 표시됩니다. 이 타이머를 숨기거나 ForeverAuras의 텍스트를 사용해서 표시하고 싶으면 이 설정을 켜세요."
+Enable this setting if you want this timer to be hidden, or when using a WeakAuras text to display the timer]=] ] = [=[타이머가 기본 인터페이스 설정(일부 애드온에 의해 설정이 변경된)에 따라 자동으로 표시됩니다.
+이 타이머를 숨기거나 ForeverAuras의 텍스트를 사용해서 표시하고 싶으면 이 설정을 켜세요.]=]
 	L["A Unit ID (e.g., party1)."] = "유닛 ID입니다. (party1 같은식)"
 	L["Ace: Funkeh, Nevcairiel"] = "Ace: Funkeh, Nevcairiel"
 	L["Active Aura Filters and Info"] = "활성화된 오라의 필터 및 정보"
@@ -175,8 +170,7 @@ Enable this setting if you want this timer to be hidden, or when using a WeakAur
 	L["Animates progress changes"] = "진행 상태의 변화를 부드럽게 표현합니다"
 	L["Animation End"] = "애니메이션 종료 시점"
 	L["Animation Mode"] = "애니메이션 모드"
-	L["Animation relative duration description"] = [=[
-디스플레이 지속시간의 비율로 애니메이션 지속시간을 설정합니다, 분수 (1/2), 백분율 (50%), 또는 소수 (0.5)로 표현합니다.
+	L["Animation relative duration description"] = [=[디스플레이 지속시간의 비율로 애니메이션 지속시간을 설정합니다, 분수 (1/2), 백분율 (50%), 또는 소수 (0.5)로 표현합니다.
 |cFFFF0000참고:|r 디스플레이가 진행 시간이 없으면 (비-지속적 이벤트 활성 조건, 지속시간이 없는 오라, 등등), 애니메이션은 재생되지 않습니다.
 
 |cFF4444FF예시:|r
@@ -194,12 +188,12 @@ Enable this setting if you want this timer to be hidden, or when using a WeakAur
 	L["At the same position as Blizzard's spell alert"] = "블리자드의 주문 경보와 같은 위치"
 	L["Attach to Foreground"] = "전경에 붙임"
 	L[ [=[Aura is
-Off Screen]=] ] = "위크오라가 화면 밖에 있습니다"
+Off Screen]=] ] = [=[위크오라가
+화면 밖입니다]=]
 	L["Aura Name Pattern"] = "오라 이름 패턴"
 	L["Aura Order"] = "위크오라 정렬"
 	L["Aura received from: %s"] = "위크오라 전송자: %s"
 	L["Aura: '%s'"] = "오라: '%s'"
-	L["Auto-Clone (Show All Matches)"] = "자동 복제 (일치하는걸 전부 표시)"
 	L["Automatic length"] = "자동 길이 조정"
 	L["Backdrop Color"] = "배경막 색"
 	L["Backdrop in Front"] = "앞쪽 배경"
@@ -218,7 +212,6 @@ Off Screen]=] ] = "위크오라가 화면 밖에 있습니다"
 	L["Border Color"] = "테두리색"
 	L["Border in Front"] = "앞쪽 테두리"
 	L["Border Inset"] = "테두리 삽입"
-	L["Border Offset"] = "테두리 위치 조정"
 	L["Border Settings"] = "테두리 설정"
 	L["Border Size"] = "테두리 크기"
 	L["Border Style"] = "테두리 스타일"
@@ -287,14 +280,14 @@ Off Screen]=] ] = "위크오라가 화면 밖에 있습니다"
 	L["Custom Text Update Throttle"] = "사용자 정의 텍스트 업데이트 주기"
 	L["Custom Trigger"] = "사용자 정의 활성 조건"
 	L["Custom trigger event tooltip"] = [=[사용자 정의 활성 조건 확인에 사용할 이벤트를 선택하세요. 쉼표나 공백으로 여러 이벤트를 지정할 수 있습니다.
-
 • "UNIT" 이벤트는 콜론을 사용해 등록할 유닛 ID를 정할 수 있습니다.
 "nameplate", "group", "raid", "party", "arena", "boss"와 같은 유닛 유형을 유닛ID로 사용할 수 있습니다.
 • "CLEU"를 COMBAT_LOG_EVENT UNFILTERED 대신 사용할 수 있고 받고 싶은 "서브이벤트"를 콜론으로 구분해서 지정할 수 있습니다.
 • "TRIGGER" 키워드에 콜론으로 활성 조건 번호를 나누어 지정하면 해당 활성 조건이 업데이트될 때 사용자 정의 활성 조건도 같이 업데이트됩니다.
 
 |cFF4444FF예시:|r
-UNIT_POWER_UPDATE:player, UNIT_AURA:nameplate:group PLAYER_TARGET_CHANGED CLEU:SPELL_CAST_SUCCESS TRIGGER:3:1]=]
+UNIT_POWER_UPDATE:player, UNIT_AURA:nameplate:group PLAYER_TARGET_CHANGED CLEU:SPELL_CAST_SUCCESS TRIGGER:3:1
+]=]
 	L["Custom trigger status tooltip"] = [=[사용자 정의 활성 조건 확인에 사용할 이벤트를 선택하세요. 쉼표나 공백으로 여러 이벤트를 지정할 수 있습니다.
 
 • "UNIT" 이벤트는 콜론을 사용해 등록할 유닛 ID를 정할 수 있습니다.
@@ -305,7 +298,8 @@ UNIT_POWER_UPDATE:player, UNIT_AURA:nameplate:group PLAYER_TARGET_CHANGED CLEU:S
 이 활성 조건은 상태(Status) 유형이므로 지정된 이벤트가 인자가 없어도 WeakAuras에 의해 호출될 수 있습니다.
 
 |cFF4444FF예시:|r
-UNIT_POWER_UPDATE:player, UNIT_AURA:nameplate:group PLAYER_TARGET_CHANGED CLEU:SPELL_CAST_SUCCESS TRIGGER:3:1]=]
+UNIT_POWER_UPDATE:player, UNIT_AURA:nameplate:group PLAYER_TARGET_CHANGED CLEU:SPELL_CAST_SUCCESS TRIGGER:3:1
+]=]
 	L["Custom trigger Update Throttle"] = "사용자 정의 활성 조건 업데이트 주기"
 	L["Custom Trigger: Ignore Lua Errors on OPTIONS event"] = "사용자 정의 활성 조건: OPTIONS 이벤트에서 Lua 오류 무시"
 	L["Custom Trigger: Send fake events instead of STATUS event"] = "사용자 정의 활성 조건: STATUS 이벤트 대신 가짜 이벤트 보내기"
@@ -403,7 +397,6 @@ UNIT_POWER_UPDATE:player, UNIT_AURA:nameplate:group PLAYER_TARGET_CHANGED CLEU:S
 	L["Filter by Arena Spec"] = "투기장 전문화별 필터"
 	L["Filter by Class"] = "직업별 필터"
 	L["Filter by Group Role"] = "그룹 역할별 필터"
-	L["Filter by Hostility"] = "적/아군 필터"
 	L["Filter by Npc ID"] = "NPC ID별 필터"
 	L["Filter by Raid Role"] = "공격대 역할별 필터"
 	L["Filter by Specialization"] = "전문화별 필터"
@@ -411,8 +404,10 @@ UNIT_POWER_UPDATE:player, UNIT_AURA:nameplate:group PLAYER_TARGET_CHANGED CLEU:S
 	L[ [=[Filter formats: 'Name', 'Name-Realm', '-Realm'.
 
 Supports multiple entries, separated by commas
-Can use \ to escape -.]=] ] = [=[필터 형식: '이름', '이름-서버', '-서버'. 여러 항목을 지원하며, 각 항목은 쉼표로 구분합니다.
--는 앞에 \를 사용해 이스케이프 처리하면 입력할 수 있습니다.]=]
+Can use \ to escape -.]=] ] = [=[필터 형식: '이름', '이름-서버', '-서버' 입니다.
+
+여러 항목을 지원하며 각 항목은 쉼표로 구분합니다
+-를 이스케이프 처리하려면 \를 사용하세요.]=]
 	L[ [=[Filter to only dispellable de/buffs of the given type(s)
 Bleed classification via LibDispel]=] ] = [=[여러 속성 중 해제가 되는 버프/디버프만 걸러냅니다
 출혈은 LibDispel을 통해서 분류됩니다]=]
@@ -430,7 +425,6 @@ Bleed classification via LibDispel]=] ] = [=[여러 속성 중 해제가 되는 
 	L["Frame Rate"] = "프레임 속도"
 	L["Frame Strata"] = "프레임 층"
 	L["Frame Width"] = "프레임 너비"
-	L["Full Bar"] = "전체 바"
 	L["Full Circle"] = "원 꽉 참"
 	L["Global Conditions"] = "전역 조건"
 	L["Glow %s"] = "반짝임 %s"
@@ -461,14 +455,14 @@ Bleed classification via LibDispel]=] ] = [=[여러 속성 중 해제가 되는 
 |cFF00CC00= 100%%|r는 '%s' 종류의 유닛이 전부 오라에 걸리면 작동합니다
 |cFF00CC00!= 2|r는 '%s' 종류의 유닛 2개가 오라에 걸렸을 때만 빼고 작동합니다
 |cFF00CC00<= 0.8|r '%s' 종류의 유닛 80%% 이하가 오라에 걸리면 작동합니다 (파티원 5명 중 4명, 공대원 10명 중 8명 또는 25명 중 20명)
-|cFF00CC00> 1/2|r '%s' 종류의 유닛 과반이 오라에 걸리면 작동합니다]=]
+|cFF00CC00> 1/2|r '%s' 종류의 유닛 과반이 오라에 걸리면 작동합니다
+]=]
 	L["Group by Frame"] = "프레임별로 그룹 형성"
 	L["Group Description"] = "그룹 설명"
 	L["Group Icon"] = "그룹 아이콘"
 	L["Group key"] = "그룹 키"
 	L["Group Options"] = "그룹 옵션"
 	L["Group player(s) found"] = "파티원 (공격대원) 발견"
-	L["Group Role"] = "그룹 역할"
 	L["Group Scale"] = "그룹 크기"
 	L["Group Settings"] = "그룹 설정"
 	L["Hawk"] = "매"
@@ -506,9 +500,7 @@ Bleed classification via LibDispel]=] ] = [=[여러 속성 중 해제가 되는 
 	L["Ignore Wago updates"] = "Wago 업데이트 무시"
 	L["Ignored"] = "무시됨"
 	L["Ignored Aura Name"] = "오라 이름 무시"
-	L["Ignored Exact Spell ID(s)"] = "정확한 주문 ID 무시 (여럿 가능)"
 	L["Ignored Name(s)"] = "이름 무시 (여럿 가능)"
-	L["Ignored Spell ID"] = "무시된 주문 ID"
 	L["Import"] = "가져오기"
 	L["Import / Export"] = "가져오기 / 내보내기"
 	L["Import a display from an encoded string"] = "암호화된 문자열에서 디스플레이를 가져옵니다"
@@ -588,14 +580,11 @@ Bleed classification via LibDispel]=] ] = [=[여러 속성 중 해제가 되는 
 	L["Move Up"] = "위로 이동"
 	L["Moving auras: "] = "위크오라 이동중: "
 	L["Multiple Displays"] = "다중 디스플레이"
-	L["Multiselect ignored tooltip"] = [=[
-|cFFFF0000무시|r - |cFF777777단일|r - |cFF777777여럿|r
+	L["Multiselect ignored tooltip"] = [=[|cFFFF0000무시|r - |cFF777777단일|r - |cFF777777여럿|r
 이 옵션은 디스플레이를 불러올 때 조건으로 사용되지 않습니다]=]
-	L["Multiselect multiple tooltip"] = [=[
-|cFF777777무시|r - |cFF777777단일|r - |cFF00FF00여럿|r
+	L["Multiselect multiple tooltip"] = [=[|cFF777777무시|r - |cFF777777단일|r - |cFF00FF00여럿|r
 일치하는 값을 무엇이든 선택할 수 있습니다]=]
-	L["Multiselect single tooltip"] = [=[
-|cFF777777무시|r - |cFF00FF00단일|r - |cFF777777여럿|r
+	L["Multiselect single tooltip"] = [=[|cFF777777무시|r - |cFF00FF00단일|r - |cFF777777여럿|r
 일치하는 값을 하나만 선택할 수 있습니다]=]
 	L["Must be a power of 2"] = "2의 제곱이어야 합니다"
 	L["Name - The name of the display (usually an aura name), or the display's ID if there is no dynamic name"] = "이름 - 이 디스플레이의 이름이며 (일반적으론 오라 이름) 동적 이름이 없을땐 ID가 됩니다"
@@ -627,7 +616,7 @@ every 3 events starting from 2nd and ending at 11th: 2-11/3]=] ] = [=[이벤트 
 값의 범위를 정할 수 있습니다
 쉼표나 공백으로 구분해서 여러 값을 가질 수 있습니다
 
-예:
+예시:
 2번 5번 6번 이벤트: 2, 5, 6
 2번부터 6번까지: 2-6
 2개의 이벤트마다: /2
@@ -644,7 +633,6 @@ every 3 events starting from 2nd and ending at 11th: 2-11/3]=] ] = [=[이벤트 
 	L["Only Match auras cast by a player (not an npc)"] = "(NPC가 아닌) 플레이어가 시전한 오라만 걸러냅니다"
 	L["Only match auras cast by people other than the player or their pet"] = "나 또는 내 소환수 말고 다른 사람이 시전한 오라만 걸러냅니다"
 	L["Only match auras cast by the player or their pet"] = "나 또는 내 소환수가 시전한 오라만 걸러냅니다"
-	L["Operator"] = "연산자"
 	L["Option %i"] = "옵션 %i"
 	L["Option key"] = "옵션 키"
 	L["Option Type"] = "옵션 종류"
@@ -674,7 +662,6 @@ every 3 events starting from 2nd and ending at 11th: 2-11/3]=] ] = [=[이벤트 
 	L["Player Spells found:"] = "플레이어 주문 발견:﻿"
 	L["Portrait Zoom"] = "초상화 확대"
 	L["Position and Size Settings"] = "위치 및 크기 설정"
-	L["Preferred Match"] = "우선 표시 대상"
 	L["Premade Auras"] = "미리 제작된 위크오라"
 	L["Premade Snippets"] = "미리 제작된 스니펫"
 	L["Preparing auras: "] = "위크오라 준비중:"
@@ -747,13 +734,9 @@ every 3 events starting from 2nd and ending at 11th: 2-11/3]=] ] = [=[이벤트 
 	L["Shift-click to create chat link"] = "Shift+클릭으로 대화창 링크 생성"
 	L["Show \"Edge\""] = "\"경계\" 표시"
 	L["Show \"Swipe\""] = "\"쿨타임 진행\" 부분 표시"
-	L["Show and Clone Settings"] = "표시 및 복제 설정"
-	L["Show Border"] = "테두리 표시"
 	L["Show Circular Texture"] = "테두리 텍스처 표시"
 	L["Show Debug Logs"] = "디버그 로그 보기"
 	L["Show Glow"] = "반짝임 표시"
-	L["Show Icon"] = "아이콘 표시"
-	L["Show If Unit Does Not Exist"] = "유닛이 없으면 표시"
 	L["Show Linear Texture"] = "직진 텍스처 표시"
 	L["Show Matches for"] = "표시 조건"
 	L["Show Matches for Units"] = "유닛별로 일치하는 조건 표시"
@@ -804,7 +787,6 @@ every 3 events starting from 2nd and ending at 11th: 2-11/3]=] ] = [=[이벤트 
 	L["Spark Settings"] = "섬광 설정"
 	L["Spark Texture"] = "섬광 텍스처"
 	L["Specific Currency ID"] = "화폐 ID 지정"
-	L["Spell Selection Filters"] = "주문 선정 필터"
 	L["Spells found:"] = "발견된 주문:"
 	L["Stack Info"] = "중첩 정보"
 	L["Stacks - The number of stacks of an aura (usually)"] = "중첩 - 오라의 중첩 갯수입니다 (일반적으로)"
@@ -853,13 +835,16 @@ every 3 events starting from 2nd and ending at 11th: 2-11/3]=] ] = [=[이벤트 
 	L["This adds %role, %roleIcon as text replacements. Does nothing if the unit is not a group member."] = "이 옵션을 켜면 텍스트 대체 코드에 %role, %roleIcon이 추가됩니다. 유닛이 그룹에 없으면 작동하지 않습니다."
 	L["This adds %tooltip, %tooltip1, %tooltip2, %tooltip3 and %tooltip4 as text replacements and also allows filtering based on the tooltip content/values."] = "이 옵션을 켜면 텍스트 대체 코드에 %tooltip, %tooltip1, %tooltip2, %tooltip3, %tooltip4를 추가해서 툴팁 내용/값 정보를 추출할 수 있게 해줍니다."
 	L[ [=[This aura contains custom Lua code.
-Make sure you can trust the person who sent it!]=] ] = "이 위크오라는 사용자 정의 Lua 코드를 포함하고 있습니다. 보낸 사람이 믿을만한지 확인하세요!"
+Make sure you can trust the person who sent it!]=] ] = [=[이 위크오라는 사용자 정의 Lua 코드를 포함하고 있습니다.
+보낸 사람이 믿을만한지 확인하세요!]=]
 	L["This aura is marked as an update to an aura '%s', but cannot be used to update that aura. This usually happens if an aura is moved out of a group."] = "이 위크오라는 '%s' 위크오라의 업데이트로 표시됐지만 업데이트를 할 수 없었습니다. 보통 이런 현상은 그룹에서 위크오라가 빠져있을 때 발생합니다."
 	L["This aura is marked as an update to auras '%s', but cannot be used to update them. This usually happens if an aura is moved out of a group."] = "이 위크오라는 '%s' 위크오라의 업데이트로 표시됐지만 업데이트를 할 수 없었습니다. 보통 이런 현상은 그룹에서 위크오라가 빠져있을 때 발생합니다."
 	L[ [=[This aura was created with a different version (%s) of World of Warcraft.
-It might not work correctly!]=] ] = "이 위크오라는 월드 오브 워크래프트의 다른 버전 (%s)용으로 제작되었습니다. 제대로 작동하지 않을 수 있습니다!"
+It might not work correctly!]=] ] = [=[이 위크오라는 월드 오브 워크래프트의 다른 버전 (%s)용으로 제작되었습니다.
+제대로 작동하지 않을 수 있습니다!]=]
 	L[ [=[This aura was created with a newer version of WeakAuras.
-Upgrade your version of WeakAuras or wait for next release before installing this aura.]=] ] = "이 위크오라는 보다 최신 버전의 ForeverAuras로 제작되었습니다. ForeverAuras 버전을 업그레이드하거나 이 위크오라를 설치하지 말고 다음 릴리즈를 기다리세요."
+Upgrade your version of WeakAuras or wait for next release before installing this aura.]=] ] = [=[이 위크오라는 보다 최신 버전의 ForeverAuras로 제작되었습니다.
+ForeverAuras 버전을 업그레이드하거나 이 위크오라를 설치하지 말고 다음 버전 출시를 기다리세요.]=]
 	L["This display is currently loaded"] = "이 디스플레이는 불러온 상태입니다"
 	L["This display is not currently loaded"] = "이 디스플레이는 불러오지 않았습니다"
 	L["This display is on standby, it will be loaded when needed."] = "이 디스플레이는 대기 중입니다. 사용할 때 불러들입니다."
@@ -934,7 +919,6 @@ Upgrade your version of WeakAuras or wait for next release before installing thi
 	L["ForeverAuras %s on WoW %s"] = "ForeverAuras %s (WoW %s)"
 	L["ForeverAuras recommends using spell ids instead of names. Spell ids are automatically localized."] = "ForeverAuras는 주문 이름 대신 주문 ID 사용을 권장합니다. 주문 ID는 언어에 맞게 자동 번역됩니다."
 	L["What do you want to do?"] = "무엇을 할까요?"
-	L["Whole Area"] = "전체 구역"
 	L["wrapping"] = "줄바꿈"
 	L["X Offset"] = "X 위치 조정"
 	L["X Rotation"] = "X 회전"
@@ -952,17 +936,236 @@ Upgrade your version of WeakAuras or wait for next release before installing thi
 
 |cFFFF0000There is a risk the custom code could be used to kill your hardcore character!|r
 
-Would you like to continue?]=] ] = "하드코어 서버에서 사용자 정의 Lua 코드가 포함된 위크오라를 가져오고 있습니다. |cFFFF0000사용자 정의 코드가 당신의 하드코어 캐릭터를 죽이는 데 사용될 위험이 있습니다!|r 계속하시겠습니까?"
+Would you like to continue?]=] ] = [=[하드코어 서버에서 사용자 정의 Lua 코드가 포함된 위크오라를 가져오고 있습니다.
+
+|cFFFF0000사용자 정의 코드가 당신의 하드코어 캐릭터를 죽이는 데 사용될 위험이 있습니다!|r
+
+계속할까요?]=]
 	L[ [=[You can add a comma-separated list of state values here that (when changed) WeakAuras should also run the Anchor Code on.
 
-WeakAuras will always run custom anchor code if you include 'changed' in this list, or when a region is added, removed, or re-ordered.]=] ] = "이곳에 State 테이블 값들을 쉼표로 구분해서 목록으로 만들어 넣을 수 있으며 (값이 바뀔 때) ForeverAuras가 위치 고정 코드를 실행하게 됩니다. 이 목록에 테이블 값 'changed'를 넣을 경우 또는 표시 영역(region)이 추가, 삭제, 재정렬 될 때 ForeverAuras는 반드시 사용자 정의 고정 코드를 실행합니다."
+WeakAuras will always run custom anchor code if you include 'changed' in this list, or when a region is added, removed, or re-ordered.]=] ] = [=[이곳에 State 테이블 값들을 쉼표로 구분해서 목록으로 만들어 넣을 수 있으며 (값이 바뀔 때) ForeverAuras가 위치 고정 코드를 실행하게 됩니다.
+
+이 목록에 테이블 값 'changed'를 넣거나 표시 영역(region)이 추가, 삭제, 재정렬될 때 ForeverAuras는 무조건 사용자 정의 고정 코드를 실행합니다.]=]
 	L[ [=[You can add a comma-separated list of state values here that (when changed) WeakAuras should also run the Grow Code on.
 
-WeakAuras will always run custom grow code if you include 'changed' in this list, or when a region is added, removed, or re-ordered.]=] ] = "이곳에 State 테이블 값들을 쉼표로 구분해서 목록으로 만들어 넣을 수 있으며 (값이 바뀔 때) ForeverAuras가 그룹 확장 코드를 실행하게 됩니다. 이 목록에 테이블 값 'changed'를 넣을 경우 또는 표시 영역(region)이 추가, 삭제, 재정렬 될 때 ForeverAuras는 반드시 사용자 정의 그룹 확장 코드를 실행합니다."
-	L["You can add a comma-separated list of state values here that (when changed) ForeverAuras should also run the sort code on.ForeverAuras will always run custom sort code if you include 'changed' in this list, or when a region is added, removed."] = "이곳에 State 테이블 값들을 쉼표로 구분해서 목록으로 만들어 넣을 수 있으며 (값이 바뀔 때) ForeverAuras가 정렬 코드를 실행하게 됩니다. 이 목록에 테이블 값 'changed'를 넣을 경우 또는 표시 영역(region)이 추가, 삭제, 재정렬 될 때 ForeverAuras는 반드시 사용자 정의 정렬 코드를 실행합니다."
+WeakAuras will always run custom grow code if you include 'changed' in this list, or when a region is added, removed, or re-ordered.]=] ] = [=[이곳에 State 테이블 값들을 쉼표로 구분해서 목록으로 만들어 넣을 수 있으며 (값이 바뀔 때) ForeverAuras가 그룹 확장 코드를 실행하게 됩니다.
+
+이 목록에 테이블 값 'changed'를 넣거나 표시 영역(region)이 추가, 삭제, 재정렬 될 때 ForeverAuras는 무조건 사용자 정의 그룹 확장 코드를 실행합니다.]=]
+	L["You can add a comma-separated list of state values here that (when changed) ForeverAuras should also run the sort code on.ForeverAuras will always run custom sort code if you include 'changed' in this list, or when a region is added, removed."] = "이곳에 State 테이블 값들을 쉼표로 구분해서 목록으로 만들어 넣을 수 있으며 (값이 바뀔 때) ForeverAuras가 정렬 코드를 실행하게 됩니다. 이 목록에 테이블 값 'changed'를 넣을 경우 또는 표시 영역(region)이 추가, 삭제, 재정렬 될 때 ForeverAuras는 무조건 사용자 정의 정렬 코드를 실행합니다."
 	L["Your Saved Snippets"] = "저장된 스니펫"
 	L["Z Offset"] = "Z 위치 조정"
 	L["Z Rotation"] = "Z 회전"
 	L["Zoom In"] = "확대"
 	L["Zoom Out"] = "축소"
 
+-- ForeverAuras: Aura (Modern), CDM and options window
+L["This display is in an Aura (Modern) group, where the fallback is not available."] = "신형 오라 그룹에서는 필터가 일치하지 않을 때 이 디스플레이가 다른 활성 조건을 사용할 수 없습니다."
+L["This display is anchored to unit frames or nameplates, where the fallback is not available."] = "유닛 프레임이나 이름표에 고정된 상태에서 필터가 일치하지 않으면 이 디스플레이가 다른 활성 조건을 사용할 수 없습니다."
+L["An Aura (Modern) trigger draws the display itself, so Dynamic Information must come from it. To show another trigger's timer while its aura filters are not met, use \"When Aura (Modern) Filters Are Not Met, Use\" below."] = "오라 (신형) 활성 조건이 디스플레이를 직접 그리기 때문에 동적 정보는 해당 조건에서 가져옵니다. 오라 필터를 충족하지 않을 때 다른 활성 조건의 타이머를 표시하려면 아래에서 \"오라 (신형) 필터를 충족하지 않을 때 사용\"을 사용하세요."
+L["Classes"] = "직업"
+L["Only track units of the selected classes. Units left out get no part of the display."] = "체크한 직업의 오라만 표시합니다."
+L["Leave yourself (and your pet) out of the display."] = "나(와 내 소환수)를 디스플레이 대상에서 제외합니다."
+L["Hide a member's part of the display while it is too far away for the client to see."] = "구성원이 게임에서 볼 수 없을 정도로 멀리 떨어져 있으면 해당 구성원의 디스플레이를 숨깁니다."
+L["Static (always full)"] = "고정 (항상 가득 참)"
+L["Draw the whole texture while the aura is active instead of filling it by the aura's remaining time."] = "위크오라가 활성화된 동안에는 텍스처를 가득 채운 상태로 유지합니다."
+L["Allow External Display Changes"] = "외부 디스플레이 변경 허용"
+L["Lets other auras or addons resize this display. Their changes are temporary and are never saved."] = "다른 위크오라나 애드온이 이 디스플레이의 크기를 일시적으로 조절할 수 있게 합니다."
+L["Pasted onto an Aura (Modern): %d unsupported element(s) removed, %d text(s) switched off (only %%p, %%s, %%n, %%l or plain text, once each)."] = "오라 (신형)에 붙여넣었습니다: %d개의 지원되지 않는 요소가 제거되었고, 텍스트 %d개가 꺼졌습니다. (%%p, %%s, %%n, %%l 또는 일반 텍스트만 각각 한 번씩 허용됨)"
+L["Spell Count"] = "주문 횟수"
+L["Track Cooldowns"] = "쿨타임 추적"
+L["Show Global Cooldown"] = "글로벌 쿨타임 표시"
+L["Show Global Cooldown Text"] = "글로벌 쿨타임 텍스트 표시"
+L["Charges"] = "충전량"
+L["Usable (legacy)"] = "사용 가능 (구형)"
+L["Not Usable (legacy)"] = "사용 불가 (구형)"
+L["Show GCD text"] = "글쿨 텍스트 표시"
+L["Blizzard's Cooldown Manager does not recognise this spell, so its aura cannot be read in combat: %s. Aura(s) Missing cannot be told with a target in combat."] = "재사용 대기시간 관리자가 다음 항목들을 알 수 없음으로 표시합니다: %s 전투 중인 대상이 있으면 오라 없음 알림이 정확하지 않을 수 있습니다."
+L["Also allows auras normally returned only for nameplate displays. Other filters still apply."] = "게임에서 보통 이름표에만 뜨는 오라도 포함합니다. 다른 필터도 계속 적용됩니다."
+L["Animation Duration"] = "애니메이션 지속시간"
+L["Assets"] = "에셋"
+L["Aura (Modern) Settings"] = "오라 (신형) 설정"
+L["Aura Filters"] = "오라 필터"
+L["Aura growth direction"] = "오라 확장 방향"
+L["Aura spacing"] = "오라 간격"
+L["Aura(s) Gained"] = "오라에 걸림"
+L["Aura(s) Gained: shows an aura only while it is new, for the seconds below."] = "오라에 걸림: 오라에 새로 걸린 시점부터 아래 초단위 시간 동안 오라를 표시합니다."
+L["Auto-Clone (Show All Matches)"] = "자동 복제 (모든 일치 항목 표시)"
+L["Automatic (%s)"] = "자동 (%s)"
+L["Blizzard CDM Entries"] = "블리자드 CDM 항목"
+L["Blizzard CDM Filters"] = "블리자드 CDM 필터"
+L["Blizzard Default"] = "블리자드 기본값"
+L["Blizzard controls aura visibility. Use a condition from another trigger to send chat messages."] = "블리자드가 오라 표시를 제어합니다. 대화 메시지를 보내려면 다른 활성 조건의 조건 탭을 사용하세요."
+L["Blizzard debuff order turns on debuff classification, which can hide auras not classified as debuffs."] = "블리자드 디버프 순서가 필터 목록도 필터링합니다. 게임에서 디버프로 표시되지 않은 오라는 숨겨질 수 있습니다."
+L["Blizzard: Buff"] = "블리자드: 버프"
+L["Blizzard: Debuff"] = "블리자드: 디버프"
+L["Blizzard: Dispellable"] = "블리자드: 해제 가능"
+L["Border Offset"] = "테두리 위치 조정"
+L["Buff or Debuff"] = "버프 또는 디버프"
+L["Cast value checks:"] = "시전 값 검사:"
+L["Character stat checks:"] = "캐릭터 능력치 검사:"
+L["Charge count checks:"] = "충전 횟수 검사:"
+L["Crowd control type checks:"] = "군중 제어 유형 검사:"
+L["Charge recharge"] = "충전 재충전"
+L["Cooldown time checks:"] = "쿨타임 시간 검사:"
+L["Dispel Type Border %d"] = "디버프 유형 테두리 %d"
+L["Dispel Type Icon %d"] = "디버프 유형 아이콘 %d"
+L["Elapsed Time"] = "경과 시간"
+L["Emojis"] = "이모지"
+L["Enter a Spell ID to track all ranks of that spell."] = "주문 ID를 입력하면 해당 주문의 모든 등급을 추적합니다."
+L["Enter a non-negative number of seconds."] = "0초 이상으로 입력하세요."
+L["Enter a non-negative whole number."] = "0 이상의 정수를 입력하세요."
+L["Enter a number of seconds above 0."] = "초 단위로 0보다 큰 수를 입력하세요."
+L["Enter a number of seconds, 0 or more."] = "초 단위로 0 이상을 입력하세요."
+L["Enter a number of seconds."] = "초 단위를 입력하세요."
+L["Enter a positive whole-number Item ID."] = "0보다 큰 정수로 아이템 ID를 입력하세요."
+L["Enter a positive whole-number Spell ID."] = "0보다 큰 정수로 주문 ID를 입력하세요."
+L["Enter a unit such as party1, raid5, boss1 or arena2."] = "party1, raid5, boss1 또는 arena2 같은 유닛을 입력하세요."
+L["Enter a whole number from 0 to %d."] = "0부터 %d 사이의 정수를 입력하세요."
+L["Enter character names separated by commas. Include both the first name and surname, keeping the space between them. Capitalization does not matter. Only group members whose names are available to addons can match."] = "이름을 쉼표로 구분하여 입력하세요. 주, 보조 이름 사이의 공백도 포함됩니다. 대소문자는 구분하지 않습니다. 게임에서 애드온을 허용해야 구성원의 이름을 볼 수 있습니다."
+L["Exact Item ID(s)"] = "정확한 아이템 ID"
+L["Exact Spell ID"] = "정확한 주문 ID"
+L["Exclude dispel types"] = "제외할 디버프 유형"
+L["Extra Options:"] = "추가 옵션:"
+L["Extra space around the unit frame. Zero follows its edges."] = "유닛 프레임 주변의 추가 여백입니다. 0으로 설정하면 프레임 경계를 그대로 따릅니다."
+L["Filter by Hostility"] = "적대성별 필터링"
+L["Filters active auras using readable CDM stack counts. Missing or secret stack counts do not match. All enabled filters must match."] = "읽을 수 있는 CDM 중첩 수를 사용하여 활성 오라를 필터링합니다. 없거나 비밀값인 중첩 수는 포함되지 않습니다. 활성화된 모든 필터가 일치해야 합니다."
+L["Filters active, timed auras using readable CDM elapsed time. Missing, permanent, or secret timers do not match."] = "읽을 수 있는 CDM 경과 시간을 사용하여 활성화된 시간 제한 오라를 필터링합니다. 없음, 시간 무한, 비밀값인 타이머는 포함되지 않습니다."
+L["Filters active, timed auras using readable CDM remaining time. Missing, permanent, or secret timers do not match."] = "읽을 수 있는 CDM 남은 시간을 사용하여 활성화된 시간 제한 오라를 필터링합니다. 없음, 시간 무한, 비밀값인 타이머는 포함되지 않습니다."
+L["Filters active, timed auras using readable CDM total time. Missing, permanent, or secret timers do not match."] = "읽을 수 있는 CDM 총 시간을 사용하여 활성화된 시간 제한 오라를 필터링합니다. 없음, 시간 무한, 비밀값인 타이머는 포함되지 않습니다."
+L["Full Bar"] = "가득 찬 바"
+L["Glow Anchored Unit Frame"] = "고정된 유닛 프레임 반짝임"
+L["Group Role"] = "그룹 내 역할"
+L["Group Roles"] = "그룹 내 역할"
+L["Hardcoded text. Use Conditions from other triggers to show, hide or change this message."] = "표시할 글자를 입력하세요. 다른 활성 조건의 조건 탭을 사용해서 텍스트의 표시, 숨김, 변경을 할 수 있습니다."
+L["Healer"] = "힐러"
+L["Hide GCD text"] = "글쿨 텍스트 숨기기"
+L["Hide global cooldown text"] = "글로벌 쿨타임 텍스트 숨기기"
+L["Hide this unit's part of the display while it is dead or a ghost."] = "이 유닛이 죽었거나 유령 상태인 동안에는 디스플레이에서 해당 부분을 숨깁니다."
+L["Hide this unit's part of the display while it is offline."] = "이 유닛이 오프라인 상태인 동안에는 디스플레이에서 해당 부분을 숨깁니다."
+L["Hides GCD countdown numbers, including %p and %t text. Spell cooldown and charge recharge text remain visible while the GCD swipe is shown."] = "글쿨 초읽기 숫자를 %p, %t 텍스트와 함께 숨깁니다. 주문 쿨타임과 충전 재충전 텍스트는 글쿨 회전이 표시되는 동안 표시됩니다."
+L["Icon growth direction"] = "아이콘 확장 방향"
+L["Icon spacing"] = "아이콘 간격"
+L["Icons per row"] = "줄당 아이콘 수"
+L["Ignored Exact Spell ID(s)"] = "무시할 정확한 주문 ID"
+L["Ignored Spell ID"] = "무시할 주문 ID"
+L["Include dispel types"] = "포함할 디버프 유형"
+L["Include nameplate-only auras"] = "이름표 전용 오라 포함"
+L["Keep border thickness and offset in screen pixels, regardless of UI or parent scale. Use a size of 1 for a one-pixel border."] = "어떤 크기 비율에서도 테두리 두께와 위치 조정을 화면 픽셀 단위로 유지합니다. 두께를 1로 사용하면 1픽셀 테두리가 됩니다."
+L["Layout"] = "레이아웃"
+L["Legacy Auras rarely function in combat as most are Blizzard-controlled."] = "전투 중에는 게임에서 많은 오라를 숨기므로 구형 활성 조건이 작동을 멈출 수 있습니다."
+L["Maximum auras"] = "최대 오라 수"
+L["Maximum auras per unit. Drag up to 40, or type a larger number."] = "유닛당 최대 오라 수입니다. 최대 40까지 드래그하거나 더 큰 숫자를 직접 입력할 수 있습니다."
+L["Maximum icons"] = "최대 아이콘 수"
+L["Minutes and seconds"] = "분, 초"
+L["Modern Blizzard (1h 3m | 3m 7s | 10s)"] = "현재 블리자드식 (1h 3m | 3m 7s | 10s)"
+L["Native aura layout uses a fixed text area."] = "신형 오라에선 텍스트에 쓸 고정된 공간을 보유하고 있습니다."
+L["New rows"] = "새 행"
+L["Not available for secret aura On Show/On Hide. Sound files are supported; live TTS and custom callbacks are not."] = "신형 오라가 표시되거나 사라질 때 소리를 재생하려면 소리 파일을 선택하세요. 실시간 텍스트 음성 변환과 사용자 정의 코드는 이곳에선 작동하지 않습니다."
+L["Not supported by Blizzard's native aura display."] = "게임의 기본 오라 디스플레이에서는 이 옵션을 지원하지 않습니다."
+L["Not supported by native aura text."] = "이 옵션은 신형 오라 텍스트에서 사용할 수 없습니다."
+L["Old Blizzard (2h | 3m | 10s)"] = "구 블리자드식 (2h | 3m | 10s)"
+L["One aura is shown, chosen by Sort by under Aura (Modern) Settings in Display."] = "오라 하나가 디스플레이의 오라 (신형) 설정의 정렬 기준에 의해 표시됩니다."
+L["Only match auras Blizzard marks for display on all nameplates."] = "블리자드가 모든 이름표에 뜨도록 표시한 오라만 포함됩니다."
+L["Only match auras marked for Blizzard's personal-debuff display on nameplates. This does not refer to your personal resource bar."] = "블리자드가 이름표에 개인 디버프로 나오도록 표시한 오라만 포함됩니다. 개인 자원 표시의 바를 말하는게 아닙니다."
+L["Only show this trigger's auras while you have a target you can attack. Applies to all selected entries and all Show modes."] = "이 활성 조건의 오라는 공격할 수 있는 대상이 있을 때만 표시됩니다. 선택한 모든 항목과 모든 표시 모드에 적용됩니다."
+L["Only track members with the selected assigned group roles. This also limits configured aura sounds. Player-name and role filters must both match when enabled."] = "선택한 역할의 구성원만 추적합니다. 오라 소리도 제한됩니다. 이름 필터도 설정했다면 두 조건이 전부 일치해야 합니다."
+L["Only track these group members. This also limits which units can play configured aura sounds."] = "선택한 구성원만 추적합니다. 오라 소리도 해당 구성원에 대해서만 재생됩니다."
+L["Open CDM"] = "CDM 열기"
+L["Operator"] = "연산자"
+L["Other ranks could not be found for: %s"] = "다른 등급을 찾을 수 없습니다: %s"
+L["Padding"] = "여백"
+L["Play when one of the trigger's exact spell IDs is %s. Works even if Blizzard cannot display the aura. Uses the selected unit and exact spell IDs, excluding ignored IDs; other display filters do not affect sounds."] = "목록에 있는 주문이 %s일 때 재생하며 오라가 표시될 수 없는 경우에도 재생합니다. 효과음에선 선택한 유닛과 정확한 주문 ID를 사용하며 무시된 ID는 제외하고 다른 디스플레이 필터는 무시합니다."
+L["Player Name(s)"] = "플레이어 이름"
+L["Player Names"] = "플레이어 이름"
+L["Power value checks and calculations:"] = "자원 실수치 검사 및 계산:"
+L["Preferred Match"] = "선호 항목 일치"
+L["Pulse Glow"] = "맥박 반짝임"
+L["Refresh from Blizzard CDM"] = "블리자드 CDM에서 새로고침"
+L["Require attackable target"] = "공격 가능한 대상 필요"
+L["Reverse Sort"] = "역순 정렬"
+L["Reverse the selected order. For Remaining time, later expirations and permanent auras come first."] = "선택한 순서를 뒤집습니다. 남은 시간의 경우 만료 시간이 더 많이 남은 오라와 시간이 무한인 오라가 먼저 표시됩니다."
+L["Search"] = "검색"
+L["Selected value checks:"] = "선택한 값 검사:"
+L["Show Border"] = "테두리 표시"
+L["Show Icon"] = "아이콘 표시"
+L["Show If Unit Does Not Exist"] = "유닛이 존재하지 않아도 표시"
+L["Show and Clone Settings"] = "표시 및 복제 설정"
+L["Show global cooldown"] = "글로벌 쿨타임 표시"
+L["Show only available"] = "사용 가능한 것만 표시"
+L["Show only max rank"] = "최고 등급만 표시"
+L["Shown for (seconds)"] = "표시 시간 (초)"
+L["Shows for up to this many seconds. Hides sooner if the aura ends."] = "지정한 초만큼 표시됩니다. 오라가 끝나면 더 일찍 숨겨집니다."
+L["Shows a resizable border coloured by dispel type."] = "크기가 조정되는 테두리를 디버프 유형에 따른 색상으로 표시합니다."
+L["Sort by"] = "정렬 기준"
+L["Space reserved for each aura's text. Set its width in Font Flags."] = "각 오라의 텍스트를 위한 공간입니다. 글꼴 속성에서 너비를 설정하세요."
+L["Spell ID(s) (All Ranks)"] = "주문 ID (모든 등급)"
+L["Spell IDs come from the Spell List |cffffd100%s|r, set by this pack's backend aura."] = "이 팩이 |cffffd100%s|r에 주문 ID를 설정합니다."
+L["Spell Selection Filters"] = "주문 선택 필터"
+L["Spell count checks:"] = "주문 횟수 검사:"
+L["Spells must be active in the CDM to be displayed. Type /cdm and add them."] = "표시하려면 주문이 CDM에서 활성화되어 있어야 합니다. /cdm을 입력해서 추가하세요."
+L["Stagger value checks and calculations:"] = "시간차 실수치 검사 및 계산:"
+L["Start a new row after this many auras. 0 keeps one row. Not used for several units on the screen."] = "지정한 오라 수마다 새 행을 시작합니다. 행을 하나로 유지하려면 0을 입력하세요. 이 설정은 화면에 여러 유닛을 표시할 때는 효과가 없습니다."
+L["Style the glow on the anchored unit frame."] = "고정된 유닛 프레임의 반짝임 스타일을 설정합니다."
+L["Swipe Color"] = "회전 레이어 색상"
+L["Tank"] = "탱커"
+L["Text Area Height"] = "텍스트 영역 높이"
+L["The trigger's Show On or Remaining Time shows one aura in this display's position. Sort by chooses which aura when several match."] = "활성 조건의 표시 조건 또는 남은 시간에 따라 이 디스플레이 위치에 오라가 하나 표시됩니다. 여러 개가 일치하면 정렬 기준으로 표시할 오라를 선택합니다."
+L["Show On Always and Remaining Time show one aura in this display's position; use Aura(s) Found with a Limit to show several. Sort by chooses which aura is shown when several match."] = "항상 표시나 남은 시간 조건으론 이 디스플레이 위치에 오라를 하나만 표시합니다. 여러 개를 표시하려면 제한과 함께 오라 있음을 사용하세요. 여러 개가 일치하면 정렬 기준으로 표시할 오라를 선택합니다."
+L["Threat checks:"] = "위협 수준 검사:"
+L["Track cooldowns"] = "쿨타임 추적"
+L["Unassigned"] = "미지정"
+L["Unit identity checks:"] = "유닛 신원 검사:"
+L["Usable checks Blizzard's spell requirements, including reactive abilities and resources. It does not replace cooldown or range checks. If usability is unavailable, neither usability mode matches."] = "사용 가능 옵션은 블리자드의 주문 요구 조건을 검사하며 반응형 스킬과 자원도 포함됩니다. 쿨타임이나 사거리 검사를 대체하지 않습니다. 사용 가능 상태를 확인할 수 없다면 어떠한 사용 가능 모드도 일치시키지 않습니다."
+L["Use %p for duration, %s for stacks or %n for the aura name. Each code needs its own text element. Literal text is also supported."] = "지속시간은 %p, 중첩 수는 %s, 이름은 %n을 사용하세요. 각 코드를 개별 텍스트 요소에 넣거나 아니면 순수 텍스트만 입력하세요."
+L["Use Unit Frames anchoring in Display. The frame glows while any aura matches your filters and stops automatically. Exact Spell IDs are not required."] = "디스플레이 탭에서 유닛 프레임을 선택하세요. 일치하는 항목이 활성화되어 있는 동안 프레임이 반짝입니다. 정확한 주문 ID는 선택 사항입니다."
+L["Uses Blizzard's assigned group role. Members without a role assigned match Unassigned."] = "블리자드가 지정한 그룹 내 역할을 사용합니다. 역할이 지정되지 않은 구성원은 미지정으로 처리됩니다."
+L["Whole Area"] = "전체 영역"
+L["You cannot control clones with an Aura (Modern). Use the Aura (Modern) Settings under Display."] = "오라 (신형)에서는 복제된 오라를 제어할 수 없습니다. 디스플레이 탭에서 오라 (신형) 설정을 사용하세요."
+L["|cffff0000Secret detected. Some features may be restricted in combat.|r"] = "|cffff0000전투 중에는 게임에서 이 정보를 숨길 수 있습니다. 일부 설정이 작동을 멈출 수 있습니다.|r"
+L["|cffff2020Blizzard-controlled aura display: only supported actions are available.|r"] = "|cffff2020게임에서 이 위크오라가 실행할 수 있는 동작을 제한합니다.|r"
+L["|cffffffffNote: Trigger Always Active|r"] = "|cffffffff참고: 활성 조건이 항상 활성화 되있음|r"
+L["|cffff8800Aura(s) Gained: changing targets, or a nameplate disappearing and returning, can make an existing aura appear newly gained.|r"] = "|cffff8800대상을 변경하거나 이름표가 다시 표시될 때 이미 있던 오라가 새로 걸린 것으로 집계될 수 있습니다.|r"
+L["Set Up CDM"] = "CDM 다시 설정"
+L["CDM setup runs out of combat."] = "CDM 설정은 비전투 중에 실행됩니다."
+L["Sets up Blizzard's Cooldown Manager for ForeverAuras: tracks every buff and spell cooldown it lists, sets the viewers to Always visible, hides Blizzard's own display and reloads. Your current CDM and Edit Mode settings are backed up. Same as /fa cdmsetup."] = "재사용 대기시간 관리자와 편집 모드 설정을 백업하고 목록에 있는 모든 버프와 주문 쿨타임을 추적하며 뷰어를 항상 표시하도록 설정하고, 블리자드 기본 디스플레이를 숨긴 뒤 UI를 다시 불러옵니다. /fa cdmsetup으로도 이 작업을 할 수 있습니다."
+L["Hides the countdown text while only the global cooldown runs."] = "글로벌 쿨타임만 돌고 있을땐 초읽기 텍스트를 숨깁니다."
+L["Not Usable"] = "사용 불가"
+L["Unticked, the trigger only shows while you have a target you can attack."] = "체크를 해제하면 공격할 수 있는 대상이 있을 때만 활성 조건이 표시됩니다."
+L["Usable"] = "사용 가능"
+L["Usable follows Blizzard's spell requirements; it is not a cooldown or range check."] = "사용 가능은 블리자드의 주문 요구 조건을 따르며 쿨타임이나 사거리를 확인하는게 아닙니다."
+L["One display per listed aura; unticked, one display for whichever matches."] = "목록에 있는 오라마다 디스플레이를 하나씩 표시합니다. 체크를 해제하면 모든 일치하는 것 중에 하나만 표시합니다."
+L["First in the list"] = "목록의 맨 앞"
+
+L["Auto-Clone is off. Untick Remaining Time to use it."] = "자동 복제가 꺼져 있습니다. 사용하려면 '남은 시간' 체크를 해제하세요."
+L["Auto-Clone is off for Always. Choose Aura(s) Found to use it."] = "'항상'에는 자동 복제가 꺼져 있습니다. 사용하려면 '오라 있음'을 선택하세요."
+L["Always shows one icon per unit in this layout."] = "이 배치에서는 유닛당 항상 아이콘을 하나씩 표시합니다."
+L["Always shows one icon with this stack or duration filter."] = "이 중첩 또는 지속시간 필터에서는 항상 아이콘을 하나 표시합니다."
+L["Always shows one icon in this group layout."] = "이 그룹 배치에서는 항상 아이콘을 하나 표시합니다."
+L["The group's maximum is one icon."] = "이 그룹의 최대 개수는 아이콘 1개입니다."
+L["Turn on Auto-Clone on the Trigger tab to show more matches."] = "더 많은 일치 항목을 표시하려면 활성 조건 탭에서 자동 복제를 켜세요."
+L["Auto-Clone is off for Aura(s) Missing. Choose Aura(s) Found to use it."] = "'오라 없음'에는 자동 복제가 꺼져 있습니다. 사용하려면 '오라 있음'을 선택하세요."
+L["Auto-Clone is off. Untick Stack Count to use it."] = "자동 복제가 꺼져 있습니다. 사용하려면 '중첩 수' 체크를 해제하세요."
+L["Auto-Clone is off. Untick Total Duration to use it."] = "자동 복제가 꺼져 있습니다. 사용하려면 '총 지속시간' 체크를 해제하세요."
+L["Auto-Clone is set by the group. Change the group's limit instead."] = "자동 복제는 그룹에서 설정됩니다. 대신 그룹의 제한을 변경하세요."
+L["Locked at 1. Untick Remaining Time to change it."] = "1로 고정되어 있습니다. 변경하려면 '남은 시간' 체크를 해제하세요."
+L["Always limits this to 1. Choose Aura(s) Found to change it."] = "'항상'은 이 값을 1로 제한합니다. 변경하려면 '오라 있음'을 선택하세요."
+L["Aura(s) Missing limits this to 1. Choose Aura(s) Found to change it."] = "'오라 없음'은 이 값을 1로 제한합니다. 변경하려면 '오라 있음'을 선택하세요."
+L["Locked at 1. Untick Stack Count to change it."] = "1로 고정되어 있습니다. 변경하려면 '중첩 수' 체크를 해제하세요."
+L["Locked at 1. Untick Total Duration to change it."] = "1로 고정되어 있습니다. 변경하려면 '총 지속시간' 체크를 해제하세요."
+L["Auto-Clone stays on here: the stack or duration filter checks several auras first. The group's limit applies to what is shown."] = "여기서는 자동 복제가 켜진 상태로 유지됩니다: 중첩 또는 지속시간 필터가 여러 오라를 먼저 검사하며, 실제 표시는 그룹 제한을 따릅니다."
+L["Auto-Clone stays on here: this group can sort matching displays together. The group's limit applies."] = "여기서는 자동 복제가 켜진 상태로 유지됩니다: 이 그룹은 일치하는 디스플레이들을 함께 정렬할 수 있으며, 그룹 제한이 적용됩니다."
+L["Use Auto-Clone on the trigger selected under Display > Progress Source."] = "디스플레이 > 진행 출처 아래에서 선택한 활성 조건의 자동 복제를 사용하세요."
+
+L["Choose = to match this duration and use it to time glows."] = "이 지속시간과 일치시키려면 =를 선택하고 반짝임 타이밍에 활용하세요."
+L["Choose which trigger to show when no Modern aura matches."] = "일치하는 신형 오라가 없을 때 표시할 활성 조건을 선택하세요."
+L["Shows once at the display's anchor, even with several matches. Other triggers can change it in combat. To show it only sometimes, untick Show Text or Show Texture and add a Visibility condition."] = "여러 항목이 일치하더라도 디스플레이 고정 위치에 한 번 표시됩니다. 전투 중 다른 활성 조건으로 변경할 수 있습니다. 가끔만 표시하려면 '텍스트 표시' 또는 '텍스처 표시' 체크를 해제하고 표시 조건을 추가하세요."
+L["To use this setting, choose a Modern trigger under Dynamic Information."] = "이 설정을 사용하려면 동적 정보 아래에서 신형 활성 조건을 선택하세요."
+L["Type a phrase from your FojjiCore voice pack. Only recorded phrases can play."] = "FojjiCore 음성 팩에 있는 문구를 입력하세요. 녹음된 문구만 재생할 수 있습니다."
+
+L["Shows the buff timer. Use this code by itself. Choose this buff as the Progress Source to format the timer and show aura details."] = "버프 타이머를 표시합니다. 이 코드는 단독으로 사용하세요. 타이머 서식을 지정하고 오라 세부 정보를 표시하려면 이 버프를 진행 출처로 선택하세요."
+L["Shows the stack count. Use this code by itself. Choose this buff as the Progress Source to format the count."] = "중첩 수를 표시합니다. 이 코드는 단독으로 사용하세요. 횟수 서식을 지정하려면 이 버프를 진행 출처로 선택하세요."
+L["Shows who cast the aura. Use this code by itself."] = "오라를 시전한 대상을 표시합니다. 이 코드는 단독으로 사용하세요."
+L["Shows the dispel type, such as Magic or Curse. Use this code by itself."] = "마법이나 저주 같은 디버프 유형을 표시합니다. 이 코드는 단독으로 사용하세요."
+L["Shows time left. Use this code by itself."] = "남은 시간을 표시합니다. 이 코드는 단독으로 사용하세요."
+L["Shows the stack count. Use this code by itself."] = "중첩 수를 표시합니다. 이 코드는 단독으로 사용하세요."
+L["Shows the aura name. Use this code by itself."] = "오라 이름을 표시합니다. 이 코드는 단독으로 사용하세요."
