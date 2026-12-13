@@ -1,4 +1,4 @@
--- Modified for ForeverAuras, 2026-12-7.
+-- Modified for ForeverAuras, 2026-12-14.
 -- Credit: Elnarfim
 if (GAME_LOCALE or GetLocale()) ~= "koKR" then
   return
@@ -1606,6 +1606,7 @@ L["NOT CLOSED (the empty text is not the baseline)"] = "닫히지 않음 (빈 �
 L["NOT OPEN (the markup did not render)"] = "열리지 않음 (마크업을 렌더링하지 않음)"
 L["OK"] = "정상"
 L["OFF by %.2f px"] = "%.2f px 벗어남"
+L["cell %d/%d %s: text [%s, %s] (extent %s for a %d px markup); spans [%s, %s] [%s, %s]; next holder -> %s, expected P + extent/4 = %s -> %s"] = "셀 %d/%d %s: 텍스트 [%s, %s] (%s 범위 - %d px 마크업); 스팬 [%s, %s] [%s, %s]; 다음 홀더 -> %s, 예상값 P + 범위/4 = %s -> %s"
 L["cell check done: %d of %d states OK."] = "셀 검사 완료: %d/%d 상태 정상."
 L["cell check: one text cell (markup %d px, L = %d px, q = 4: two spans) and its follower; %d states, each set in one frame and read in the next; the verdict compares the follower with P + extent/4 within %.2f px."] = "셀 검사: 텍스트 셀 하나(마크업 %d px, L = %d px, q = 4: 스팬 2개)와 후속 셀; %d개 상태를 한 프레임에서 설정하고 다음 프레임에서 읽으며, 후속 셀과 예상값 P + 크기/4의 오차가 %.2f px 이내인지 판정합니다."
 L["cell %d/%d %s: holder near edge P = %s; empty text [%s, %s] -> baseline b = %s"] = "셀 %d/%d %s: 홀더 인접 가장자리 P = %s; 빈 텍스트 [%s, %s] -> 기준선 b = %s"
@@ -1937,7 +1938,6 @@ L["FA gridreset %s: Grid forgotten; it is built fresh on the next layout (member
 L["The Grid could not be built under aura restrictions (%s). It is built again when they end; its displays show on their own until then."] = "게임이 격자(%s)를 차단했습니다. 오라들은 격자 사용이 다시 허용되기 전까진 각자 따로 표시됩니다."
 L["The Grid could not be built (%s). It is tried again shortly; its displays show on their own until then."] = "격자(%s)를 불러올 수 없습니다. 불러오기를 시도할 동안 오라들은 각자 따로 표시됩니다."
 L["The Grid could not be built (%s) and is not tried again until its settings change; its displays show on their own."] = "격자(%s)를 불러올 수 없습니다. 오라가 각자 따로 표시됩니다. 격자 설정을 변경하면 다시 불러옵니다."
-
 L["  cleanup still pending (a disable, hide or fallback refresh the client refused)"] = "  정리 작업이 아직 대기 중 (비활성화, 숨기기 또는 대체 새로 고침을 클라이언트가 거부함)"
 L["FA gridrebuild: only out of combat."] = "FA gridrebuild: 비전투 중에만 사용할 수 있습니다."
 L["FA gridrebuild %s: layout requested."] = "FA gridrebuild %s: 레이아웃이 요청되었습니다."
