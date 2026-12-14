@@ -380,6 +380,13 @@ end
 
 -- The group's sort order for every display in it, else the trigger's own.
 function Display.SortOrder(data, trigger)
+  if trigger and trigger.secretUseTotal then
+    local _, seconds = Display.TotalFilter(trigger)
+    if seconds == 0 then
+      -- Native ExpirationOnly treats non-expiring records as last in ascending order.
+      return AuraContainerSortMethod.ExpirationOnly, AuraContainerSortDirection.Reverse
+    end
+  end
   local group = Display.FlowGroup(data)
   local method, reverse
   if group then
@@ -522,7 +529,10 @@ function Display.AnchorToContent(container, point, region, relativePoint, x, y)
   -- ForeverAuras (cell chain): a chained list's container is pinned too; its
   -- artwork follows the row through its chain, not through the carriers.
   local chained = native and native.data and Display.FlowChain ~= nil and Display.FlowChain(native.data) ~= nil
-  if native and native.data and container.faRole ~= "missing" and (chained or Display.FlowIndependent(native.data)) then
+  -- A mouseover list follows the row itself. Its artwork stays on the
+  -- real button. Measurements and shadow lists keep their separate pins.
+  local direct = native and native.flow and native.flow.tooltipDirect and container.faRole == "main"
+  if not direct and native and native.data and container.faRole ~= "missing" and (chained or Display.FlowIndependent(native.data)) then
     local pin = Display.CarrierPin(native.data)
     local ok, err = false, "no group frame"
     if pin then ok, err = Place(container, point, pin, "TOPLEFT", 0, 0) end
@@ -834,9 +844,18 @@ end
 
 -- Edits, imports and progress-source changes can switch a sibling's shape.
 -- Repair a live or reactivated member through the existing paced build
--- queue. The caller checks this only for an Always member or a blocked chain.
+-- queue. An upstream measurement can change which mouseover lists may
+-- follow the row directly. Check those opted-in members on the same edits.
 function Display.AlwaysRowNeedsRebuild(data, native)
   local flow = native and native.flow
+  if flow and flow.tooltipRow then
+    local first = native.instances and native.instances[1]
+    local independent = Display.FlowIndependent(data)
+    if first and first.flowContainer and independent ~= (first.independent == true) then return true end
+    local direct = independent and data.blizzardAuraDisplay and data.blizzardAuraDisplay.tooltip == true
+      and Display.AuraTooltipSupported(data) or nil
+    if direct ~= flow.tooltipDirect then return true end
+  end
   if not flow or not (flow.alwaysMember or waitingChains[data] or native.instances and native.instances[1] and native.instances[1].chained) then return false end
   local first = native.instances and native.instances[1]
   if not (first and first.container) then return false end
@@ -849,7 +868,7 @@ end
 
 local function RepairAlwaysRow(region, native)
   local flow, data = native.flow, native.data
-  if not (flow and data and (flow.alwaysMember or waitingChains[data])) then return end
+  if not (flow and data and (flow.alwaysMember or flow.tooltipRow or waitingChains[data])) then return end
   if not Display.AlwaysRowNeedsRebuild(data, native) then flow.alwaysRepair = nil; return end
   if flow.alwaysRepair then return end
   flow.alwaysRepair = true
@@ -894,6 +913,32 @@ function Display.FlowIndependent(data)
   if not trigger or Display.ShowOn(trigger) ~= "showOnActive" or Display.UsesGate(data) then return false end
   if Display.RemainingRange and Display.RemainingRange(trigger) then return false end
   return SingleUnitMember(data)
+end
+
+-- The client builds one batch before binding the list. A late batch
+-- cannot safely be built downstream of a restricted measurement (FlowOrder).
+-- Keep large lists on plain list anchors only. Never change sort groups,
+-- cap, filters or the member order to enable a tooltip.
+function Display.CanAlignRowTooltip(group, data, trigger)
+  if not trigger or data.regionType ~= "icon" or Display.RawShowOn(trigger) ~= "showOnActive" then return false end
+  local ids = group.controlledChildren
+  if not ids then return false end
+  if #ids > 1 and Display.MergesAcross(group)
+    and (Display.UsesSpellIDs(trigger) or Display.UsesRankSpellIDs(trigger)) then return false end
+  if Display.FlowLimit(data) <= Display.CHAIN_RECORDS or data.flowOne then return true end
+  local growth = GROWTH[GrowthKey(group)]
+  if not growth then return false end
+  local centered = growth.shadow
+  for _, id in ipairs(ids) do
+    if id == data.id then
+      if not centered then return true end
+    else
+      local other = WeakAuras.GetData(id)
+      local t = Display.GetSavedTrigger(other)
+      if not t or other.flowOne or Display.RawShowOn(t) ~= "showOnActive" or Display.FlowGated(other) then return false end
+    end
+  end
+  return true
 end
 
 -- The frame a carrier is pinned to: the group's own region (non-secret).
@@ -949,7 +994,7 @@ end
 -- Returns true, or false, the operation that failed and the client's error
 -- (a locked frame is "locked", not a refusal), so a native refusal can be
 -- named exactly (dev.18 review). Every write is guarded.
-local function Translate(frames, startFrame, startPoint, nativeFrame, nativePoint, pin, M, out, outPoint)
+local function Translate(frames, startFrame, startPoint, nativeFrame, nativePoint, pin, M, out, outPoint, direct)
   local H, P = frames.h, frames.p
   for _, f in ipairs({H, P, out}) do
     if Busy(f) then return false, "locked", f == out and "box" or f == H and "helper H" or "helper P" end
@@ -992,6 +1037,14 @@ local function Translate(frames, startFrame, startPoint, nativeFrame, nativePoin
       end
     end
   end
+  -- Use the same guarded corner change as the offset layout. Reusing the
+  -- existing box keeps the pixel sizing and avoids retiring a native batch
+  -- on every checkbox change. This path never moves a bound button.
+  if direct then
+    local ok, err = pcall(out.SetPoint, out, outPoint, nativeFrame, nativePoint, 0, 0)
+    if not ok then return false, "button corner", tostring(err) end
+    return true
+  end
   local steps = {
     {"H to the member's start", function() H:SetPoint("TOPLEFT", startFrame, startPoint, 0, 0) end},
     {"H to the native corner", function() H:SetPoint("BOTTOMRIGHT", nativeFrame, nativePoint, M, -M) end},
@@ -1030,7 +1083,9 @@ function Display.PlaceCarrierBox(native, region, data)
   local flow = owner and owner.flow
   if not flow or not flow.content or not flow.growth then return false, "no row content frame" end
   if not native.box then return false, "no box" end
-  local pin = Display.CarrierPin(data)
+  -- Keep the actual anchor in the existing placement record. Its identity
+  -- invalidates the offset layout on either toggle without an extra field.
+  local pin = flow.tooltipDirect and native.button or Display.CarrierPin(data)
   if not pin then return false, "no group frame" end
   local g = flow.growth
   local M = CarrierM(flow, data)
@@ -1051,7 +1106,7 @@ function Display.PlaceCarrierBox(native, region, data)
   end
   local okSize, errSize = pcall(native.box.SetSize, native.box, width, height)
   if not okSize then native.carrierFailure = {op = "box size", err = tostring(errSize)}; return false, "box size: " .. tostring(errSize) end
-  local ok, op, err = Translate(native.carrier, flow.content, g.start, native.button, g.start, pin, M, native.box, g.start)
+  local ok, op, err = Translate(native.carrier, flow.content, g.start, native.button, g.start, pin, M, native.box, g.start, flow.tooltipDirect)
   if not ok then
     native.carrierFailure = {op = op, err = err}
     return false, tostring(op) .. ": " .. tostring(err)
@@ -1075,6 +1130,11 @@ local function PlaceCarrierBoxes(region, data)
     for _, button in ipairs(instance.buttons or {}) do
       if button.box then
         local ok, why = Display.PlaceCarrierBox(button, region, data)
+        -- An existing batch is styled before placement on an editor change.
+        -- Arm it only after this placement succeeds, and mute a failed one.
+        if native.flow.tooltipDirect and (not ok or not button.tooltipWanted) then
+          Display.StyleAuraTooltip(button, data)
+        end
         if not ok then
           failures = failures + 1
           first = first or why
@@ -1611,6 +1671,16 @@ function Display.EnsureFlowStart(region, data)
   SetShown(flow.start, true)
   local growth = Display.FlowGrowth(data)
   flow.growth = GROWTH[growth]
+  local hoverGroup = data.blizzardAuraDisplay and data.blizzardAuraDisplay.tooltip == true
+    and data.regionType == "icon" and Display.FlowGroup(data)
+  if hoverGroup and Display.FlowGroupOwned(hoverGroup) and not Display.FlowGrid(hoverGroup)
+      and not Display.FlowFrameMode(data) and Display.IsSingleUnit(Display.GetSavedTrigger(data)) then
+    alwaysGroups[hoverGroup], flow.tooltipRow = true, true
+    flow.tooltipDirect = Display.FlowIndependent(data) and Display.AuraTooltipSupported(data) or nil
+    if flow.tooltipDirect then flow.carrierPinned, flow.carrierPinError, flow.carrierProblem = nil, nil, nil end
+  elseif flow.tooltipRow then
+    flow.tooltipRow, flow.tooltipDirect = nil, nil
+  end
   -- Until the chain is built, start where the region is. ForeverAuras
   -- (dev.70): a start prewired on the previous member's chained end
   -- (PrewireFollower) keeps that place; it is not reset here.
@@ -1751,9 +1821,9 @@ function Display.SetFlowEnd(region, data, presence)
     -- subtracted for it. A refused translation falls back to the carrier's
     -- own end, which is then the wrong place, and says so in the editor.
     local translated, why
-    if independent and flow.carrierPinned then
+    if independent and not flow.tooltipDirect and flow.carrierPinned then
       translated, why = TranslateEnd(region, flow, last, g, data)
-    elseif independent then
+    elseif independent and not flow.tooltipDirect then
       why = flow.carrierPinError or "the carrier could not be pinned to the group"
     end
     if translated then
@@ -1777,7 +1847,7 @@ function Display.SetFlowEnd(region, data, presence)
         flow.endInContent = true
       end
       if not independent then flow.legacyListEnd = last end
-      if independent then
+      if independent and not flow.tooltipDirect then
         -- A refused pin or end: the wrong end is in use until the paced
         -- re-apply; counted against the build like a refused box.
         flow.carrierProblem = why
@@ -2495,7 +2565,9 @@ function Display.EnsureFlowRemaining(region, data)
     end
     if not lower then
       lower, upper = Display.DurationGate(data, trigger)
-      if lower then property = "TotalDuration" end
+      -- An unassigned duration is also zero. Never measure it as an occupied cell.
+      if lower == 0 and upper == 0 then lower = nil
+      elseif lower then property = "TotalDuration" end
     end
   end
   if flow then flow.remain, flow.shadowRemain = nil, nil end
@@ -3367,6 +3439,16 @@ function Display.ArrangeFlowPreview(group)
 end
 function ArrangeFlowPreviewNow(group)
   if Display.FlowGrid(group) then
+    -- A group edit can change the layout without restyling the samples.
+    for _, id in ipairs(group.controlledChildren or {}) do
+      local entry = Private.regions[id]
+      local region = entry and entry.region
+      if region and region.secretAuraSamplesActive then
+        for _, sample in ipairs(region.secretAuraSamples or {}) do
+          if sample.button.faRowLabels then Display.PreviewRowLabels(sample) end
+        end
+      end
+    end
     Display.ReleaseNameplatePreview(group)
     -- ForeverAuras: a row's editor rectangle does not carry over to a Grid;
     -- the Grid preview sets its own (ArrangeGridPreview) or restores it.
@@ -3403,7 +3485,7 @@ function ArrangeFlowPreviewNow(group)
   -- The row's cross size as the live chain takes it (RowStep: the first
   -- Modern display's, else the first copied icon's, else the first display's).
   local sampleCross, iconCross, anyCross
-  local mixedSampleSteps = false
+  local mixedSampleSteps, shifted = false, false
   local leadSteps = {}
   -- The last display's spacing is not part of the row; the row's lengths
   -- were summed with the pixel gaps, so the gap taken off is the same kind.
@@ -3448,6 +3530,9 @@ function ArrangeFlowPreviewNow(group)
     local entry = Private.regions[childID]
     local region = entry and entry.region
     if region and region.secretAuraSamplesActive and region:IsShown() then
+      local native = region.blizzardAuraDisplay
+      local x = OwnOffset(native and native.data)
+      if x ~= 0 then shifted = true end
       for _, sample in ipairs(region.secretAuraSamples or {}) do
         local button = sample.button
         if button:IsShown() then
@@ -3485,6 +3570,11 @@ function ArrangeFlowPreviewNow(group)
   end
   local limit = not framed and group.blizzardFlowUseLimit and math.max(1, math.floor(tonumber(group.blizzardFlowLimit) or 5))
   local firstStep = sampleStep or iconStep or anyStep
+  -- Only uniform, unshifted horizontal samples have a known slot boundary.
+  -- Keep the real clip unchanged, including for mixed layouts and live rows.
+  local labelClip = along and not shifted and not mixedSampleSteps and not anyStep
+    and spacing >= 0 and limit and Display.PreviewClipFrame(group)
+  if labelClip and not labelClip:IsShown() then labelClip = nil end
   -- ForeverAuras: a group-owned row's place across the row (RechainFlow,
   -- CrossOffset): added to the first member's offset and to the cut.
   local ownedCrossX, ownedCrossY = 0, 0
@@ -3630,6 +3720,27 @@ function ArrangeFlowPreviewNow(group)
     for _, sample in ipairs(region.secretAuraSamples or {}) do
       local button = sample.button
       if button:IsShown() then
+        -- The editor's stand-in can be clipped normally. Give it its
+        -- own window so the live bar's padded surface never inherits it.
+        if (button.faZeroBarSample or button.faBarPreviewWindow) and not InCombatLockdown() then
+          local clip = button.faZeroBarSample and limit and Display.PreviewClipFrame(group)
+          local window = button.faBarPreviewWindow
+          if clip and clip:IsShown() then
+            if not window then
+              window = CreateFrame("Frame", nil, region)
+              window:EnableMouse(false)
+              button:SetParent(window)
+              button.faBarPreviewWindow = window
+            end
+            window:ClearAllPoints()
+            window:SetAllPoints(clip)
+            window:SetClipsChildren(true)
+          elseif window then
+            window:SetClipsChildren(false)
+            window:ClearAllPoints()
+            window:SetAllPoints(region)
+          end
+        end
         local key = Key(sample)
         local frame = framed and PreviewFrame(group, sample.previewUnit or nil)
         local ox, oy = Offset(key)
@@ -3704,6 +3815,10 @@ function ArrangeFlowPreviewNow(group)
         end
         onFrame = onFrame or frame ~= nil and frame ~= false
         placed[#placed + 1] = button
+        if labelClip or button.faRowLabels then
+          Display.PreviewRowLabels(sample, groupRegionForHalf, #placed,
+            labelClip and region:GetParent() == labelClip and limit, native and native.data)
+        end
         if not framed and not previous[key] then rowStart = button end
         previous[key] = button
         previousOwn[key] = {addX, addY}
@@ -3845,6 +3960,11 @@ local function StretchRule(vertical)
   return found or nil
 end
 
+-- Shared player and pet lists use the same clamp as ordinary centred rows.
+function Display.SharedRowClamp()
+  return StretchRule(false)
+end
+
 local function ClipWanted(group)
   if not group or not group.blizzardFlowUseLimit then return false end
   if Display.FlowGrid(group) or group.blizzardFlowFrames ~= nil then return false end
@@ -3937,8 +4057,26 @@ local function SimpleResultRow(group)
   return strata ~= nil
 end
 
-local function RowClipParent(region, clip, group, allowCrop)
+function Display.GroupBarWindow(data)
+  local group = Display.FlowGroup(data)
+  if not ClipWanted(group) then return end
+  local clip = EnsureClip(group)
+  if clip then clip.faHadGroupRowCrop = true end
+  return clip
+end
+
+local function RowClipParent(region, clip, group, allowCrop, data)
   if not region then return clip end
+  -- Keep the region outside the clip even during an edit. Combat can
+  -- interrupt preview at any time and prevent a later parent change.
+  if clip and data and data.regionType == "aurabar" then
+    local trigger = Display.GetSavedTrigger(data)
+    if trigger and Display.ZeroBarRule(trigger) and Display.GroupMatchMode(data, trigger) == "aggregate" then
+      clip.faHadGroupRowCrop = true
+      Display.SetGroupResultRowWindow(region, clip)
+      return GroupRegion(group)
+    end
+  end
   local native = region.blizzardAuraDisplay
   if clip and native and native.active and native.groupResultOwned == "aggregate"
     and not (WeakAuras.IsOptionsOpen() and not InCombatLockdown())
@@ -3957,7 +4095,7 @@ function Display.FlowClipParent(data, region)
   -- their own place. A group-owned row takes every display (FlowGroupOwned).
   local inRow = Display.Enabled(data) or Display.FlowNormal(data)
     and (Display.FlowGroupOwned(group) or not GROWTH[GrowthKey(group)].shadow or Display.UsesStand ~= nil and Display.UsesStand(data))
-  if inRow then return RowClipParent(region, EnsureClip(group), group) end
+  if inRow then return RowClipParent(region, EnsureClip(group), group, nil, data) end
   return RowClipParent(region, nil)
 end
 
@@ -4208,7 +4346,8 @@ function Display.UpdateFlowClip(group, flows, g)
       local region = flow.region
       local current = region:GetParent()
       local native = region.blizzardAuraDisplay
-      if current ~= clip or region.faGroupRowWindow or native and native.groupResultOwned == "aggregate" then
+      if current ~= clip or region.faGroupRowWindow or native and (native.groupResultOwned == "aggregate"
+        or native.data and native.data.regionType == "aurabar" and WeakAuras.IsOptionsOpen()) then
         if not KeepsParent(FlowData(flow)) then
           local allowCrop = false
           if native and native.groupResultOwned == "aggregate" and g.shadow then
@@ -4218,9 +4357,9 @@ function Display.UpdateFlowClip(group, flows, g)
               allowCrop = simple
             end
           end
-          local parent = RowClipParent(region, clip, group, allowCrop)
+          local parent = RowClipParent(region, clip, group, allowCrop, FlowData(flow))
           if current ~= parent then Reparent(region, parent) end
-          if region.faGroupRowWindow == clip then detached = native.data end
+          if region.faGroupRowWindow == clip then detached = FlowData(flow) end
         elseif region.faGroupRowWindow then
           Display.SetGroupResultRowWindow(region, nil)
         end
@@ -4820,13 +4959,16 @@ function Display.RechainFlow(group, exitFrames)
   for _, childID in ipairs(Display.FlowOrder(group)) do
     local entry = Private.regions[childID]
     if entry and entry.region then members[#members + 1] = entry.region; memberPosition[entry.region] = groupPosition[childID] end
-    local cloneIDs = {}
-    for cloneId in pairs(Private.clones and Private.clones[childID] or {}) do cloneIDs[#cloneIDs + 1] = cloneId end
-    table.sort(cloneIDs, function(a, b) return tostring(a) < tostring(b) end)
-    for _, cloneId in ipairs(cloneIDs) do
-      local clone = Private.clones[childID][cloneId]
-      members[#members + 1] = clone
-      memberPosition[clone] = groupPosition[childID]
+    local clones = Private.clones and Private.clones[childID]
+    if clones and next(clones) ~= nil then
+      local cloneIDs = {}
+      for cloneId in pairs(clones) do cloneIDs[#cloneIDs + 1] = cloneId end
+      table.sort(cloneIDs, function(a, b) return tostring(a) < tostring(b) end)
+      for _, cloneId in ipairs(cloneIDs) do
+        local clone = clones[cloneId]
+        members[#members + 1] = clone
+        memberPosition[clone] = groupPosition[childID]
+      end
     end
   end
   for _, region in ipairs(members) do

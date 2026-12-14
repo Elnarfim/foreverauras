@@ -56,6 +56,36 @@ local function ConstructIconPicker(frame)
   local MAX_RESULTS = 500
   local MAX_FOLDER_RESULTS = 1000
 
+  -- Explicit Forever encounter IDs. Names and icons come from the current client.
+  local raidIDs = {
+    -- Hyjal Summit
+    1250316, 1250381, 1250387, 1250494, 1258572, 1258747, 1258753, 1258971, 1258974, 1263086,
+    1263129, 1263726, 1263738, 1269045, 1269047, 1269048, 1269150, 1269404, 1269532, 1269546,
+    1269555, 1269585, 1269603, 1269624, 1269868, 1269872, 1269877, 1269904, 1270187, 1270427,
+    1270498, 1270643, 1270648, 1270650, 1270651, 1270810, 1271000, 1271351, 1271352, 1271414,
+    1271632, 1271848, 1272606, 1272758, 1272771, 1272962, 1272973, 1272982, 1280468, 1280472,
+    1280634, 1281765, 1285990, 1286114, 1286298, 1286299, 1287735, 1287976, 1288388, 1288490,
+    1288558, 1288559, 1288560, 1288561, 1288850, 1288908, 1289126, 1289128, 1289129, 1289130,
+    1289131, 1289133, 1289136, 1289137, 1289140, 1289141, 1289145, 1289238, 1289375, 1289433,
+    1289434, 1289435, 1289449, 1289452, 1289941, 1290040, 1290729, 1290793, 1291019, 1291147,
+    1291383, 1293928, 1293958, 1293989, 1293991, 1294208, 1294270, 1294273, 1294274, 1294353,
+    1294444, 1294620, 1294914, 1296416, 1298627, 1300821, 1306438, 1307882, 1313148, 1313152,
+    1313153, 1313330, 1315237, 1315286, 1315307, 1315458, 1327341, 1327369, 1331079, 1331089,
+    1334278, 1335345,
+    -- Barrow Deeps
+    1292327, 1292328, 1293400, 1293537, 1293569, 1298801, 1301177, 1302131, 1302609, 1302623,
+    1302770, 1302882, 1302987, 1303673, 1304518, 1304936, 1305127, 1305338, 1305867, 1306262,
+    1308207, 1311134, 1311628, 1322304,
+  }
+  local raidSpells = {}
+  local function ResolveSpell(id)
+    local info = C_Spell.GetSpellInfo(id)
+    if info and not hasanysecretvalues(info.name, info.iconID) and type(info.name) == "string" and info.name ~= ""
+      and type(info.iconID) == "number" and info.iconID > 0 and info.iconID ~= 136243 then
+      return {name = info.name, search = info.name:lower(), icon = info.iconID}
+    end
+  end
+
   local function iconPickerFill(subname, doSort)
     scroll:ReleaseChildren();
 
@@ -133,6 +163,12 @@ local function ConstructIconPicker(frame)
     end
 
     local function AddSpells(filter)
+      for _, spell in pairs(raidSpells) do
+        if spell and spell.search:find(filter, 1, true) then
+          AddButton(spell.name, spell.icon)
+          if num >= limit then return end
+        end
+      end
       for name, icons in pairs(spellCache.Get()) do
         if name:lower():find(filter, 1, true) then
           local list = icons.spells or icons.achievements
@@ -267,6 +303,40 @@ local function ConstructIconPicker(frame)
     end
   end
 
+  -- Keep only current IDs between picker visits. A missing record can be retried
+  -- next time. The shared spell cache and its saved version are untouched.
+  local threads = OptionsPrivate.Private.Threads
+  local function PrepareRaidSpells()
+    threads:Remove("iconPickerSpells")
+    if InCombatLockdown() or not (C_Spell and C_Spell.GetSpellInfo) then return end
+    local current, pending = {}, {}
+    local function Include(id)
+      if issecretvalue(id) or type(id) ~= "number" or id <= 0 or id > 2147483647 or id % 1 ~= 0 or current[id] ~= nil then return end
+      current[id] = raidSpells[id] or false
+      if not current[id] then pending[#pending + 1] = id end
+    end
+    for _, id in ipairs(raidIDs) do Include(id) end
+    -- Optional pack input: the first 128 slots of a plain numeric ID array.
+    local extra = rawget(WeakAuras, "IconPickerSpellIDs")
+    if not issecretvalue(extra) and type(extra) == "table" then
+      for i = 1, 128 do Include(rawget(extra, i)) end
+    end
+    raidSpells = current
+    if #pending == 0 then return end
+    threads:Add("iconPickerSpells", function()
+      for i, id in ipairs(pending) do
+        -- Yield the background thread's full two-millisecond budget after each batch.
+        if i > 1 and (i - 1) % 16 == 0 then coroutine.yield(2) end
+        if InCombatLockdown() or not group.frame:IsVisible() then return end
+        local ok, spell = pcall(ResolveSpell, id)
+        if ok and spell then current[id] = spell end
+      end
+      if (source == "all" or source == "spells") and input:GetText() ~= "" and not tonumber(input:GetText()) then
+        OptionsPrivate.RefreshIconPicker()
+      end
+    end, "background")
+  end
+
   function group.Open(self, baseObject, paths, groupIcon)
     local valueFromPath = OptionsPrivate.Private.ValueFromPath
     self.baseObject = baseObject
@@ -289,9 +359,11 @@ local function ConstructIconPicker(frame)
     frame.window = "icon";
     frame:UpdateFrameVisible()
     input:SetText("");
+    PrepareRaidSpells()
   end
 
   function group.Close()
+    threads:Remove("iconPickerSpells")
     frame.window = "default";
     frame:UpdateFrameVisible()
     WeakAuras.FillOptions()

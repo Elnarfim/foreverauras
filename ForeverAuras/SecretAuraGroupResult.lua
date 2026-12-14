@@ -113,6 +113,26 @@ function Display.SetGroupResultRowWindow(region, window)
   return true
 end
 
+-- The icon path pads both axes by twice the largest dimension.
+-- A long narrow bar with ordinary one-line text needs that allowance
+-- horizontally only. Keep the existing surface for richer artwork.
+local function BarVerticalPadding(data, margin)
+  local y = 8
+  for _, sub in ipairs(data.subRegions or {}) do
+    if sub.type == "subtext" then
+      if sub.text_visible ~= false then
+        if (sub.rotateText and sub.rotateText ~= "NONE") or sub.text_automaticWidth == "Fixed"
+          or (sub.text_text ~= "%n" and sub.text_text ~= "%p") then return margin end
+        y = math.max(y, math.abs(sub.text_anchorYOffset or 0) + math.abs(sub.anchorYOffset or 0)
+          + math.abs(sub.text_shadowYOffset or 0) + 2 * (tonumber(sub.text_fontSize) or 18) + 8)
+      end
+    elseif sub.type ~= "subbackground" and sub.type ~= "subforeground" then
+      return margin
+    end
+  end
+  return math.min(margin, y)
+end
+
 local function Configure(region, data)
   local result = region.faGroupResult
   if not result then
@@ -188,11 +208,12 @@ local function Configure(region, data)
       margin = math.max(margin,x,y)
     end
   end
+  local marginY = missing and data.regionType == "aurabar" and BarVerticalPadding(data, margin) or margin
   stage:ClearAllPoints()
-  stage:SetPoint("TOPLEFT", anchor, "TOPLEFT", -margin, margin)
+  stage:SetPoint("TOPLEFT", anchor, "TOPLEFT", -margin, marginY)
   -- Modern row start frames may be just one pixel wide. The icon's own
   -- configured dimensions, not that frame's bottom-right, size the surface.
-  stage:SetSize(width + margin * 2, height + margin * 2)
+  stage:SetSize(width + margin * 2, height + marginY * 2)
   local level = stage:GetFrameLevel()
   art:SetFrameLevel(level + 1)
   if result.sizeStyles then result.sizeAnchor = {button=art, inner=art, outer=art} end
@@ -204,7 +225,7 @@ local function Configure(region, data)
     sample.button:SetPoint("TOPLEFT", art, "TOPLEFT")
     local id = Display.GetSpellIDs(trigger, false)[1]
     local info = id and C_Spell.GetSpellInfo(id)
-    Display.FillSampleBindings(sample.button, Display.SingleIcon(data), info and info.name or "", data, false)
+    Display.FillSampleBindings(sample.button, Display.SingleIcon(data), info and info.name or "", data, false, data.regionType == "aurabar")
     for index,sub in ipairs(data.subRegions or {}) do
       local entry=sample.sharedElements and sample.sharedElements[index]
       if entry and entry.text and Display.GroupCountToken(sub.text_text, data) then entry.text:SetText("0") end
@@ -227,7 +248,7 @@ local function Configure(region, data)
   result.candidates = Display.CandidateFilters(data)
   result.icon = Display.SingleIcon(data)
   result.needsPreferredIcon = false
-  if not (data.iconSource==0 and data.displayIcon and data.displayIcon~="") then
+  if data.regionType ~= "aurabar" and not (data.iconSource==0 and data.displayIcon and data.displayIcon~="") then
     for id in pairs(result.candidates.includeSpellIDs or {}) do
       local texture = C_Spell.GetSpellTexture(id)
       if issecretvalue(texture) or texture~=result.icon then result.needsPreferredIcon=true; break end
@@ -291,6 +312,11 @@ local function Paint(result, entry, button)
     entry.eraser:Hide()
   end
   local data = result.data
+  if data.regionType == "aurabar" then
+    -- This slot only erases the static bar. It has no affirmative image.
+    if entry.ink then entry.ink:Hide() end
+    return
+  end
   texture:ClearAllPoints()
   texture:SetAllPoints(result.art)
   texture:SetTexture(result.icon)
@@ -349,9 +375,10 @@ function Display.SetGroupResultIcon(region,icon)
   end
 end
 
-local function Prepare(entry,slot)
+local function Prepare(entry,slot,data)
   slot:EnableMouse(false)
   slot:SetAllPoints(entry.host)
+  if data.regionType == "aurabar" then return end
   if not entry.ink then entry.ink=Layer(slot) end
   entry.ink:SetAllPoints(slot)
   if not entry.texture then entry.texture=entry.ink:CreateTexture(nil,"ARTWORK") end
@@ -380,7 +407,7 @@ local function Bind(result, unit)
           -- A refused early style must not abort Blizzard's slot registration
           -- and leave an orphan which every repair attempts to allocate again.
           entry.prepared = pcall(function()
-            Prepare(entry,button)
+            Prepare(entry,button,result.data)
             Paint(result, entry, button)
           end)
         end,
@@ -390,8 +417,8 @@ local function Bind(result, unit)
     if entry.prepared then entry.generation = result.generation end
   end
   if entry.generation ~= result.generation then
-    if not entry.prepared then
-      Prepare(entry,entry.slot)
+    if not entry.prepared or (not entry.ink and result.data.regionType ~= "aurabar") then
+      Prepare(entry,entry.slot,result.data)
     end
     host:SetFrameLevel(result.paintLevel)
     host:SetAuraSlotFilterString("GroupResult",result.filter)
@@ -408,6 +435,12 @@ local function Refresh(region, data, units, shown, publicInfo, force)
   if not result or not result.ready or result.data ~= data then
     if not Display.ConfigureGroupResult(region, data) then return false end
     result = region.faGroupResult
+  end
+  -- Reattach after a preview interrupted by combat. Reparenting on
+  -- rechain is then unavailable, and the surface can be reused as-is.
+  if not result.shown and data.regionType == "aurabar" and data.parent and not region.faGroupRowWindow then
+    local window = Display.GroupBarWindow(data)
+    if window and not Display.SetGroupResultRowWindow(region, window) then return false end
   end
   if not shown then
     -- Keep member containers running while the roster settles. The private

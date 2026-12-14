@@ -16,6 +16,7 @@ local suspended, events, editorOpen, suspendReason = false, nil, false, nil
 local combatLogin
 local constructing = 0
 local targetRows, targetEvents = {}, false
+local petRows, petEvents = {}, false
 local scaleEvents, buildEvents, recoveryEvents = false, false, false
 local Stop, Commit, UpdateEvents
 local nameWatchers, pendingRankUpdates = {}, {}
@@ -159,6 +160,9 @@ local function RefreshRankFilter(owner)
       -- Both views use the same expanded ranks, including a late spell scan.
       row.container:SetAuraGroupCandidateFilters(owner.groupKey, filters)
       row.container:SetAuraSlotCandidateFilters(owner.fallbackKey, filters)
+    elseif row.extra then
+      owner.main:SetAuraGroupCandidateFilters(owner.groupKey, filters)
+      owner.measure:SetAuraGroupCandidateFilters(owner.groupKey, filters)
     elseif row.slots then row.container:SetAuraSlotCandidateFilters(owner.groupKey, filters)
     else row.container:SetAuraGroupCandidateFilters(owner.groupKey, filters) end
     owner.rankIDs = filters.includeSpellIDs
@@ -262,11 +266,18 @@ local function FinishRetirement(row)
   -- A refused Hide and a refused disable can coincide in combat. Keep
   -- ownership until one of them succeeds, so stock cannot overlap the row.
   local hidden = not row.viewport or pcall(FrameAction, row.viewport, "Hide")
-  local muted = hidden or (row.slots and pcall(FrameAction, row.viewport, "SetAlpha", 0))
+  local muted = hidden or ((row.slots or row.extra) and pcall(FrameAction, row.viewport, "SetAlpha", 0))
+  -- If both ways of hiding the row failed, keep both halves together.
+  if row.extra and not muted then blockedGroups[row.id] = row; return end
   -- Without a successful mute, clearing a grid reader would show all
   -- its fallback pictures. Retain ownership and retry at restriction end.
   local disabled = not row.container or (muted or not row.slots)
     and pcall(FrameAction, row.container, "SetEnabled", false)
+  if row.extra then
+    for _, reader in pairs(row.extra) do
+      if not pcall(FrameAction, reader, "SetEnabled", false) then disabled = false end
+    end
+  end
   -- Unassigned grid art lives outside the native reader. Disabling that
   -- reader alone would still leave the grey pictures on screen.
   if muted or (disabled and not row.slots) then
@@ -296,6 +307,17 @@ local function FinishRetirement(row)
     blockedGroups[row.id] = row
   end
   if disabled and row.container and pcall(Display.RetireFrame, row.container) then row.container = nil end
+  if disabled and row.extra then
+    for i, reader in pairs(row.extra) do
+      if pcall(Display.RetireFrame, reader) then row.extra[i] = nil end
+    end
+    if not next(row.extra) then row.extra = nil end
+  end
+  if row.extra then return end
+  if row.joint then
+    if row.container or not pcall(Display.RetireFrame, row.joint) then return end
+    row.joint = nil
+  end
   if hidden and not row.container and row.viewport and pcall(Display.RetireFrame, row.viewport) then row.viewport = nil end
   if not row.container and not row.viewport then retiring[row] = nil end
 end
@@ -308,7 +330,7 @@ Stop = function(row, skip, reason, member, err)
   row.dead = true
   if row.late then ClearLate(row.late); row.late = nil end
   CancelRepair(row)
-  targetRows[row] = nil
+  targetRows[row], petRows[row] = nil, nil
   for region, owner in pairs(row.members) do
     ForgetPendingNames(owner)
     if region.faSharedTargetOwner == owner then region.faSharedTargetOwner = nil end
@@ -334,7 +356,7 @@ Stop = function(row, skip, reason, member, err)
     if not next(children) then byAncestor[id] = nil end
   end
   for _, context in ipairs(row.callbacks) do
-    context.owner = nil
+    context.owner, context.container = nil, nil
     for _, native in ipairs(context.buttons) do native.previewRowOwner = nil end
     context.row, context.region, context.data, context.style, context.buttons = nil, nil, nil, nil, nil
   end
@@ -377,7 +399,21 @@ local function ResumeAfterRestrictions()
   QueueRepairTimer()
 end
 
-local function OnEvent(_, event)
+local function RefreshPet(row)
+  for i = 2, 3 do
+    assert(Display.RequestBoundAuraRefresh(row.extra[i], "pet", "pet", true, true) == 1, "pet refresh refused")
+  end
+end
+
+local function OnEvent(_, event, unit)
+  if event == "UNIT_PET" or event == "PLAYER_ENTERING_WORLD" then
+    if event == "UNIT_PET" and (issecretvalue(unit) or unit ~= "player") then return end
+    for row in pairs(petRows) do
+      local ok, err = pcall(RefreshPet, row)
+      if not ok then Stop(row, nil, event, nil, err) end
+    end
+    if event == "UNIT_PET" then return end
+  end
   if event == "PLAYER_TARGET_CHANGED" or event == "PLAYER_ENTERING_WORLD" then
     for row in pairs(targetRows) do
       local ok, err = pcall(TargetChanged, row)
@@ -408,9 +444,10 @@ UpdateEvents = function()
   local needBuild = constructing > 0
   local needRecovery = next(retiring) ~= nil or next(pendingRankUpdates) ~= nil or firstRepair ~= nil or next(afterCombat) ~= nil
   local needTarget = next(targetRows) ~= nil
-  local needWorld = watchWorld or needTarget or needRecovery
+  local needPet = next(petRows) ~= nil
+  local needWorld = watchWorld or needTarget or needRecovery or needPet
   if scaleEvents == needScale and buildEvents == needBuild and recoveryEvents == needRecovery
-    and worldEvents == needWorld and targetEvents == needTarget then return end
+    and worldEvents == needWorld and targetEvents == needTarget and petEvents == needPet then return end
   if not events then
     events = CreateFrame("Frame")
     events:SetScript("OnEvent", OnEvent)
@@ -418,6 +455,7 @@ UpdateEvents = function()
   local function listen(name, enabled)
     if enabled then events:RegisterEvent(name) else events:UnregisterEvent(name) end
   end
+  if petEvents ~= needPet then listen("UNIT_PET", needPet); petEvents = needPet end
   if targetEvents ~= needTarget then
     listen("PLAYER_TARGET_CHANGED", needTarget)
     targetEvents = needTarget
@@ -450,12 +488,28 @@ local function Geometry(group, region, data)
   return w, h, spacing, limit, px, height
 end
 
+-- Keep the pet separate. The other three lists are the player measure
+-- and the pet's visible and half-step lists, in that order.
+local function ExtraReader(row, data, unit, measure)
+  local reader, accepted = Display.CreateAuraContainer(row.viewport, data, true, measure and "measure" or "pet row")
+  row.extra[#row.extra+1] = reader
+  assert(accepted, "native layout template refused")
+  reader:SetEnabled(false)
+  reader.faOwnerId = row.group.id
+  if reader.SetRoundLayoutToNearestPixel then reader:SetRoundLayoutToNearestPixel(false) end
+  reader:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
+  reader:SetUnit(unit)
+  reader:SetFlowLayoutAxis(AnchorUtil.FlowLayoutAxis.Horizontal)
+  reader:SetFlowLayoutAnchorPoint(measure and "TOPRIGHT" or "TOPLEFT")
+  reader:SetFlowLayoutGrowthDirection(measure and AnchorUtil.FlowDirection.Left or AnchorUtil.FlowDirection.Right, AnchorUtil.FlowDirection.Down)
+end
+
 local function Configure(row, region, data)
   local w, h, spacing, limit, px, height = Geometry(row.group, region, data)
   row.growth = Display.FlowGrowthKey(row.group)
   row.centred = row.growth == "CENTER_HORIZONTAL"
   row.corner = row.growth == "LEFT" and "TOPRIGHT" or "TOPLEFT"
-  if row.centred then
+  if row.centred and not row.plan.petTail then
     -- The stock capped row switches to a fixed rounded left edge once it
     -- overflows. A wrapped native line has the same width both at and above
     -- the cap. Share only if both starts cover the same physical pixels.
@@ -490,6 +544,15 @@ local function Configure(row, region, data)
   local horizontal = row.growth == "LEFT" and AnchorUtil.FlowDirection.Left or AnchorUtil.FlowDirection.Right
   container:SetFlowLayoutGrowthDirection(horizontal, AnchorUtil.FlowDirection.Down)
   container:SetFlowLayoutPadding(0, 0, 0, 0)
+  if row.plan.petTail then
+    row.extra = {}
+    ExtraReader(row, data, "player", true)
+    ExtraReader(row, data, "pet", false)
+    ExtraReader(row, data, "pet", true)
+    row.half = Display.FlowHalf(region, w + spacing)
+    assert(row.half > 0, "small mixed cell")
+    return
+  end
   local span = w + (limit - 1) * (w + spacing)
   container:SetFlowLayoutMaximumLineSize(span + (w + spacing) / 2)
 end
@@ -501,12 +564,12 @@ local function CheckGeometry(row, region, data)
 end
 
 local function BuildButton(context, button)
-  local container = context.row.container
+  local container = context.container or context.row.container
   button:SetPoint(context.row.corner, container, context.row.corner, 0, 0)
   local native = Display.BuildNativeButton(container, button, false)
   -- Legacy leftward lists round the placement interval but give the
   -- artwork its authored size for cropping, borders and text.
-  if context.row.growth ~= "LEFT" then native.previewRowOwner = context.region end
+  if context.row.growth ~= "LEFT" and not context.row.extra then native.previewRowOwner = context.region end
   context.buttons[#context.buttons + 1] = native
   context.style(native, context.data, context.region)
 end
@@ -531,11 +594,34 @@ local function Install(row, region, data, index, style)
   local lineGap = Display.SharedRowWrapSpacing
   local groupKey = "member"..index
   local filters = Display.RawCandidateFilters(data)
-  row.container:AddAuraGroup(groupKey, Display.FilterString(trigger), {
+  local layout = {layoutIndex = index, elementWidth = row.width, elementHeight = row.height,
+    elementSpacing = row.spacing, groupSpacing = 0, lineSpacing = lineGap, groupLineSpacing = lineGap}
+  if row.extra then
+    local pet = index == row.plan.petTail
+    local owner = row.members[region]
+    owner.main = pet and row.extra[2] or row.container
+    owner.measure = pet and row.extra[3] or row.extra[1]
+    context.container = owner.main
+    -- Ordinary compact lists keep one UI unit at the end even when empty.
+    layout.elementWidth, layout.elementSpacing = row.width + row.spacing + 1, -1
+    local half, height = row.half + 1, row.authoredHeight
+    local initialized = 0
+    owner.measure:AddAuraGroup(groupKey, Display.FilterString(trigger), {
+      candidateFilters = filters, maxFrameCount = cap,
+      layout = {layoutIndex = index, elementWidth = half, elementHeight = row.authoredHeight, elementSpacing = -1},
+      initializeFrame = function(button)
+        button:SetSize(half, height)
+        button:SetAlpha(0)
+        button:EnableMouse(false)
+        initialized = initialized + 1
+      end,
+    })
+    assert(initialized >= cap, "incomplete measurement group")
+  end
+  (context.container or row.container):AddAuraGroup(groupKey, Display.FilterString(trigger), {
     candidateFilters = filters, maxFrameCount = cap,
     sortMethod = method, sortDirection = direction,
-    layout = {layoutIndex = index, elementWidth = row.width, elementHeight = row.height,
-      elementSpacing = row.spacing, groupSpacing = 0, lineSpacing = lineGap, groupLineSpacing = lineGap},
+    layout = layout,
     initializeFrame = function(button)
       if not context.row or context.failed then return end
       -- A native callback refusal need not propagate through AddAuraGroup.
@@ -740,7 +826,7 @@ local function CheckFlow(row, group, resume)
   assert(row.growth == Display.FlowGrowthKey(group), "row direction changed")
   if resume then
     local plan = Display.SharedRowPlan(group)
-    assert(plan and plan.legacy and plan.anchorID == row.plan.anchorID
+    assert(plan and plan.legacy and plan.petTail == row.plan.petTail and plan.anchorID == row.plan.anchorID
       and plan.externalFrameName == row.plan.externalFrameName and #plan.members == row.count, "edited row")
     for i, data in ipairs(plan.members) do
       local owner = row.indices[i]
@@ -758,6 +844,29 @@ local function CheckFlow(row, group, resume)
     CheckGeometry(row, member.region, member.data)
   end
   return true
+end
+
+local function PositionPair(row, origin, point, x, y, width)
+  local rule = assert(Display.SharedRowClamp(), "centred clamp unavailable")
+  local measure, pet, petMeasure = row.extra[1], row.extra[2], row.extra[3]
+  measure:SetPoint("TOPRIGHT", origin, point, x, y)
+  petMeasure:SetPoint("TOPRIGHT", measure, "TOPLEFT", 1, 0)
+  local joint = row.joint
+  if not joint then
+    joint = CreateFrame("Frame", nil, row.viewport, "DisableUntrustedLayoutScriptsTemplate")
+    row.joint = joint
+    joint:SetSize(1, 1)
+    joint:EnableMouse(false)
+  else
+    joint:ClearAllPoints()
+  end
+  local span = (row.limit - 1) * (row.width + row.spacing) + width
+  local left = x - (0.25 + math.floor(span * row.px / 2 + 0.501)) / row.px
+  local function Cap() joint:SetPoint(rule.capPoint, origin, point, left, y) end
+  local function Start() joint:SetPoint(rule.startPoint, petMeasure, "TOPLEFT", 1, 0) end
+  if rule.capFirst then Cap(); Start() else Start(); Cap() end
+  row.container:SetPoint("TOPLEFT", joint, rule.readPoint)
+  pet:SetPoint("TOPLEFT", row.container, "TOPRIGHT", -1, 0)
 end
 
 local function PositionFlow(row, group, first, parent)
@@ -786,6 +895,7 @@ local function PositionFlow(row, group, first, parent)
   end
   if row.viewport:GetParent() ~= parent.region then row.viewport:SetParent(parent.region) end
   assert(Display.SharedRowClip(row.viewport, layout, first.region, first.data), "row clip unavailable")
+  if row.extra then return PositionPair(row, origin, point, x, y, Display.Dimensions(first.data)) end
   row.container:SetPoint(row.centred and "TOP" or row.corner, origin, point, x, y)
 end
 
@@ -822,6 +932,10 @@ Commit = function(row, resume)
   end
   row.container:SetEnabled(true)
   row.container:Show()
+  if row.extra then
+    for _, reader in ipairs(row.extra) do reader:SetEnabled(true); reader:Show() end
+    petRows[row] = true
+  end
   if row.late then
     -- The shared reader is enabled behind a hidden viewport. An exception
     -- at any point here restores each original that we have touched.
@@ -1289,6 +1403,10 @@ local function Park(row)
   end
   for _, owner in pairs(row.members) do owner.resumed = nil end
   row.viewport:Hide()
+  if row.extra then
+    petRows[row] = nil
+    for _, reader in ipairs(row.extra) do reader:SetEnabled(false) end
+  end
   row.container:SetEnabled(false)
   row.host.faSharedAuraRowMembers = nil
 end

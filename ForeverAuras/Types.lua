@@ -328,6 +328,82 @@ local simpleFormatters = {
   },
 }
 
+-- Only the client's display APIs receive protected class tokens. Never index
+-- a colour table with them or turn protected colours into hex in Lua.
+local function NativeCastColor(name, class, code)
+  if not C_ColorUtil then return end
+  if issecretvalue(class) then
+    if C_ClassColor and C_ClassColor.GetClassColor and C_ColorUtil.WrapTextInColor then
+      local color = C_ClassColor.GetClassColor(class)
+      return C_ColorUtil.WrapTextInColor(name, color)
+    end
+  elseif C_ColorUtil.WrapTextInColorCode then
+    return C_ColorUtil.WrapTextInColorCode(name, code)
+  end
+end
+
+-- Pass separate protected components through as text. Never inspect a hidden
+-- string for the separator or try to abbreviate, pad or cache it.
+local function CastNameText(first, last, part)
+  if part == "first" then return first end
+  if not issecretvalue(last) and (type(last) ~= "string" or last == "") then
+    if part == "last" then return "" end
+    return first
+  end
+  if part == "last" then return last end
+  return first .. " " .. last
+end
+
+-- A Cast stores the caster's target token and its public name separately.
+-- A name (even "Target") must never be treated as a unit token.
+local function CastTargetText(state, part, classColor, shorten)
+  local unit = state.destUnit
+  if issecretvalue(unit) or type(unit) ~= "string" or unit == "" then return "" end
+  local ok, first, last = pcall(UnitName, unit)
+  if not ok or not issecretvalue(first) and (type(first) ~= "string" or first == "") then return "" end
+  local name = state.destName
+  local protected = hasanysecretvalues(first, last)
+  if protected then
+    -- ExecEnv.UnitName records an empty label for a hidden identity. A
+    -- previously public label still belongs to the previous snapshot.
+    if issecretvalue(name) or name ~= "" then return "" end
+  else
+    if type(last) ~= "string" or last == "" then last = nil end
+    -- Match ExecEnv.UnitName. A plate can switch targets before a redraw.
+    if issecretvalue(name) or name ~= (last and first .. " " .. last or first) then return "" end
+  end
+  local player = false
+  if classColor or part then
+    local known, result = pcall(UnitIsPlayer, unit)
+    player = known and not issecretvalue(result) and result
+  end
+  if protected then
+    local rendered, text = pcall(CastNameText, first, last, player and part)
+    if not rendered then return "" end
+    name = text
+  elseif player and part then
+    name = Private.ForeverNamePart(first, last, part)
+  end
+  if not issecretvalue(name) then
+    if type(name) ~= "string" or name == "" then return "" end
+    if shorten then name = shorten(name) end
+  end
+  if classColor and player then
+    local success, _, class = pcall(UnitClass, unit)
+    if not success or not issecretvalue(class) and (type(class) ~= "string" or class == "") then return name end
+    local code
+    if not issecretvalue(class) then
+      local color = (CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS)[class]
+      code = color and color.colorStr
+      if issecretvalue(code) or type(code) ~= "string" or #code ~= 8 then return name end
+      if not issecretvalue(name) then return WrapTextInColorCode(name, code) end
+    end
+    local wrapped, text = pcall(NativeCastColor, name, class, code)
+    if wrapped and (issecretvalue(text) or type(text) == "string") then return text end
+  end
+  return name
+end
+
 ---@alias optionAdder fun(name: string, option: table)
 ---@alias optionGetter fun(name: string): any
 ---@alias formatter fun(input: any): string
@@ -939,30 +1015,44 @@ Private.format_types = {
         end
       end
 
-      -- Do the checks on what is necessary here instead of inside the returned
-      -- formatter
+      local ordinary
       if colorFunc then
         if abbreviateFunc then
-          return function(unit)
+          ordinary = function(unit)
             local name = abbreviateFunc(nameFunc(unit))
             return colorFunc(unit, name)
           end
         else
-          return function(unit)
+          ordinary = function(unit)
             local name = nameFunc(unit)
             return colorFunc(unit, name)
           end
         end
+      elseif abbreviateFunc then
+        ordinary = function(unit)
+          return abbreviateFunc(nameFunc(unit))
+        end
       else
-        if abbreviateFunc then
-          return function(unit)
-            local name = nameFunc(unit)
-            return abbreviateFunc(name)
+        ordinary = nameFunc
+      end
+
+      local field = symbol:match("^%d+%.(.+)$") or symbol
+      if not withoutColor and (field == "destName" or field == "destUnit") and RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled() then
+        local part = get(symbol .. "_name_part")
+        if part ~= "first" and part ~= "last" and part ~= "full" then part = nil end
+        -- Keep the ordinary token path (including CustomNames) for existing
+        -- destUnit displays unless a player name part is explicitly selected.
+        if field == "destName" or part then
+          return function(value, state)
+            local trigger = state and state.trigger
+            if trigger and trigger.type == "unit" and trigger.event == "Cast" then
+              return CastTargetText(state, part, color == "class", abbreviateFunc)
+            end
+            return ordinary(value)
           end
-        else
-          return nameFunc
         end
       end
+      return ordinary
     end
   },
   guid = {

@@ -368,6 +368,10 @@ local function Park(entry)
   entry.active = false
 end
 
+local function DisableMeasureInput(button)
+  button:EnableMouse(false)
+end
+
 -- A centered row's backwards measurement is independent of the visible
 -- chain, so measuring from the group's center cannot form an anchor cycle.
 -- Only unreadable variable-length rows need another native list per unit.
@@ -380,7 +384,7 @@ local function Measure(result, entry)
       elementHeight=horizontal and result.height or result.half+1,elementSpacing=-1}
     local cap=result.perUnit and 1 or math.huge
     if not host:HasAuraGroup("Span") then
-      host:AddAuraGroup("Span",result.filter,{candidateFilters=result.candidates,maxFrameCount=cap,layout=layout})
+      host:AddAuraGroup("Span",result.filter,{candidateFilters=result.candidates,maxFrameCount=cap,layout=layout,initializeFrame=DisableMeasureInput})
     else
       host:SetAuraGroupFilterString("Span",result.filter)
       host:SetAuraGroupCandidateFilters("Span",result.candidates)
