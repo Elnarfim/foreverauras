@@ -54,6 +54,18 @@ function OptionsPrivate.SaveAuraTrigger(data, triggernum)
   WeakAuras.Add(data)
 end
 
+local hoverControl = {
+  toggle = "ForeverAurasHoverCheckBox",
+  select = "ForeverAurasHoverDropdown",
+  input = "ForeverAurasHoverEditBox",
+}
+local function ReadOnly() end
+local function Lock(option, reason)
+  option.disabled, option.desc, option.set = true, reason, ReadOnly
+  option.dialogControl = hoverControl[option.type]
+  return option
+end
+
 function Editor.AddOptions(options, data, triggernum)
   local trigger = data.triggers[triggernum].trigger
   local native = trigger.type == "secretAura"
@@ -118,6 +130,8 @@ function Editor.AddOptions(options, data, triggernum)
       hidden = function() return RemainingHidden() or trigger.secretUseRem end}
     local function ValidSeconds(value)
       local seconds = tonumber(Seconds(value))
+      if seconds == 0 and (trigger.debuffType == "HARMFUL" or trigger.debuffType == "HELPFUL")
+        and (trigger.secretTotalOperator or "=") == "=" then return true end
       if not seconds or seconds <= 0 or seconds ~= seconds or seconds == math.huge then return L["Enter a number of seconds above 0."] end
       return true
     end
@@ -176,10 +190,69 @@ function Editor.AddOptions(options, data, triggernum)
       set = function(_, value) trigger.secretStacks = tonumber(value); Save() end}
     options.useStacksSpace = {type = "description", name = "", order = 10.088, width = WeakAuras.normalWidth,
       hidden = function() return Gained() or trigger.secretUseStacks end}
-    if display.GroupMatchControls(data, trigger) then
+    local showOnValues = {showOnActive = L["Aura(s) Found"], showOnGained = L["Aura(s) Gained"], showOnMissing = L["Aura(s) Missing"], showAlways = L["Always"]}
+    local zeroBarOptions, zeroBarProblem
+    if data.regionType == "aurabar" then
+      if (trigger.unit == "group" or trigger.unit == "party" or trigger.unit == "raid") and not RemainingHidden() then
+        local function Problem()
+          if display.GetSavedTrigger(data) ~= trigger then return L["Set Dynamic Information to this trigger."] end
+          return display.GroupResultProblem(data, trigger) or display.Validate(data)
+        end
+        local shared = {}
+        OptionsPrivate.AddAuraShowOptions(shared, data, triggernum, true)
+        local toggle = shared.useGroup_count
+        options.useGroup_count, options.useGroup_countSpace = toggle, shared.useGroup_countSpace
+        -- A conflicting saved rule must stay removable.
+        toggle.hidden = RemainingHidden
+        toggle.dialogControl = "ForeverAurasHoverCheckBox"
+        toggle.disabled = function() return not trigger.useGroup_count and Problem() ~= nil end
+        toggle.desc = Problem
+        toggle.set = function(_, value)
+          if value then
+            if Problem() then return end
+            trigger.group_countOperator, trigger.group_count = "==", "0"
+          end
+          trigger.useGroup_count = value or nil
+          Save()
+        end
+        if display.ZeroBarRule(trigger) then
+          zeroBarOptions, zeroBarProblem = shared, Problem()
+        end
+      end
+    elseif display.GroupMatchControls(data, trigger) then
       display.InitializeGroupMatchOptions(data, trigger)
       OptionsPrivate.AddAuraShowOptions(options, data, triggernum, true)
+      -- The group editor uses the last child's widgets, including hidden
+      -- ones. A hidden icon field must not unlock a read-only bar field.
+      options.use_matchesShowOn.dialogControl = hoverControl.toggle
+      local showOn = options.matchesShowOn
+      showOn.disabled, showOn.dialogControl, showOn.values = true, hoverControl.select, showOnValues
+      if display.ZeroBarRule(trigger) then showOn.get = function() return "showOnMissing" end end
+      local perUnit = options.useMatchPerUnit_count
+      perUnit.disabled, perUnit.dialogControl = perUnit.hidden, hoverControl.toggle
       return
+    elseif data.regionType == "icon" and trigger.useGroup_count and trigger.group_countOperator == "=="
+      and tonumber(trigger.group_count) == 0
+      and (trigger.unit == "group" or trigger.unit == "party" or trigger.unit == "raid") then
+      -- A later placement or filter edit can make a saved group rule unavailable.
+      -- Keep the fallback icon's normal controls and a way to remove the rule.
+      local shared = {}
+      OptionsPrivate.AddAuraShowOptions(shared, data, triggernum, true)
+      local reason = display.GetSavedTrigger(data) ~= trigger and L["Set Dynamic Information to this trigger."]
+        or trigger.secretShowOn == "showAlways" and L["Always ignores Unit Count. Untick Unit Count to remove the saved rule."]
+        or display.GroupResultProblem(data, trigger) or L["Untick Unit Count to remove the saved group rule."]
+      local toggle = shared.useGroup_count
+      toggle.dialogControl, toggle.desc = "ForeverAurasHoverCheckBox", reason
+      toggle.set = function(_, value)
+        if not value then
+          trigger.useGroup_count = nil
+          Save()
+        end
+      end
+      options.useGroup_count = toggle
+      options.group_countOperator = Lock(shared.group_countOperator, reason)
+      options.group_count = Lock(shared.group_count, reason)
+      options.group_count.get = function() return tostring(trigger.group_count) end
     end
     options.show_settings_header = {type = "header", name = L["Show and Clone Settings"], order = 69.91}
     -- Same label/selector pair and values as Aura (Legacy). Aura(s) Found keeps
@@ -189,7 +262,6 @@ function Editor.AddOptions(options, data, triggernum)
     -- Aura(s) Gained is a Found list whose auras show only while new
     -- (BlizzardAuraDisplay.lua, Display.GainedSeconds): stored as Found plus
     -- secretGained, so it behaves as Found everywhere but in the drawing.
-    local showOnValues = {showOnActive = L["Aura(s) Found"], showOnGained = L["Aura(s) Gained"], showOnMissing = L["Aura(s) Missing"], showAlways = L["Always"]}
     options.matchesShowOn = {type = "select", name = L["Show On"], order = 71.1, width = WeakAuras.normalWidth,
       values = showOnValues,
       sorting = {"showOnActive", "showOnGained", "showOnMissing", "showAlways"},
@@ -240,11 +312,18 @@ function Editor.AddOptions(options, data, triggernum)
     -- member between one aura and the group's limit (data.flowOne, read by
     -- Display.RawMaxAuras). It stays locked, with the reason shown below it,
     -- where a per-member count cannot be kept (Display.FlowOneProblem).
+    -- Each member owns a separate list. A limit of one per member
+    -- cannot select one preferred match across the roster.
+    local function NamedMemberBar()
+      return data.regionType == "aurabar" and display.MemberBarLayout
+        and display.GetSavedTrigger(data) == trigger and display.MemberBarLayout(data) ~= nil
+    end
     local function CloneControlDisabled()
       if display.GetSavedTrigger(data) ~= trigger or not display.Enabled(data) then return true end
       if display.RawShowOn(trigger) == "showAlways" then
         return not display.CanCloneAlways(data, trigger) or display.FlowLimit(data) == 1
       end
+      if NamedMemberBar() then return true end
       return (display.FlowGroup(data) ~= nil and display.FlowOneProblem(data) ~= nil)
         or display.PreviewUsesOnePosition(data)
     end
@@ -258,6 +337,7 @@ function Editor.AddOptions(options, data, triggernum)
       hidden = function() return display.RawShowOn(trigger) == "showOnMissing" end,
       disabled = CloneControlDisabled,
       get = function()
+        if NamedMemberBar() then return display.Enabled(data) end
         if display.RawShowOn(trigger) == "showAlways" then
           return display.GetSavedTrigger(data) == trigger and display.Enabled(data) and not display.IsSingle(trigger, data)
         end
@@ -297,9 +377,11 @@ function Editor.AddOptions(options, data, triggernum)
         Save()
       end}
     options.combineMode = {type = "select", name = L["Preferred Match"], order = 72.6, width = WeakAuras.normalWidth,
+      hidden = NamedMemberBar,
       values = OptionsPrivate.Private.bufftrigger_2_preferred_match_types, get = function() return trigger.combineMode or "showLowest" end, disabled = true}
     options.showClones.desc = function()
       if not CloneControlDisabled() then return end
+      if NamedMemberBar() then return end
       if display.GetSavedTrigger(data) ~= trigger or not display.Enabled(data) then
         return L["Use Auto-Clone on the trigger selected under Display > Progress Source."]
       end
@@ -317,6 +399,33 @@ function Editor.AddOptions(options, data, triggernum)
         end
       end
       return OptionsPrivate.ModernAuraLimitNotice(data, false)
+    end
+
+    if zeroBarOptions then
+      -- Keep the normal bar controls. Only Unit Count can edit this rule.
+      -- Icons have independent count and clone settings, even at zero.
+      local fixed = L["Group buff bars only support Unit Count == 0."]
+      options.group_countOperator = Lock(zeroBarOptions.group_countOperator, fixed)
+      options.group_count = Lock(zeroBarOptions.group_count, fixed)
+      options.group_count.get = function() return "0" end
+
+      local missing = zeroBarProblem or L["The bar shows when nobody has the buff. Untick Unit Count to change Show On."]
+      Lock(options.use_matchesShowOn, missing)
+      Lock(options.matchesShowOn, missing)
+      -- Show the effective result without changing the saved Found trigger.
+      if not zeroBarProblem then options.matchesShowOn.get = function() return "showOnMissing" end end
+
+      local count = zeroBarProblem or L["Unit Count == 0 cannot be combined with other counts on a bar."]
+      for _, key in ipairs({"useMatch_count", "useMatchPerUnit_count"}) do
+        local toggle = Lock(zeroBarOptions[key], count)
+        local spacer = zeroBarOptions[key .. "Space"]
+        toggle.hidden, spacer.hidden = nil, nil
+        options[key], options[key .. "Space"] = toggle, spacer
+      end
+      Lock(options.showClones, zeroBarProblem or L["Unit Count == 0 shows one bar for the whole group. Untick Unit Count to use Auto-Clone."])
+      options.showClones.get = function() return trigger.showClones == true end
+      Lock(options.combineMode, zeroBarProblem or L["There is no preferred match when nobody has the buff."])
+      options.combineMode.hidden = nil
     end
   end
 end

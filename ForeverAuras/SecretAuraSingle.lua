@@ -61,9 +61,26 @@ end
 
 Display.ShowOn = Display.RawShowOn
 
+-- One record supplies both filters. Use only configuration here, since
+-- validator and gate selection both call this function.
+function Display.BothFilters(trigger)
+  if type(trigger) ~= "table" or trigger.secretUseRem ~= true or not trigger.secretUseStacks then return end
+  if Display.ShowOn(trigger) ~= "showOnActive" or (trigger.secretRemOperator or "<") ~= "<" then return end
+  local x = tonumber(trigger.secretRem)
+  -- A Spell List may set the seconds, as for Display.RemainingWindow.
+  local list = Display.SpellList and Display.SpellList(trigger)
+  if list and list.remaining then x = list.remaining end
+  if type(x) ~= "number" or x ~= x or x < REMAIN_EPS or x == math.huge then return end
+  local kind = Display.StackFilter and Display.StackFilter(trigger)
+  if kind ~= "exactly" and kind ~= "atLeast" and kind ~= "atMost" then return end
+  return x
+end
+
 -- As in Aura (Legacy), Remaining Time applies with Show On: Aura(s) Found only.
 local function UsesRemaining(trigger)
+  -- Paired icons use the stack list and its own per-record timer.
   return type(trigger) == "table" and trigger.secretUseRem == true and Display.ShowOn(trigger) == "showOnActive"
+    and not (trigger.secretUseStacks and Display.BothFilters(trigger))
 end
 
 -- True when the settings need the single-aura drawing. With data, Remaining
@@ -235,6 +252,10 @@ function Display.Growth(data)
   -- A Modern Aura Group sets the growth of all its displays.
   local flowGrowth = Display.FlowGrowth(data)
   if flowGrowth then return Display.VisibleGrowth(flowGrowth) end
+  if data.regionType == "aurabar" and Display.MemberBarLayout then
+    local direction = Display.MemberBarLayout(data)
+    if direction then return direction end
+  end
   if DrawsOne(data) and not Display.ScreenMemberMissing(data, Display.GetTrigger(data)) then return "RIGHT" end
   return data.blizzardAuraDisplay and data.blizzardAuraDisplay.growth or "RIGHT"
 end
@@ -248,7 +269,11 @@ end
 function Display.RawMaxAuras(data)
   -- The Total Duration and Stack Count gates stack candidates: room for the
   -- right one among others.
-  if Display.UsesGate(data) then return 10 end
+  if Display.UsesGate(data) then
+    -- Permanent auras sort first. Use one real button per unit, including on raid frames.
+    local _, seconds = Display.TotalFilter(Display.GetSavedTrigger(data))
+    return seconds == 0 and 1 or 10
+  end
   if DrawsOne(data) then return 1 end
   -- A Modern Aura Group sets the limit for all its displays.
   local limit = Display.FlowLimit(data)
@@ -2179,7 +2204,8 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
       local w, h, point, relative, ox, oy
       if element.anchor_mode == "point" then
         w, h = element.width or 32, element.height or 32
-        point, relative = element.self_point or "CENTER", (element.anchor_point or "CENTER"):gsub("^INNER_", ""):gsub("^OUTER_", "")
+        local anchor = type(element.anchor_point) == "string" and element.anchor_point or "CENTER"
+        point, relative = Display.SafeElementPoints(element.self_point, (anchor:gsub("^INNER_", ""):gsub("^OUTER_", "")))
         ox, oy = element.xOffset or 0, element.yOffset or 0
       else
         w, h = width + (element.xOffset or 0), height + (element.yOffset or 0)
@@ -2533,19 +2559,101 @@ function Display.TimedGlowHolder(native, data, index, frame)
   return late.holder
 end
 
+-- The stack gate and timed holder belong to the same button. Only the
+-- plain icon belongs in that holder. Keep it closed until both bindings
+-- succeed. The preview continues to use the ordinary appearance.
+local function StyleBothFilters(native, data, trigger, x)
+  native.bothFilters = nil
+  local picture = native.bothPicture
+  if not x then
+    if picture then picture:Hide() end
+    return
+  end
+  -- Retire the ordinary artwork even if a later step fails.
+  native.bothFilters = true
+  native.bothPictureReady = nil
+  if picture then picture:Hide() end
+  if Display.StackFilterProblem(data, trigger) then return end
+  local late = native.lateGlow
+  if not late then
+    -- The same parts as TimedGlowHolder builds (kept in step with it); the bar is not used on this route.
+    late = {}
+    late.bar = CreateFrame("StatusBar", nil, native.button)
+    late.bar:SetStatusBarTexture(WHITE)
+    late.bar:SetStatusBarColor(0, 0, 0, 0)
+    late.bar:SetAlpha(0)
+    late.clip = CreateFrame("Frame", nil, Display.ElementHolder(native), "DisableUntrustedLayoutScriptsTemplate")
+    late.clip:SetClipsChildren(true)
+    late.holder = CreateFrame("Frame", nil, late.clip)
+    late.holder:SetAllPoints(Display.Box(native))
+    native.lateGlow = late
+  end
+  -- No glow reaches past the icon, so no margin.
+  -- GateFormatter adds a millisecond to inclusive edges. This one is strict.
+  late.exact, late.margin = x - REMAIN_EPS, 0
+  late.clip:ClearAllPoints()
+  late.clip:SetAllPoints(Display.Box(native))
+  late.clip:SetFrameLevel(Display.ElementHolder(native):GetFrameLevel() + 1)
+  late.clip:Hide()
+  if not picture then
+    picture = late.holder:CreateTexture(nil, "ARTWORK")
+    native.bothPicture = picture
+  end
+  picture:ClearAllPoints()
+  picture:SetAllPoints(late.holder)
+  -- Use the display settings directly, without reading the hidden icon.
+  Display.StyleIconTexCoords(native, data, nil, picture)
+  Display.SnapTexture(picture, false)
+  picture:SetDesaturated(data.desaturate == true)
+  picture:SetVertexColor(unpack(data.color or {1, 1, 1, 1}))
+  native.bothPictureReady = true
+end
+
+-- StyleAppearance has released the old binding. Automatic delegates
+-- the artwork to this button. Manual follows the ordinary display choice.
+local function BindBothPicture(native, data)
+  if not native.bothPictureReady then return end
+  local picture = native.bothPicture
+  local ok, result
+  if data.iconSource == 0 and data.displayIcon and data.displayIcon ~= "" then
+    ok, result = pcall(picture.SetTexture, picture, data.displayIcon)
+  else
+    ok, result = pcall(native.button.SetIcon, native.button, picture)
+  end
+  if ok and not issecretvalue(result) and result ~= false then
+    picture:Show()
+  else
+    picture:Hide()
+    native.lateGlow.exact = nil
+    if not ok then
+      Warn(data, "Blizzard refused the icon for Stack Count with Remaining Time: " .. Display.DescribeSecretError(result))
+    end
+  end
+end
+
 -- Remaining Time on a live list button: the icon, swipe, stacks, name, border
 -- and other elements would show for the whole aura, so only the countdown and
 -- glows stay; the icon is drawn by the Remaining Time slot instead.
-function Display.StyleRemainingList(native, data)
+function Display.StyleRemainingList(native, data, trigger, pairedTime)
   native.remainingHidesIcon = nil
+  -- A direct refresh may still have the ordinary binding installed.
+  local reserved = pairedTime
+  if trigger == nil then
+    trigger = not native.preview and data.regionType == "icon" and Display.GetTrigger(data) or nil
+    pairedTime = trigger and trigger.secretUseStacks and Display.BothFilters(trigger)
+  end
+  StyleBothFilters(native, data, trigger, pairedTime)
   if native.preview then return end
+  local both = native.bothFilters == true
   -- Icons only: other display types use the Remaining Time gate.
-  local limited = data.regionType == "icon" and Display.RemainingWindow(Display.GetTrigger(data)) ~= nil
+  local limited = data.regionType == "icon" and (both or Display.RemainingWindow(trigger) ~= nil)
   if native.conditionOverlay then native.conditionOverlay:SetShown(not limited) end
   if not limited then return end
   -- Read by Display.StyleMasque: this button draws no icon to skin.
   native.remainingHidesIcon = true
-  native.button:ClearIcon(); native.icon:Hide()
+  if not reserved then native.button:ClearIcon() end
+  native.icon:Hide()
+  if both then BindBothPicture(native, data) end
   native.button:ClearDurationCooldown(); native.cooldown:Hide()
   if native.countdownTextHolder then native.countdownTextHolder:Hide(); native.countdownDefaultNumbers = nil end
   native.button:ClearApplicationCount(); native.button:ClearSpellName()
@@ -2555,8 +2663,8 @@ function Display.StyleRemainingList(native, data)
     -- countdown holds it: binding the label here as well replaced the
     -- countdown, which then stood still at its last number.
     local kind = element.type == "subtext" and Display.TextKind(element.text_text)
-    local keep = element.type == "subglow" or element.type == "subbackground"
-      or (element.type == "subtext" and kind == "duration")
+    local keep = not both and (element.type == "subglow" or element.type == "subbackground"
+      or (element.type == "subtext" and kind == "duration"))
     local frame = native.elementFrames and native.elementFrames["shared" .. index]
     if frame and not keep then frame:Hide() end
   end
@@ -2714,6 +2822,7 @@ Display.totalOperators = {["="] = "=", ["<="] = "<=", [">="] = ">="}
 function Display.TotalFilter(trigger)
   if type(trigger) ~= "table" or not trigger.secretUseTotal then return end
   local op, x = trigger.secretTotalOperator or "=", tonumber(trigger.secretTotal)
+  if x == 0 and op == "=" and (trigger.debuffType == "HARMFUL" or trigger.debuffType == "HELPFUL") then return op, 0 end
   if not Display.totalOperators[op] or not x or x <= 0 or x ~= x or x == math.huge then return end
   return op, x
 end
@@ -2741,7 +2850,32 @@ function Display.GateRange(data, trigger)
   if not trigger then return end
   local op, x = Display.TotalFilter(trigger)
   local lower, upper, source
-  if op == "=" then
+  if op == "=" and x == 0 then
+    -- Disabled, unconfigured and unassigned timers are not proof of an aura.
+    -- Only a named vertical bar has a separate zero-aware layout for group lists.
+    local why
+    local frames = Display.FrameAnchorType(data) == "UNITFRAME"
+    local member = data.regionType == "aurabar" and Display.MemberBarLayout(data)
+    if not Display.GlowGateViaBinding or not (Enum.DurationTextBindingProperty and Enum.DurationTextBindingProperty.TotalDuration)
+      or not (C_StringUtil and C_StringUtil.CreateNumericRuleFormatter and Display.SupportsDurationColorCondition()) then
+      why = L["This client can't check Total Duration = or >=."]
+    elseif Display.IsSingle(trigger) or Display.RemainingWindow(trigger) then
+      why = L["Total Duration = and >= only work with Show On: Aura(s) Found, without Remaining Time."]
+    elseif member == "UP" or member == "DOWN" then
+      for _, sub in ipairs(data.subRegions or {}) do
+        if sub.type == "subtext" and sub.text_visible ~= false and sub.text_text == "%s" then
+          why = L["Total Duration = 0 on a member bar can't show stack text."]
+          break
+        end
+      end
+    elseif (data.regionType ~= "icon" and data.regionType ~= "aurabar" and data.regionType ~= "texture")
+      or (not Display.IsSingleUnit(trigger) and not (frames and data.regionType == "icon"
+        and (trigger.unit == "group" or trigger.unit == "party" or trigger.unit == "raid")))
+      or Display.FrameAnchorType(data) == "NAMEPLATE" then
+      why = L["Total Duration = 0 needs one unit, an icon per unit frame or a vertical named bar list."]
+    end
+    return 0, 0, "filter", why
+  elseif op == "=" then
     lower, upper, source = x - GATE_TOLERANCE, x + GATE_TOLERANCE, "filter"
   elseif op == ">=" then
     lower, source = x - GATE_TOLERANCE, "filter"
@@ -2758,6 +2892,20 @@ end
 
 -- A red status for a Total Duration filter that cannot be drawn.
 function Display.TotalFilterProblem(data, trigger)
+  if trigger and trigger.secretUseTotal and tonumber(trigger.secretTotal) == 0 then
+    -- A subsequent switch to a different operator/type must not turn a
+    -- saved exact-zero filter into an unrestricted list.
+    if (trigger.debuffType ~= "HARMFUL" and trigger.debuffType ~= "HELPFUL") or (trigger.secretTotalOperator or "=") ~= "=" then
+      return L["Enter a number of seconds above 0."]
+    end
+    if (data.blizzardAuraDisplay and data.blizzardAuraDisplay.unitGlow) or Display.LateGlowSpec(data, trigger) then
+      return L["Total Duration = 0 does not support a unit-frame or Remaining Time glow."]
+    end
+    for _, name in ipairs({"start","finish","stack"}) do
+      local a = data.actions and data.actions[name]
+      if a and a.do_sound then return L["Total Duration = 0 does not support aura sounds."] end
+    end
+  end
   local _, _, source, problem = Display.GateRange(data, trigger)
   if source == "filter" and problem then return problem end
 end
@@ -2805,6 +2953,16 @@ function Display.StackFilterProblem(data, trigger)
   if not kind then return end
   if Display.FrameAnchorType(data) == "UNITFRAME" or Display.FrameAnchorType(data) == "NAMEPLATE" then
     return L["Stack Count can't anchor to unit frames or nameplates."]
+  end
+  -- A second timed glow would need the same duration text binding.
+  if Display.BothFilters(trigger) then
+    if data.regionType ~= "icon" or not Display.IsSingleUnit(trigger) or Display.LateGlowSpec(data, trigger) then
+      return L["Stack Count only works with Show On: Aura(s) Found, without Remaining Time."]
+    end
+    if not (Enum.DurationTextBindingProperty and Enum.DurationTextBindingProperty.RemainingDuration ~= nil
+      and C_StringUtil and C_StringUtil.CreateNumericRuleFormatter and Display.SupportsDurationColorCondition()) then
+      return L["This client can't check Remaining Time on this display type."]
+    end
   end
   -- Without data: Remaining Time on any display type needs the clip too.
   -- ForeverAuras (cell chain, dev.55): except a Remaining Time LIST (bars,
@@ -2916,6 +3074,158 @@ local function GateFormatter(lower, upper, fill)
   return formatter
 end
 Display.GateFormatter = GateFormatter
+
+-- One owned native slot per roster token. The ordinary duration clip also
+-- opens for a cleared (zero) timer, where the game hides the whole button.
+-- For layout the button's count text contributes one step on ANY assignment,
+-- its zero text one step on ANY zero timer. Subtract their shared baseline
+-- and one step. Empty and timed both advance zero. Permanent advances once.
+-- All measurements here use static markup on an unbound, private ruler.
+function Display.PreparePermanentBars(region, data, native)
+  native.permanentBars = nil
+  if not native.memberBarDirection then return end
+  local _, seconds = Display.TotalFilter(Display.GetSavedTrigger(data))
+  if seconds ~= 0 then return end
+  local direction = native.memberBarDirection
+  local width, height = Display.Dimensions(data)
+  local step = height + native.memberBarSpacing
+  local px = (Display.CarrierPixelScale and Display.CarrierPixelScale(region)) or 1
+  if step <= 0 or px <= 0 then error("Invalid permanent bar spacing") end
+  -- Use a taller mark on a smaller holder so its height exceeds line height.
+  local scale = math.max(2, math.ceil(32 / (step * px))) * px
+  scale = math.floor(step * scale + 0.5) / step
+  local margin = GateMargin(width, height)
+  local probe = native.permanentProbe or {}
+  native.permanentProbe = probe
+  if not probe.holder then
+    probe.holder = CreateFrame("Frame", nil, region)
+    probe.holder:SetSize(1,1)
+    probe.holder:SetAlpha(0)
+    probe.holder:SetPoint("TOPLEFT", region, "TOPLEFT")
+  end
+  if not probe.text then probe.text = probe.holder:CreateFontString(nil, "BACKGROUND") end
+  if not probe.ruler then probe.ruler = CreateFrame("Frame", nil, region) end
+  probe.holder:SetScale(1 / scale)
+  local text, ruler = probe.text, probe.ruler
+  text:SetFont(STANDARD_TEXT_FONT, 12, "")
+  text:SetWidth(0)
+  text:SetWordWrap(false)
+  text:SetPoint("TOPLEFT", probe.holder, "TOPLEFT")
+  ruler:SetAllPoints(text)
+  local function value(x)
+    if issecretvalue(x) or type(x) ~= "number" or not (x >= 0 and x < math.huge) then
+      error("No public bar calibration")
+    end
+    return x
+  end
+  text:SetText("")
+  local blank = value(ruler:GetHeight())
+  local wide = math.ceil((width + 2 * margin + 4) * scale)
+  local function measure(n)
+    local fill = ("|T%s:%d:%d|t"):format(WHITE, n, wide)
+    text:SetText(fill)
+    return value(ruler:GetHeight()), fill
+  end
+  local n = math.floor(step * scale + 0.5)
+  local full, fill = measure(n)
+  if math.abs(full - blank - step) > 0.51 / scale then
+    n = math.max(1, n + math.floor((step + blank - full) * scale + 0.5))
+    full, fill = measure(n)
+  end
+  if math.abs(full - blank - step) > 0.51 / scale or value(ruler:GetWidth()) < width + 2 * margin
+    or math.abs((full - measure(n-4)) * scale - 4) > 1 then
+    error("Could not measure permanent bar step")
+  end
+  text:SetText("")
+  -- A different width/height on each edit must not grow gateFormatters.
+  if probe.fill ~= fill then
+    local formatter = C_StringUtil.CreateNumericRuleFormatter()
+    formatter:SetBreakpoints({{threshold=0, format=fill}})
+    probe.formatter, probe.fill = formatter, fill
+  end
+  local down = direction == "DOWN"
+  native.permanentBars = {scale=scale, fill=fill, margin=margin,
+    up=down and 0 or 1, near=down and "TOPLEFT" or "BOTTOMLEFT", far=down and "BOTTOMLEFT" or "TOPLEFT",
+    cancel=(down and 1 or -1) * (full + blank), formatter=probe.formatter}
+end
+
+-- Make the public chain before the first native button can be locked. Keep
+-- points indexed on the region and never store a retired button in this pool.
+function Display.PreparePermanentPoints(region, total)
+  local native = region.blizzardAuraDisplay
+  local points = native.permanentPoints or {}
+  native.permanentPoints = points
+  local spec = native.permanentBars
+  local function point(p, key)
+    if not p[key] then
+      p[key] = CreateFrame("Frame", nil, region, "DisableUntrustedLayoutScriptsTemplate")
+      p[key]:SetSize(1,1)
+      p[key]:EnableMouse(false)
+    end
+  end
+  for i = 1, total do
+    local p = points[i] or {}
+    points[i] = p
+    point(p, "root")
+    point(p, "tip")
+    point(p, "endPoint")
+    if i == 1 then
+      p.root:SetPoint("TOPLEFT", Display.ContentAnchor(region), spec.near, 0, spec.up)
+    else
+      p.root:SetPoint("TOPLEFT", points[i-1].tip, "TOPLEFT")
+    end
+    p.tip:SetPoint("TOPLEFT", p.root, "TOPLEFT")
+    p.endPoint:SetPoint("TOPLEFT", p.root, "TOPLEFT")
+    p.target = p.root
+  end
+end
+
+-- Keep later units attached to a stable endpoint, including during roster
+-- changes. The only choices here are public eligibility and setup success.
+function Display.LinkPermanentBar(cell, eligible)
+  cell.eligible = eligible
+  local p = cell.points
+  local target = eligible and cell.ready and p.endPoint or p.root
+  if target ~= p.target then
+    -- Replace one point in place. Never leave a following root unanchored.
+    if not pcall(p.tip.SetPoint, p.tip, "TOPLEFT", target, "TOPLEFT") then return false end
+    p.target = target
+  end
+  return true
+end
+
+function Display.BindPermanentBar(native)
+  local cell = native.instance.permanentBar
+  local spec = native.region.blizzardAuraDisplay.permanentBars
+  local near, far = spec.near, spec.far
+  if not cell.holder then
+    cell.holder = CreateFrame("Frame", nil, native.button, "DisableUntrustedLayoutScriptsTemplate")
+    cell.holder:SetSize(1,1)
+    cell.holder:SetAlpha(0)
+    cell.holder:EnableMouse(false)
+  end
+  local holder = cell.holder
+  holder:SetScale(1 / spec.scale)
+  holder:SetPoint("TOPLEFT", native.button, near, -spec.margin * spec.scale, spec.up)
+  local function mark(key, anchor, point)
+    local t = cell[key] or holder:CreateFontString(nil, "BACKGROUND")
+    cell[key] = t
+    t:SetFont(STANDARD_TEXT_FONT, 12, "")
+    t:SetWordWrap(false)
+    t:SetWidth(0)
+    t:SetJustifyH("LEFT")
+    if cell.near and cell.near ~= near then t:ClearAllPoints() end
+    t:SetPoint(near, anchor, point)
+    t:Show()
+    return t
+  end
+  local gate = mark("zero", holder, near)
+  local presence = mark("presence", gate, far)
+  cell.near = near
+  cell.points.endPoint:SetPoint("TOPLEFT", presence, far, spec.margin, spec.cancel + spec.up)
+  native.button:SetApplicationCount(presence, {formatter=spec.formatter})
+  return gate, spec.fill
+end
 
 -- Font size of every gate text: well under the client's cap (about 120).
 local GATE_FONT_SIZE = 64
@@ -3172,7 +3482,23 @@ function Display.DisableGlowBinding(native, suspended)
   local ok, err = pcall(owner.binding.SetEnabled, owner.binding, false)
   owner.cleanupPending = (not ok) or nil
   owner.armed = false
+  if not suspended and owner.permanentClip then owner.permanentClip, owner.closed = nil, nil end
   return ok, err
+end
+-- Only touch this clip on a failed handoff or recovery. A stale empty
+-- timer must never open the mask for a new timed debuff.
+local function PermanentDelivery(owner, ok)
+  if owner.memberCell and (not ok or owner.closed) then
+    local cell = owner.memberCell
+    cell.ready = ok
+    if not Display.LinkPermanentBar(cell, cell.eligible) then cell.ready, ok = false, false end
+  end
+  if not ok then
+    owner.closed = true
+    pcall(owner.permanentClip.Hide, owner.permanentClip)
+  elseif owner.closed and pcall(owner.permanentClip.Show, owner.permanentClip) then
+    owner.closed = nil
+  end
 end
 function Display.ResumeGlowBinding(native)
   local owner = native.glowBinding
@@ -3188,6 +3514,7 @@ function Display.ResumeGlowBinding(native)
   elseif duration == nil then ok, err = false, "no duration object"
   else ok, err = pcall(owner.binding.SetDuration, owner.binding, duration) end
   if ok then ok, err = pcall(owner.binding.SetEnabled, owner.binding, true) end
+  if owner.permanentClip then PermanentDelivery(owner, ok) end
   if ok then
     owner.armed, owner.resumePending, owner.cleanupPending, owner.resumeError = true, nil, nil, nil
   else
@@ -3199,6 +3526,26 @@ end
 -- as the lifecycle fixtures cut it)
 local function WriteGlowGate(native, data, viaBinding)
   local late, gate, button = native.lateGlow, native.gateText, native.button
+  -- The game disables its own countdown text for zero durations. Reuse the
+  -- owned duration binding, including its quiet, resume and release paths.
+  -- ApplyVisibility hides the whole button on clear, even with a zero timer.
+  local permanent = viaBinding == "permanent"
+  if permanent then
+    late = native.permanentGate
+    if not late then
+      late = {clip = native.gateClip, margin = 0}
+      native.permanentGate = late
+    end
+    if data.regionType ~= "aurabar" and not late.bar then
+      local receiver = CreateFrame("StatusBar", nil, button)
+      receiver:SetStatusBarTexture(WHITE)
+      receiver:SetStatusBarColor(0, 0, 0, 0)
+      receiver:SetAlpha(0)
+      receiver:SetAllPoints(button)
+      receiver:EnableMouse(false)
+      late.bar = receiver
+    end
+  end
   -- Geometry (the text's place, the clip's height) follows the visual box
   -- (Display.Box: a Grid member's offset box); the text itself stays the
   -- button's, and the binding is the button's.
@@ -3206,23 +3553,34 @@ local function WriteGlowGate(native, data, viaBinding)
   local width, height = Display.Dimensions(data)
   -- The run of W's spans the glow's reach (margin) plus the gate's own margin.
   local size, fill, gateMargin = GateFill(width + 2 * late.margin, height + 2 * late.margin)
-  local formatter, err = GateFormatter(0, late.exact, fill)
+  local cell = permanent and native.instance and native.instance.permanentBar
+  if cell then
+    cell.ready = false
+    Display.LinkPermanentBar(cell, cell.eligible)
+    gate, fill = Display.BindPermanentBar(native)
+  end
+  -- Never accept a positive duration, even a fraction of a millisecond.
+  -- Only SetZeroDurationText supplies the open mark. Expiry stays blank.
+  local formatter, err = GateFormatter(permanent and 1 or 0, permanent and 0 or late.exact, cell and "" or fill)
   local ok = formatter ~= nil
   local step
   if ok then
-    gate:SetFont(STANDARD_TEXT_FONT, size, "")
-    gate:SetWordWrap(false)
-    gate:SetWidth(0)
-    gate:ClearAllPoints()
-    gate:SetJustifyH("LEFT")
-    gate:SetPoint("LEFT", box, "LEFT", -late.margin - gateMargin, 0)
+    if not cell then
+      gate:SetFont(STANDARD_TEXT_FONT, size, "")
+      gate:SetWordWrap(false)
+      gate:SetWidth(0)
+      gate:ClearAllPoints()
+      gate:SetJustifyH("LEFT")
+      gate:SetPoint("LEFT", box, "LEFT", -late.margin - gateMargin, 0)
+    end
     -- Always transparent: only its size matters.
     if not invisibleCurve then
       invisibleCurve = C_CurveUtil.CreateColorCurve()
       invisibleCurve:SetType(Enum.LuaCurveType.Step)
       invisibleCurve:AddPoint(0, CreateColor(0, 0, 0, 0))
     end
-    local components = {{property = Enum.DurationTextBindingProperty.RemainingDuration, formatter = formatter}}
+    local property = permanent and Enum.DurationTextBindingProperty.TotalDuration or Enum.DurationTextBindingProperty.RemainingDuration
+    local components = {{property = property, formatter = formatter}}
     if viaBinding then
       -- the glow's clip is anchored BEFORE the binding is attached (the proposal's order)
       AnchorGateClip(late.clip, gate, box, late.margin + gateMargin)
@@ -3238,10 +3596,10 @@ local function WriteGlowGate(native, data, viaBinding)
           binding:SetEnabled(false)
           binding:SetFontString(gate)
           binding:SetTextFormat("{}", components)
-          binding:SetZeroDurationText("")
+          binding:SetZeroDurationText(permanent and fill or "")
           binding:SetExpiredText("")
           binding:SetUpdateInterval(0)   -- the engine's binding update, no Lua OnUpdate
-          binding:SetTextColorCurve(invisibleCurve, Enum.DurationTextBindingProperty.RemainingDuration)
+          binding:SetTextColorCurve(invisibleCurve, property)
         end)
       end
       -- the receiver: the icon's transparent late.bar, bound to the aura's time (a visual bar keeps its own)
@@ -3292,8 +3650,12 @@ local function WriteGlowGate(native, data, viaBinding)
               current and (current.armed and "armed" or "paused") or "none"))
           end
           if not (current and current.armed and current.binding and current.receiver == receiver) then return end
-          if issecretvalue(object) or object == nil then return end
+          if issecretvalue(object) or object == nil then
+            if current.permanentClip then PermanentDelivery(current, false) end
+            return
+          end
           local okF, errF = pcall(current.binding.SetDuration, current.binding, object)
+          if current.permanentClip then PermanentDelivery(current, okF) end
           if okF then
             current.forwarded = (current.forwarded or 0) + 1
             if Display.BuildReport and current.forwarded <= 2 then Display.BuildReport(("%s: the glow's duration object forwarded by the hook (%d)"):format(tostring(current.id), current.forwarded)) end
@@ -3305,6 +3667,12 @@ local function WriteGlowGate(native, data, viaBinding)
         else step = "hook the glow's duration receiver"; ok, err = false, errH end
       end
       if ok then
+        local old = owner.receiver
+        if old and old ~= receiver and old.faGlowConduit and old.faGlowConduit.owner == owner then
+          old.faGlowConduit.owner = nil
+        end
+        owner.permanentClip = permanent and late.clip or nil
+        owner.memberCell = cell or nil
         owner.id, owner.receiver = data.id, receiver
         receiver.faGlowConduit.owner = owner
         if Display.BuildReport then Display.BuildReport(("%s: glow binding attached (duration object; hook armed)"):format(tostring(data.id))) end
@@ -3318,19 +3686,65 @@ local function WriteGlowGate(native, data, viaBinding)
     end
   end
   if not ok then
-    Warn(data, "Blizzard refused the Remaining Time glow" .. (step and (" (" .. step .. ")") or "") .. ": " .. Display.DescribeSecretError(err))
+    local message = (permanent and "Blizzard refused Total Duration = 0" or "Blizzard refused the Remaining Time glow") .. (step and (" (" .. step .. ")") or "") .. ": " .. Display.DescribeSecretError(err)
+    Warn(data, message)
     if viaBinding then Display.DisableGlowBinding(native) end
     pcall(gate.Hide, gate)
     pcall(late.clip.Hide, late.clip)
-    return false
+    return false, message
   end
   gate:Show()
   if not viaBinding then AnchorGateClip(late.clip, gate, box, late.margin + gateMargin) end
   late.clip:Show()
   if viaBinding then native.glowBinding.ready = true end
+  if cell then
+    cell.ready = true
+    Display.LinkPermanentBar(cell, cell.eligible)
+  end
   return true
 end
 
+
+-- Called only at unrestricted transitions or reuse. Take the request
+-- before touching any client object. A second refusal leaves this cell
+-- closed until a genuine settings rebuild. Never revive a retired record.
+function Display.RetryPermanentBars(region)
+  local retries = Display.permanentBarRetries
+  if not retries or not retries[region] then return end
+  retries[region] = nil
+  if not next(retries) then Display.permanentBarRetries = nil end
+  local display = region.blizzardAuraDisplay
+  local spec = display and display.permanentBars
+  local failed = spec and spec.failed
+  if not failed then return end
+  spec.failed = nil
+  local data = display.data
+  local entry = data and Private.regions[data.id]
+  if failed.epoch ~= display.settingsEpoch or display.editorApplyOwed or display.rebuildFresh
+    or not entry or entry.region ~= region or WeakAuras.GetData(data.id) ~= data then return end
+  local recovered = 0
+  for _, instance in ipairs(display.instances) do
+    local record = instance.buttons and instance.buttons[1]
+    local cell = instance.permanentBar
+    if failed[record] and record.instance == instance and cell and not cell.ready then
+      local ok, done = pcall(WriteGlowGate, record, data, "permanent")
+      if not ok or not done or not Display.LinkPermanentBar(cell, cell.eligible) then
+        cell.ready = false
+        Display.LinkPermanentBar(cell, cell.eligible)
+        Display.DisableGlowBinding(record)
+        if record.gateClip then pcall(record.gateClip.Hide, record.gateClip) end
+      elseif not display.active or not instance.visible or instance.previewMuted or instance.retainedMuted then
+        Display.DisableGlowBinding(record, true)
+        instance.glowResumePending = true
+        region.faMayResumeButtonGlow = true
+      end
+      if cell.ready then recovered = recovered + 1 end
+    end
+  end
+  if recovered == failed.count and failed.warning and Private.AuraWarnings.ClearIfCurrent then
+    Private.AuraWarnings.ClearIfCurrent(data.uid, "blizzard_aura_single", failed.warning)
+  end
+end
 
 -- Geometry and final visibility writes can refuse too. Clear the transient route
 -- on failure, and quiet the owned binding on every raised exit.
@@ -3352,7 +3766,7 @@ end
 -- place; the numbers start at `minimum` seconds of total duration.
 local function HandOffCountdown(native, data, numbers, minimum)
   local button = native.button
-  local countdown, settings, prefix, property, countdownFrame
+  local countdown, settings, prefix, property, countdownFrame, countdownEntry
   if native.mainText and data.regionType == "text" and Display.TextKind(data.displayText) == "duration" then
     native.mainText:Hide()
     countdownFrame = native.elementFrames and native.elementFrames.sharedBase
@@ -3367,6 +3781,7 @@ local function HandOffCountdown(native, data, numbers, minimum)
       if element.text_visible ~= false and not countdown then
         countdown, settings, prefix, property = element, Display.TextSettings(element), "text_text_format_p_time_", "sub." .. index .. ".text_color"
         countdownFrame = native.elementFrames and native.elementFrames["shared" .. index]
+        countdownEntry = entry
       end
     end
   end
@@ -3397,7 +3812,7 @@ local function HandOffCountdown(native, data, numbers, minimum)
     local holder = native.countdownTextHolder
     if not numbers or not holder or not countdownFrame then error("countdown text layer was not prepared", 0) end
     holder:SetFrameLevel(countdownFrame:GetFrameLevel())
-    Display.StyleText(numbers, native, settings, "text", 18, "CENTER", 0, 0)
+    Display.StyleText(numbers, native, settings, "text", 18, "CENTER", 0, 0, data)
     local format = countdown[prefix .. "format"]
     cooldown:SetCountdownFormatter(nil)
     -- ForeverAuras 1.2.1 (Astra's editor review 2): the text's Remaining Time conditions ride on the
@@ -3425,6 +3840,8 @@ local function HandOffCountdown(native, data, numbers, minimum)
     native.countdownDefaultNumbers = nil
     holder:Show()
     button:SetDurationCooldown(cooldown)
+    -- Offset conditions belong to the one bar text that supplied these numbers.
+    if data.regionType == "aurabar" and countdownEntry then countdownEntry.barCountdownNumbers = numbers end
   end
 end
 
@@ -3434,6 +3851,11 @@ Display.HandOffCountdown = HandOffCountdown
 function Display.StyleDurationGate(native, data)
   if native.preview or not native.gateClip then return end
   local clip, gate, button = native.gateClip, native.gateText, native.button
+  if native.permanentActive then
+    -- Restore a failed mask even on a transition to a chained list.
+    native.permanentActive = nil
+    clip:Show()
+  end
   -- ForeverAuras (cell chain, SecretAuraChain.lua): a filtered list in an
   -- opted-in row is chained instead: this record's cell length and artwork
   -- visibility come from one bound element; the ordinary gate text, stack
@@ -3479,7 +3901,8 @@ function Display.StyleDurationGate(native, data)
       if native.lateGlow and native.lateGlow.exact and Display.GlowGateViaBinding then native.glowGateViaBinding = true; StyleGlowGate(native, data); native.glowGateViaBinding = nil end
     else
       native.cooldown:SetUseAuraDisplayTime(false); native.cooldown:SetMinimumCountdownDuration(0); native.cooldown:SetCountdownFormatter(nil)
-      if native.lateGlow and native.lateGlow.exact and StyleGlowGate(native, data) then
+      -- Bind the timed holder for both cases. Only a glow gets a countdown.
+      if native.lateGlow and native.lateGlow.exact and StyleGlowGate(native, data) and not native.bothFilters then
         HandOffCountdown(native, data, true, 0)
       end
     end
@@ -3504,6 +3927,36 @@ function Display.StyleDurationGate(native, data)
   local trigger = Display.GetTrigger(data)
   local width, height = Display.Dimensions(data)
   local lower, upper = Display.DurationGate(data, trigger)
+  if lower == 0 and upper == 0 then
+    -- The mask belongs to a button, never to the list or a synthetic slot.
+    -- No timer or swipe should remain from a previous positive filter.
+    native.permanentActive = true
+    clip:Hide()
+    Display.ClipChildren(clip)
+    StyleStackGate(native, data, nil)
+    HandOffCountdown(native, data, false, 0)
+    local ok, done, message = pcall(WriteGlowGate, native, data, "permanent")
+    if not ok or not done then
+      if not ok then message = "Blizzard refused Total Duration = 0: " .. Display.DescribeSecretError(done) end
+      if native.instance and native.instance.permanentBar and native.region.blizzardAuraDisplay.permanentBars then
+        -- Reuse the slot once the client permits setup. The current build
+        -- owns its failed records and only a weak region key reaches it.
+        local display = native.region.blizzardAuraDisplay
+        local spec = display.permanentBars
+        local retries = Display.permanentBarRetries or setmetatable({}, {__mode = "k"})
+        Display.permanentBarRetries = retries
+        retries[native.region] = true
+        spec.failed = spec.failed or {epoch = display.settingsEpoch, count = 0}
+        if not spec.failed[native] then spec.failed.count = spec.failed.count + 1 end
+        spec.failed[native] = true
+        if message then spec.failed.warning = message end
+      end
+      Display.DisableGlowBinding(native)
+      clip:Hide()
+      if not ok then Warn(data, message) end
+    end
+    return
+  end
   -- Which time the gate text follows, and its name in warnings.
   local property, label = "TotalDuration", L["Total Duration"]
   if not lower then
@@ -3518,15 +3971,22 @@ function Display.StyleDurationGate(native, data)
     native.cooldown:SetMinimumCountdownDuration(0)
     native.cooldown:SetCountdownFormatter(nil)
     -- A Stack Count filter uses the same clip.
-    if not StyleStackGate(native, data, trigger) then
+    local stacked = StyleStackGate(native, data, trigger)
+    if not stacked then
       -- No gate: the frame does not clip at all, as before the gate existed.
       clip:SetClipsChildren(false)
       clip:ClearAllPoints()
       clip:SetAllPoints(button)
     end
+    -- A failed stack binding must never leave a time-only picture.
+    if native.bothFilters and not stacked then
+      gate:Hide()
+      return
+    end
     -- A "Remaining Time < X" glow condition binds the gate text to its own
     -- clip; the %p text then shows as countdown numbers, as with a time gate.
-    if native.lateGlow and native.lateGlow.exact and StyleGlowGate(native, data) then
+    -- Bind the timed holder for both cases. Only a glow gets a countdown.
+    if native.lateGlow and native.lateGlow.exact and StyleGlowGate(native, data) and not native.bothFilters then
       HandOffCountdown(native, data, true, 0)
     end
     return

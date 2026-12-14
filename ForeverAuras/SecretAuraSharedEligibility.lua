@@ -167,7 +167,7 @@ local function simpleAppearance(data, grid, reference)
   return true
 end
 
-local function plainMember(data, reference)
+local function plainMember(data, reference, pet)
   if type(data) ~= "table" or data.regionType ~= "icon"
     or effects(data) or type(data.triggers) ~= "table" then return false end
   if (data.width ~= nil and not finite(data.width)) or (data.height ~= nil and not finite(data.height))
@@ -179,7 +179,7 @@ local function plainMember(data, reference)
   local entry = data.triggers[1]
   if type(entry) ~= "table" or type(entry.trigger) ~= "table" then return false end
   local trigger = Display.GetSavedTrigger(data)
-  if trigger ~= entry.trigger or trigger.type ~= "secretAura" or trigger.unit ~= "player" or trigger.debuffType ~= "HELPFUL"
+  if trigger ~= entry.trigger or trigger.type ~= "secretAura" or trigger.unit ~= (pet and "pet" or "player") or trigger.debuffType ~= "HELPFUL"
     or Display.ShowOn(trigger) ~= "showOnActive" or Display.IsSingle(trigger, data) or Display.UsesSpellList(trigger)
     or trigger.secretUseTotal or trigger.secretUseStacks or trigger.secretGained or trigger.secretTracking
     or trigger.ignoreDead or trigger.ignoreSelf or trigger.ignoreDisconnected or trigger.ignoreInvisible
@@ -252,12 +252,19 @@ function Display.SharedRowPlan(group)
   if not finite(cap) or cap < 1 or cap > 10 or cap ~= math.floor(cap) or not finite(space) or space < 0 then return end
   local count = denseLength(group.controlledChildren)
   if not count or count < 2 then return end
+  -- A final pet list can follow a continuous block of player lists.
+  -- Both tokens keep their own native readers and their original order.
+  local petTail
   local members, indices, width, height, memberLoad, anchorAncestors = {}, {}
   for i, id in ipairs(group.controlledChildren) do
     if type(id) ~= "string" or indices[id] then return end
     local child = WeakAuras.GetData(id)
-    if not child or child.id ~= id or child.parent ~= group.id
-      or not plainMember(child, left and (members[1] or child)) then return end
+    if not child or child.id ~= id or child.parent ~= group.id then return end
+    if legacy and growth == "CENTER_HORIZONTAL" and i == count and count >= 3 then
+      local last = Display.GetSavedTrigger(child)
+      if type(last) == "table" and last.unit == "pet" then petTail = i end
+    end
+    if not plainMember(child, left and (members[1] or child), petTail) then return end
     if legacy and (child.flowOne or child.selfPoint ~= "CENTER" or child.anchorPoint ~= "CENTER") then return end
     if i == 1 then
       memberLoad = child.load
@@ -270,6 +277,14 @@ function Display.SharedRowPlan(group)
         if not includesLoad(memberLoad, target.load)
           or not screenAncestors(target, memberLoad, anchorAncestors, group.id) then return end
       end
+    elseif petTail then
+      -- A pet talent can independently unload the last member. All members
+      -- must be live at commit. A later unload retires the entire row.
+      if not includesLoad(child.load, memberLoad) then return end
+      for key, value in pairs(child.load or emptyLoad) do
+        if type(key) == "string" and key:sub(1,4) == "use_" and key ~= "use_talent"
+          and not (key == "use_never" and value == false) and (memberLoad or emptyLoad)[key] ~= value then return end
+      end
     elseif not includesLoad(memberLoad, child.load) or not includesLoad(child.load, memberLoad) then
       return
     end
@@ -278,7 +293,7 @@ function Display.SharedRowPlan(group)
     width, height = w, h
     members[i], indices[id] = child, i
   end
-  return {group=group, legacy=legacy, members=members, indices=indices, anchorID=anchorID, anchorAncestors=anchorAncestors, externalFrameName=externalFrameName}
+  return {group=group, legacy=legacy, petTail=petTail, members=members, indices=indices, anchorID=anchorID, anchorAncestors=anchorAncestors, externalFrameName=externalFrameName}
 end
 
 function Display.SharedRowMatch(data, plan)

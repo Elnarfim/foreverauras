@@ -288,6 +288,9 @@ function Display.FlowChain(data)
     local lower, upper = Display.DurationGate(data, trigger)
     -- A filter the display cannot draw at all: its own text explains it.
     if not lower then return nil end
+    -- Zero timers also belong to empty members. Reserve one fixed spot,
+    -- never a chain step per unassigned record.
+    if lower == 0 and upper == 0 then return nil end
     spec.duration = {lower = lower, upper = upper}
   elseif remLower then
     -- ForeverAuras (dev.55): a Remaining Time list (bars, textures, texts):

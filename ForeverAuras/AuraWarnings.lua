@@ -39,6 +39,12 @@ Private.AuraWarnings = {
   end
 }
 
+-- A successful delayed repair must not clear a newer, unrelated warning.
+function Private.AuraWarnings.ClearIfCurrent(uid, key, message)
+  local current = warnings[uid] and warnings[uid][key]
+  if current and current.message == message then Private.AuraWarnings.UpdateWarning(uid, key, nil) end
+end
+
 function Private.AuraWarnings.UpdateWarning(uid, key, severity, message, printOnConsole)
   if not uid then
     WeakAuras.prettyPrint(L["Warning for unknown aura:"], message)

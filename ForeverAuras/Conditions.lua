@@ -233,32 +233,40 @@ local function formatValueForCall(type, property)
 end
 
 function Private.ExecEnv.CancelConditionCheck(uid, cloneId)
-  if conditionChecksTimers.recheckHandle[uid] and conditionChecksTimers.recheckHandle[uid][cloneId] then
-    timer:CancelTimer(conditionChecksTimers.recheckHandle[uid][cloneId])
-    conditionChecksTimers.recheckHandle[uid][cloneId] = nil
+  local handles = conditionChecksTimers.recheckHandle[uid]
+  if handles and handles[cloneId] then
+    timer:CancelTimer(handles[cloneId])
+    handles[cloneId] = nil
+    conditionChecksTimers.recheckTime[uid][cloneId] = nil
+  end
+end
+
+local function RunScheduledConditionCheck(uid, cloneId)
+  -- Keep deadlines only for pending checks. The callback may rearm the same clone.
+  conditionChecksTimers.recheckHandle[uid][cloneId] = nil
+  conditionChecksTimers.recheckTime[uid][cloneId] = nil
+  local region = Private.GetRegionByUID(uid, cloneId)
+  if region and region.toShow then
+    Private.ActivateAuraEnvironmentForRegion(region)
+    checkConditions[uid](region)
+    Private.ActivateAuraEnvironment()
   end
 end
 
 function Private.ExecEnv.ScheduleConditionCheck(time, uid, cloneId)
-  conditionChecksTimers.recheckTime[uid] = conditionChecksTimers.recheckTime[uid] or {}
-  conditionChecksTimers.recheckHandle[uid] = conditionChecksTimers.recheckHandle[uid] or {};
-
-  if (conditionChecksTimers.recheckTime[uid][cloneId] and conditionChecksTimers.recheckTime[uid][cloneId] > time) then
-    timer:CancelTimer(conditionChecksTimers.recheckHandle[uid][cloneId]);
-    conditionChecksTimers.recheckHandle[uid][cloneId] = nil;
+  local handles, times = conditionChecksTimers.recheckHandle[uid], conditionChecksTimers.recheckTime[uid]
+  if not handles then
+    handles, times = {}, {}
+    conditionChecksTimers.recheckHandle[uid], conditionChecksTimers.recheckTime[uid] = handles, times
   end
-
-  if (conditionChecksTimers.recheckHandle[uid][cloneId] == nil) then
-    conditionChecksTimers.recheckHandle[uid][cloneId] = timer:ScheduleTimerFixed(function()
-      conditionChecksTimers.recheckHandle[uid][cloneId] = nil;
-      local region = Private.GetRegionByUID(uid, cloneId)
-      if (region and region.toShow) then
-        Private.ActivateAuraEnvironmentForRegion(region)
-        checkConditions[uid](region);
-        Private.ActivateAuraEnvironment()
-      end
-    end, time - GetTime())
-    conditionChecksTimers.recheckTime[uid][cloneId] = time;
+  if handles[cloneId] then
+    if not (times[cloneId] > time) then return end
+    timer:CancelTimer(handles[cloneId])
+    handles[cloneId], times[cloneId] = nil, nil
+  end
+  local handle = timer:ScheduleTimerFixed(RunScheduledConditionCheck, time - GetTime(), uid, cloneId)
+  if handle then
+    handles[cloneId], times[cloneId] = handle, time
   end
 end
 

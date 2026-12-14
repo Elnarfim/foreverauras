@@ -65,3 +65,46 @@ local function Constructor()
 end
 
 AceGUI:RegisterWidgetType(Type, Constructor, Version)
+
+-- A standard two-state toggle whose disabled reason is still reachable.
+-- Leave the shared AceGUI checkbox pool and its click handling alone.
+AceGUI:RegisterWidgetType("ForeverAurasHoverCheckBox", function()
+  local widget = base()
+  widget.type = "ForeverAurasHoverCheckBox"
+  if widget.frame.SetMotionScriptsWhileDisabled then
+    widget.frame:SetMotionScriptsWhileDisabled(true)
+  end
+  return widget
+end, 1)
+
+-- Keep disabled fields hoverable without enabling clicks or changing AceGUI's
+-- standard dropdowns and edit boxes.
+local dropdown = AceGUI.WidgetRegistry.Dropdown
+if dropdown then
+  AceGUI:RegisterWidgetType("ForeverAurasHoverDropdown", function()
+    local widget = dropdown()
+    widget.type = "ForeverAurasHoverDropdown"
+    for _, button in ipairs({widget.button, widget.button_cover}) do
+      if button.SetMotionScriptsWhileDisabled then
+        button:SetMotionScriptsWhileDisabled(true)
+      end
+    end
+    return widget
+  end, 1)
+end
+
+local editBox = AceGUI.WidgetRegistry.EditBox
+if editBox then
+  AceGUI:RegisterWidgetType("ForeverAurasHoverEditBox", function()
+    local widget = editBox()
+    widget.type = "ForeverAurasHoverEditBox"
+    local setDisabled = widget.SetDisabled
+    widget.SetDisabled = function(self, disabled)
+      setDisabled(self, disabled)
+      if disabled and self.editbox.SetMouseMotionEnabled then
+        self.editbox:SetMouseMotionEnabled(true)
+      end
+    end
+    return widget
+  end, 1)
+end

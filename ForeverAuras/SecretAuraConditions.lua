@@ -726,6 +726,16 @@ local function ApplyProperty(button, data, property, value, overrides, setup)
     elseif key == 'text_text' and entry.text then entry.text:SetText((value:gsub('%%%%', '%%')))
     elseif key == 'text_fontSize' and entry.text then SetFontSize(entry.text, value)
     elseif (key == 'text_anchorXOffset' or key == 'text_anchorYOffset') and entry.text then
+      if data.regionType == "aurabar" then
+        -- Reapply the same bar inset from public settings, including the other axis.
+        local element, prefix = data.subRegions[index], 'sub.' .. index .. '.'
+        local text = entry.barCountdownNumbers or entry.text
+        text:ClearAllPoints()
+        Display.SetBarPoint(text, button, data, element.text_selfPoint, element.anchor_point or "CENTER",
+          overrides[prefix .. 'text_anchorXOffset'] or element.text_anchorXOffset or element.anchorXOffset or 0,
+          overrides[prefix .. 'text_anchorYOffset'] or element.text_anchorYOffset or element.anchorYOffset or 0)
+        return
+      end
       local point, target, relativePoint, x, y = entry.text:GetPoint(1)
       entry.text:ClearAllPoints()
       entry.text:SetPoint(point, target, relativePoint, key == 'text_anchorXOffset' and value or x, key == 'text_anchorYOffset' and value or y)
@@ -743,7 +753,7 @@ local function ApplyProperty(button, data, property, value, overrides, setup)
       if button.mainText then button.mainText:SetTextColor(unpack(value)) end
     elseif data.regionType == 'texture' then
       if button.plainTexture then button.plainTexture.texture:SetVertexColor(unpack(value)) end
-    else button.icon:SetVertexColor(unpack(value)) end
+    else (button.bothFilters and button.bothPicture or button.icon):SetVertexColor(unpack(value)) end
   elseif property == 'foregroundColor' and button.progressTexture then button.progressTexture.texture:SetVertexColor(unpack(value))
   elseif property == 'desaturateForeground' and button.progressTexture then button.progressTexture.texture:SetDesaturated(value)
   elseif property == 'backgroundColor' and button.progressBackground then button.progressBackground:SetColor(unpack(value))
@@ -752,7 +762,7 @@ local function ApplyProperty(button, data, property, value, overrides, setup)
   elseif property == 'desaturate' then
     if data.regionType == 'texture' then
       if button.plainTexture then button.plainTexture.texture:SetDesaturated(value) end
-    else button.icon:SetDesaturated(value) end
+    else (button.bothFilters and button.bothPicture or button.icon):SetDesaturated(value) end
   elseif property == 'displayIcon' and button.icon then
     -- Only reachable for the static Missing sample (Display.missingRootProperties).
     button.icon:SetTexture(value)
@@ -770,7 +780,7 @@ local function ApplyProperty(button, data, property, value, overrides, setup)
   elseif property == 'icon_color' then button.icon:SetVertexColor(unpack(value))
   elseif property == 'zoom' then
     -- Preserve the configured aspect ratio and texture offsets on condition edits.
-    Display.StyleIconTexCoords(button, data, value)
+    Display.StyleIconTexCoords(button, data, value, button.bothFilters and button.bothPicture)
   elseif property == 'inverse' then
     -- ForeverAuras (1.4.7-dev.5/7): the Icon display's rule. (dev.8, Astra's dev.7 review) A live aura
     -- button draws an aura, a source that is not inverted. The Missing sample can be drawing another

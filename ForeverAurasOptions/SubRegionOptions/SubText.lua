@@ -27,6 +27,22 @@ local dynamicTextInputs = {}
 local memberNameParts = {default = L["Default"], first = L["First Name"], last = L["Surname"], full = L["Full Name"]}
 local memberNamePartOrder = {"default", "first", "last", "full"}
 
+-- Cast and chat triggers both expose destName. Only Cast has a target unit.
+local function IsCastTarget(data, symbol)
+  local index, field = symbol:match("^(%d+)%.(.+)$")
+  field = field or symbol
+  if field ~= "destName" and field ~= "destUnit" then return false end
+  local triggers = data.triggers
+  if not triggers then return false end
+  local selected = tonumber(index) or tonumber(triggers.activeTriggerMode)
+  for i, entry in ipairs(triggers) do
+    local trigger = entry.trigger
+    if (not selected or selected < 0 or selected == i) and trigger
+        and trigger.type == "unit" and trigger.event == "Cast" then return true end
+  end
+  return false
+end
+
 local function createOptions(parentData, data, index, subIndex)
   -- The toggles for font flags is intentionally not keyed on the id
   -- So that all auras share the state of that toggle
@@ -695,7 +711,25 @@ local function createOptions(parentData, data, index, subIndex)
         return true
       end
     end
-    OptionsPrivate.AddTextFormatOption(texts, true, get, addOption, hidden, setHidden, false, listIndex, #list, nativeOptions)
+    -- Reuse Unit's colour, abbreviation and padding controls. On Forever a
+    -- Cast target has a surname in place of the usual realm selector.
+    local function addFormatOption(key, option)
+      local symbol = key:match("^(.+)_realm_name$")
+      if symbol and get(symbol .. "_format") == "Unit" and IsCastTarget(child, symbol)
+          and RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled() then
+        key = symbol .. "_name_part"
+        option.name, option.values, option.sorting = L["Name Format"], memberNameParts, memberNamePartOrder
+        option.get = function() return get(key) or "default" end
+        option.set = function(_, selected)
+          if not memberNameParts[selected] then return end
+          if selected == "default" then selected = nil end
+          childSubRegion["text_text_format_" .. key] = selected
+          WeakAuras.Add(child)
+        end
+      end
+      addOption(key, option)
+    end
+    OptionsPrivate.AddTextFormatOption(texts, true, get, addFormatOption, hidden, setHidden, false, listIndex, #list, nativeOptions)
   end
 
   addOption("footer", {
