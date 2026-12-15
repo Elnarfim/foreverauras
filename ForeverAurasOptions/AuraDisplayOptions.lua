@@ -122,7 +122,10 @@ function OptionsPrivate.GetSecretAuraSettings(data)
   args.growth = {
     type = "select", name = L["Icon growth direction"], order = 3.1, disabled = Disabled,
     values = {RIGHT = L["Right"], LEFT = L["Left"], UP = L["Up"], DOWN = L["Down"], CENTER_HORIZONTAL = L["Centered Horizontal"], CENTER_VERTICAL = L["Centered Vertical"]},
-    get = function() return Settings().growth or "RIGHT" end,
+    get = function()
+      if data.regionType == "aurabar" and Display.MemberBarLayout and Display.MemberBarLayout(data) then return Display.Growth(data) end
+      return Settings().growth or "RIGHT"
+    end,
     set = function(_, value) Save("growth", value) end,
   }
   args.spacing = {
@@ -172,6 +175,15 @@ function OptionsPrivate.GetSecretAuraSettings(data)
   -- Show On Missing/Always and Remaining Time draw one aura: the list
   -- settings stay visible but greyed out.
   local function Single() return Display.PreviewUsesOnePosition(data) end
+  if data.regionType == "aurabar" and Display.MemberBarLayout and Display.MemberBarLayout(data) then
+    if Display.MemberBarParent(data) then
+      args.growth.hidden, args.spacing.hidden = true, true
+    else
+      args.growth.values.CENTER_HORIZONTAL, args.growth.values.CENTER_VERTICAL = nil, nil
+    end
+    args.perRow.hidden, args.rowGrowth.hidden = true, true
+    if Display.UsesGate(data) then args.maxIcons.hidden = true end
+  end
   for _, key in ipairs({"growth", "spacing", "maxIcons", "perRow", "rowGrowth"}) do
     local disabled = args[key].disabled
     args[key].disabled = function()
@@ -229,6 +241,27 @@ function OptionsPrivate.PrepareSecretDisplayOptions(data, groups)
   if not Display.Enabled(data) then return end
   -- In a Modern Aura Group, layout, sort and limit come from the group.
   groups.secretAura = not Display.FlowGroup(data) and OptionsPrivate.GetSecretAuraSettings(data) or nil
+  -- The ordinary tooltip covers the framework region. A Modern list can
+  -- put its actual buttons on several different units. Keep the saved
+  -- Legacy preference separate when converting or switching triggers.
+  local primary = groups[data.regionType]
+  if primary then
+    local order = primary.useTooltip and primary.useTooltip.order or 39.5
+    primary.useTooltip, primary.toolTipArea = nil, nil
+    primary.modernAuraTooltip = {
+      type = "toggle", name = L["Tooltip on Mouseover"], order = order, width = WeakAuras.normalWidth,
+      hidden = function()
+        local settings = data.blizzardAuraDisplay
+        return not (settings and settings.tooltip) and not Display.AuraTooltipSupported(data)
+      end,
+      get = function() return data.blizzardAuraDisplay and data.blizzardAuraDisplay.tooltip == true or false end,
+      set = function(_, value)
+        data.blizzardAuraDisplay = data.blizzardAuraDisplay or {}
+        data.blizzardAuraDisplay.tooltip = value or nil
+        WeakAuras.Add(data)
+      end,
+    }
+  end
   -- The native swipe's colour, last among the swipe settings.
   if groups.icon and data.regionType == "icon" then
     groups.icon.secretSwipeColor = {type = "color", name = L["Swipe Color"], hasAlpha = true, order = 11.9, width = WeakAuras.normalWidth,
@@ -308,7 +341,9 @@ function OptionsPrivate.PrepareSecretDisplayOptions(data, groups)
             option.values = points
           elseif key == "text_text" or key == "displayText" then
             local trigger = Display.GetSavedTrigger(data)
-            if not Display.GroupMatchControls(data, trigger) then
+            if data.regionType == "aurabar" and Display.SupportsDebuffRecipientText(data, trigger) then
+              option.desc = L["Use %unitName for the member's name, %unit for the unit, %p for duration, %s for stacks or %n for the aura name. Use one code per text element."]
+            elseif not Display.GroupMatchControls(data, trigger) then
               option.desc = L["Use %p for duration, %s for stacks or %n for the aura name. Each code needs its own text element. Literal text is also supported."]
             end
           end

@@ -305,6 +305,7 @@ function OptionsPrivate.GetDisplayOptions(data)
     -- Aura (Modern) options exist per aura (PrepareSecretDisplayOptions); list
     -- them here too so a change reaches every selected aura that has them.
     local Display = OptionsPrivate.Private.BlizzardAuraDisplay
+    local modernIcons = data.regionType == "group" and data.blizzardFlow
     for child in OptionsPrivate.Private.TraverseLeafs(data) do
       if Display.Enabled(child) then
         if not allOptions.secretAura and not Display.FlowGroup(child) then
@@ -313,7 +314,14 @@ function OptionsPrivate.GetDisplayOptions(data)
         if child.regionType == "icon" and allOptions.icon and not allOptions.icon.secretSwipeColor then
           allOptions.icon.secretSwipeColor = {type = "color", name = "Swipe Color", hasAlpha = true, order = 11.9, width = WeakAuras.normalWidth}
         end
+      elseif child.regionType == "icon" then
+        modernIcons = false
       end
+    end
+    -- Reuse the icon toggle for the Modern child setters. Mixed groups
+    -- keep their ordinary toggle rather than showing two identical labels.
+    if modernIcons and allOptions.icon then
+      allOptions.icon.modernAuraTooltip, allOptions.icon.useTooltip = allOptions.icon.useTooltip, nil
     end
 
     fixMetaOrders(allOptions);

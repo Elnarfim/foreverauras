@@ -98,11 +98,22 @@ function Display.InvalidateGroupMatchOptions(data)
   end
 end
 
+-- A bar has one whole-group result only for the explicit zero rule.
+-- An unchecked bar keeps its existing per-member behaviour.
+function Display.ZeroBarRule(trigger)
+  return trigger.useGroup_count == true and trigger.group_countOperator == "=="
+    and Group(trigger) and not trigger.secretGained
+    and (not trigger.secretShowOn or trigger.secretShowOn == "showOnActive")
+    and (trigger.group_count == "0" or trigger.group_count == 0)
+end
+
 function Display.GroupMatchControls(data, trigger)
-  if not Group(trigger) or not data or data.regionType ~= "icon" then return false end
+  if not Group(trigger) or not data then return false end
+  if data.regionType ~= "icon" and not (data.regionType == "aurabar" and Display.ZeroBarRule(trigger)) then return false end
   local saved = Display.GetSavedTrigger(data)
   if not saved or saved.type ~= trigger.type or saved.unit ~= trigger.unit or saved.secretShowOn == "showAlways" then return false end
   if saved ~= trigger then
+    if data.regionType == "aurabar" and not Display.ZeroBarRule(saved) then return false end
     for _, entry in ipairs(data.triggers or {}) do
       if entry.trigger == trigger then return false end
     end

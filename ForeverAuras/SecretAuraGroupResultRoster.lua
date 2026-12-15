@@ -14,11 +14,27 @@ function Display.GroupResultProblem(data, trigger)
     return L["Choose Smart Group, Party or Raid for one group icon."]
   end
   local group = Display.FlowGroup(data)
-  if data.regionType ~= "icon" or trigger.debuffType ~= "HELPFUL" then
+  if data.regionType == "aurabar" then
+    local parent = data.parent and (group or WeakAuras.GetData(data.parent))
+    if (data.parent and (not parent or parent.regionType ~= "group"))
+      or (parent and (parent.anchorFrameType == "UNITFRAME" or parent.anchorFrameType == "NAMEPLATE"))
+      or (data.anchorFrameType and data.anchorFrameType ~= "SCREEN") then
+      return L["Unit Count == 0 requires a screen bar outside Dynamic Groups."]
+    end
+    if Display.HasMemberBarLabel(data) or trigger.debuffType ~= "HELPFUL"
+      or (trigger.secretShowOn and trigger.secretShowOn ~= "showOnActive")
+      or trigger.showClones or trigger.useMatch_count or trigger.useMatchPerUnit_count
+      or (trigger.useGroup_count and not Display.ZeroBarRule(trigger)) then
+      return L["Unit Count == 0 requires a buff bar without member names, Auto-Clone or other count settings."]
+    end
+  elseif data.regionType ~= "icon" or trigger.debuffType ~= "HELPFUL" then
     return L["Group matching requires a buff icon."]
   end
   if Display.FrameAnchorType(data) ~= "SCREEN" or Display.InDynamicGroup(data)
     or (group and (Display.FlowGrid(group) or Display.MergesAcross(group))) then
+    if data.regionType == "aurabar" then
+      return L["Use a screen bar outside Dynamic Groups, Grid and shared sorting."]
+    end
     return L["Anchor this icon to the screen or use a screen-based Modern row without shared sorting or Grid."]
   end
   local n = (Display.UsesSpellIDs(trigger) and #(trigger.auraspellids or {}) or 0)
@@ -27,22 +43,27 @@ function Display.GroupResultProblem(data, trigger)
     return L["Select the spell IDs or rank families to track."]
   end
   local saved = Display.GetSavedTrigger(data) or trigger
+  local bar = data.regionType == "aurabar"
   if trigger.secretGained or trigger.secretUseTotal or trigger.secretUseStacks or trigger.secretUseRem
     or Display.UsesApproximate(trigger) or Display.UsesExcludedSpellIDs(trigger)
     or (saved.processedAuraType and saved.processedAuraType ~= "any") then
+    if bar then return L["Remove additional aura filters to use Unit Count == 0."] end
     return L["One group icon supports a spell selection and Blizzard aura filters. Remove any additional aura filters."]
   end
   for key in pairs(Display.RawCandidateFilters(data)) do
     if key ~= "includeSpellIDs" then
+      if bar then return L["Remove additional aura filters to use Unit Count == 0."] end
       return L["One group icon supports a spell selection and Blizzard aura filters. Remove any additional aura filters."]
     end
   end
   if (data.conditions and next(data.conditions)) or (data.blizzardAuraDisplay and data.blizzardAuraDisplay.unitGlow) then
+    if bar then return L["Remove conditions and unit-frame glows to use Unit Count == 0."] end
     return L["One group icon does not support conditions or unit-frame glows."]
   end
   for _,when in ipairs({"start", "finish", "stack"}) do
     local action = data.actions and data.actions[when]
     if action and (action.do_sound or action.do_message or action.do_custom or action.do_glow) then
+      if bar then return L["Remove actions on buff changes to use Unit Count == 0."] end
       return L["One group icon does not support actions when a buff appears or disappears."]
     end
   end
@@ -254,6 +275,9 @@ local function GroupOwners(selection)
   return owners
 end
 
+-- Lend only discarded work to a new roster dispatch. Remove it from the
+-- pool while in use so a nested event cannot overwrite the outer check.
+local spareRosterWork
 local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken, flagStatus)
   local data = state.data
   if leaving or not region:IsShown() or (WeakAuras.IsOptionsOpen() and not InCombatLockdown()) then
@@ -302,10 +326,16 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
   -- temporary tables to the next comparable row in this dispatch. A row
   -- that installs them as live state never hands them on.
   local units, statuses, ids, seenIds, previousIDs
+  local borrowed = shareRoster and not rosterWork and spareRosterWork
+  if borrowed then
+    rosterWork, spareRosterWork = spareRosterWork, nil
+  end
   if shareRoster and rosterWork then
     units, statuses, ids, seenIds = rosterWork.units, rosterWork.statuses, rosterWork.ids, rosterWork.seenIds
-    wipe(units); wipe(statuses); wipe(ids); wipe(seenIds)
     previousIDs = rosterWork.checkedIDs
+    if not borrowed then
+      wipe(units); wipe(statuses); wipe(ids); wipe(seenIds)
+    end
   else
     units, statuses, ids, seenIds = {}, {}, {}, {}
   end
@@ -416,7 +446,7 @@ Subscriptions = function()
   if not next(live) and not next(stopped) then
     if listening then events:UnregisterAllEvents() end
     listening, healthEvents, roleEvents, markEvents, petEvents, combatLabelEvents, leaving = nil,nil,nil,nil,nil,nil,nil
-    shareLabelNames, multipleRows = nil, nil
+    shareLabelNames, multipleRows, spareRosterWork = nil, nil, nil
     return
   end
   if not listening then
@@ -578,6 +608,13 @@ local function OnRosterEvent(_, event, unit)
         if rosterWork and (not labelReads or generation ~= labelReads.generation) then rosterWork = nil end
       end
     end
+  end
+  -- Only an unchanged row returns its scratch tables. Changed rows own
+  -- theirs as live state. No occupant or roster answer crosses events.
+  if rosterWork then
+    rosterWork.checkedIDs = nil
+    wipe(rosterWork.units); wipe(rosterWork.statuses); wipe(rosterWork.ids); wipe(rosterWork.seenIds)
+    spareRosterWork = rosterWork
   end
   if labelReads then Display.ReleaseGroupLabelReads(labelReads) end
   if not next(live) then Subscriptions() end

@@ -1,5 +1,30 @@
 # Changelog
 ## VERSIONS
+## 1.4.63
+Aura (Modern)
+- Bars: list group members by name
+- Total Duration: 0 selects permanent buffs and debuffs
+- Group buff bars: add Unit Count == 0
+- Bars: more anchor choices, including Icon Left
+
+Text
+- Cast: target name formats and class colour
+
+Options
+- Icon picker: find raid spells by name
+- Encounter ID and Zone ID: list Forever raid IDs on hover
+- Grey out options that can't combine, with the reason on hover
+- Fix Modern bar previews and editor recovery
+
+Performance
+- Less work entering and leaving combat
+- Fewer aura reads for player and pet buff rows
+
+## 1.4.62
+- Tooltip on Mouseover now also works for icons inside a Modern Aura Group row, and can be ticked on the group or on a single icon.
+- A Modern icon can now use Stack Count and Remaining Time together (single unit, Aura(s) Found).
+- Fixed a cooldown icon that could stay grey after a reload although the spell was ready.
+
 ## 1.4.60
 - Updated Korean translation (thanks to Elnarfim)
 - Updated French translation (thanks to Firnael)

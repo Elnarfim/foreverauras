@@ -77,10 +77,17 @@ function Private.InitializeEncounterAndZoneLists()
 end
 
 function Private.get_encounters_list()
+  -- A tier without raid IDs still appends blank lines and the localized footer.
+  if Private.foreverEncounterHint and not encounter_list:find(": %d+\n") then
+    return Private.foreverEncounterHint
+  end
   return encounter_list
 end
 
 function Private.get_zoneId_list()
+  if zoneId_list == "" and Private.foreverZoneHint then
+    return Private.foreverZoneHint
+  end
   return zoneId_list
 end
 

@@ -7,6 +7,73 @@ local CreateFrame, hooksecurefunc, TimedHookScript = Private.TimedAPI("SecretAur
 local Display = Private.BlizzardAuraDisplay
 local L = WeakAuras.L
 
+-- The editor knows which *sample* occupies the last slot of a limited row.
+-- Let Auto text on that sample keep its own anchor but draw under the group,
+-- outside the crop. Neither the live clip nor any native button is changed.
+local function LabelParent(frame, parent, home)
+  if frame:GetParent() ~= parent then frame:SetParent(parent) end
+  if frame:GetFrameStrata() ~= home.strata then frame:SetFrameStrata(home.strata) end
+  if frame:GetFrameLevel() ~= home.level then frame:SetFrameLevel(home.level) end
+end
+
+local function ResetRowLabels(button)
+  button.faLabelGroup, button.faLabelSlot = nil, nil
+  local labels = button.faRowLabels
+  if not labels then return true end
+  for frame, home in pairs(labels) do
+    if not home or (not InCombatLockdown() and pcall(LabelParent, frame, home.parent, home)) then
+      frame:Show()
+      labels[frame] = nil
+    else
+      -- Keep a refused restore hidden until the next safe arrangement.
+      frame:Hide()
+    end
+  end
+  return not next(labels)
+end
+
+function Display.PreviewRowLabels(sample, groupFrame, index, limit, data)
+  local button = sample.button
+  if not sample.preview or InCombatLockdown() then return end
+  local slot = limit and index >= limit and (index == limit and "edge" or "overflow") or nil
+  if not slot and not button.faLabelSlot and not button.faRowLabels then return end
+  if slot and button.faLabelSlot == slot and button.faLabelGroup == groupFrame then return end
+  if not ResetRowLabels(button) or not slot or not groupFrame or not data or data.regionType ~= "icon"
+    or button:IsProtected() or groupFrame:IsProtected() or not WeakAuras.IsOptionsOpen() then return end
+  local changed, failed = false, false
+  for i, sub in ipairs(data.subRegions or {}) do
+    local frame = sub.type == "subtext" and sub.text_visible ~= false and sample.elementFrames["shared" .. i]
+    if frame and not Display.IsDetachedElement(data, sub) and frame:IsShown() and not frame:IsProtected() then
+      if slot == "overflow" then
+        -- A fourth sample's text can otherwise extend back into slot three.
+        button.faRowLabels = button.faRowLabels or {}
+        button.faRowLabels[frame] = false
+        frame:Hide()
+        changed = true
+      elseif sub.text_automaticWidth ~= "Fixed" then
+        local parent = frame:GetParent()
+        local a, b = parent:GetEffectiveAlpha(), groupFrame:GetEffectiveAlpha()
+        local x, y = parent:GetEffectiveScale(), groupFrame:GetEffectiveScale()
+        if not issecretvalue(a) and not issecretvalue(b) and a == b
+          and not issecretvalue(x) and not issecretvalue(y) and x == y then
+          local home = {parent = parent, strata = frame:GetFrameStrata(), level = frame:GetFrameLevel()}
+          button.faRowLabels = button.faRowLabels or {}
+          button.faRowLabels[frame] = home
+          if pcall(LabelParent, frame, groupFrame, home) then
+            frame:SetShown(button:IsVisible())
+            changed = true
+          else
+            failed = true
+            break
+          end
+        end
+      end
+    end
+  end
+  if failed then ResetRowLabels(button)
+  elseif changed then button.faLabelGroup, button.faLabelSlot = groupFrame, slot end
+end
+
 -- Builds a plain frame with the native button's binding methods. Previews add a
 -- timer on top; Show On: Aura Missing reuses it unanimated for its Missing look,
 -- which must be created in place inside its clip frame (parent).
@@ -37,9 +104,19 @@ function Display.CreateSampleNative(parent)
   -- play again when it is shown.
   button:SetScript("OnHide", function(self)
     for animation in pairs(self.faAnimations) do animation:Stop() end
+    if self.faRowLabels then
+      if WeakAuras.IsOptionsOpen() then
+        for frame, home in pairs(self.faRowLabels) do if home then frame:Hide() end end
+      else
+        ResetRowLabels(self)
+      end
+    end
   end)
   button:SetScript("OnShow", function(self)
     for animation in pairs(self.faAnimations) do animation:Play() end
+    if self.faLabelSlot == "edge" and WeakAuras.IsOptionsOpen() then
+      for frame, home in pairs(self.faRowLabels) do if home then frame:Show() end end
+    end
   end)
   function button:AddAuraShownAnimation(animation) self.faAnimations[animation] = true; animation:Play() end
   function button:RemoveAuraShownAnimation(animation) self.faAnimations[animation] = nil; animation:Stop() end
@@ -83,7 +160,7 @@ end
 
 -- Fills recorded bindings with static public values. timed = false leaves the
 -- countdown, stack and swipe empty, as for an aura that is not present.
-function Display.FillSampleBindings(button, iconID, name, data, timed)
+function Display.FillSampleBindings(button, iconID, name, data, timed, fullBar)
   if button.faSampleMatchText then
     for kind, text in pairs(button.faSampleMatchText) do
       if timed then
@@ -121,7 +198,7 @@ function Display.FillSampleBindings(button, iconID, name, data, timed)
       elseif kind == "DurationText" then widget:SetText(timed and (widget.faPreviewFormat and widget.faPreviewFormat(6) or "6") or "")
       elseif kind == "DurationBar" then
         widget:SetMinMaxValues(0, 6)
-        widget:SetValue(timed and (data.inverse and 0 or 6) or 0)
+        widget:SetValue(fullBar and 6 or timed and (data.inverse and 0 or 6) or 0)
       elseif kind == "DurationCooldown" then
         if timed then
           widget:SetCooldown(GetTime(), 6)
@@ -188,6 +265,7 @@ end
 -- a sample goes invisible at once and hides when combat ends.
 local protectedHideFrame
 local function HideSample(button)
+  ResetRowLabels(button)
   -- Animations are not protected: they stop even when the hide must wait.
   for animation in pairs(button.faAnimations or {}) do animation:Stop() end
   if InCombatLockdown() and button:IsProtected() then
@@ -228,9 +306,18 @@ end
 -- with the grid preview, which puts a member it leaves out back here
 -- (ArrangeGridPreview, SecretAuraGrid.lua).
 function Display.PlaceOwnSample(region, data, button, index, count)
+  if button.faBarPreviewWindow and not InCombatLockdown() then
+    button.faBarPreviewWindow:SetClipsChildren(false)
+    button.faBarPreviewWindow:ClearAllPoints()
+    button.faBarPreviewWindow:SetAllPoints(region)
+  end
   local settings = data.blizzardAuraDisplay
   local width, height = Display.Dimensions(data)
   local growth, spacing = Display.Growth(data), settings.spacing or 6
+  if data.regionType == "aurabar" and Display.MemberBarLayout then
+    local _, barSpacing = Display.MemberBarLayout(data)
+    spacing = barSpacing or spacing
+  end
   local vertical = growth == "UP" or growth == "DOWN" or growth == "CENTER_VERTICAL"
   local centered = growth == "CENTER_HORIZONTAL" or growth == "CENTER_VERTICAL"
   local anchor = growth == "LEFT" and "TOPRIGHT" or growth == "UP" and "BOTTOMLEFT" or "TOPLEFT"
@@ -264,6 +351,7 @@ function Display.PreviewUsesOnePosition(data)
   local trigger = Display.GetSavedTrigger and Display.GetSavedTrigger(data)
   local mode = Display.GroupMatchMode and Display.GroupMatchMode(data, trigger)
   if mode then return mode == "aggregate" end
+  if data.regionType == "aurabar" and Display.MemberBarLayout and Display.MemberBarLayout(data) then return false end
   return Display.DrawsOne(data) or (Display.UsesGate(data)
     and not (Display.FlowGroup(data) and Display.FlowChain and Display.FlowChain(data)))
 end
@@ -282,14 +370,18 @@ function Display.ShowPreview(region, data, StyleSample)
   if #ids == 0 then ids[1] = false end
   -- The single-aura settings preview one aura in the region's own rectangle.
   local mode = Display.GroupMatchMode and Display.GroupMatchMode(data, trigger)
+  -- Each sample of a named list stands for a different member.
+  -- Maximum auras limits one member, not the number of members.
+  local memberBar = data.regionType == "aurabar" and Display.MemberBarLayout and Display.MemberBarLayout(data)
   local count
-  if mode then
+  if mode or memberBar then
     -- The original group trigger previews one state, plus two sample clones.
     count = mode == "aggregate" and 1 or 3
   else
     count = Display.PreviewUsesOnePosition(data) and 1 or math.min(generic and 3 or #ids, Display.MaxAuras(data))
   end
-  local missingLook = not mode and Display.PreviewShowsMissing(data)
+  local zeroBar = mode == "aggregate" and data.regionType == "aurabar"
+  local missingLook = zeroBar or not mode and Display.PreviewShowsMissing(data)
   region.secretAuraSamples = region.secretAuraSamples or {}
   -- In a Modern Aura Group on unit frames the editor box follows its first
   -- sample; put it back first, as the samples are anchored to the box below
@@ -310,10 +402,10 @@ function Display.ShowPreview(region, data, StyleSample)
     sample.previewUnit = previewUnits[math.floor((slot - 1) / count) + 1]
     local button = sample.button
     button.expires, button.inverse = GetTime() + 6, data.inverse == true
-    -- Only the first sample animates its Glow elements (SecretAuraGlow.lua);
-    -- a display with many spells had a full set of glow animations per sample.
-    button.faStaticGlow = slot > 1
-    local id = ids[index] or (mode and ids[1])
+    -- Animate the ordinary three-sample preview. Bound the total per display,
+    -- including replicated rows on unit frames, rather than per unit.
+    button.faStaticGlow = slot > 3 or slot > count
+    local id = ids[index] or ((mode or memberBar) and ids[1])
     local info = id and C_Spell.GetSpellInfo(id)
     -- Use the configured entry once, not every expanded rank of that entry.
     sample.name, sample.iconID = info and info.name or "Aura", info and info.iconID or 134400
@@ -321,8 +413,9 @@ function Display.ShowPreview(region, data, StyleSample)
     Display.PlaceOwnSample(region, data, button, index, count)
     -- Like ordinary OPTIONS states, each sample has a six-second duration.
     -- Show On: Aura Missing previews the static look drawn while the aura is absent.
+    button.faZeroBarSample = zeroBar or nil
     button.staticSample = missingLook
-    Display.FillSampleBindings(button, missingLook and Display.SingleIcon(data) or sample.iconID, sample.name, data, not missingLook)
+    Display.FillSampleBindings(button, missingLook and Display.SingleIcon(data) or sample.iconID, sample.name, data, not missingLook, zeroBar)
     if missingLook then Display.StyleMissingIcon(sample, data) end
     -- Shown again after a deferred combat hide (HideSample).
     protectedHides[button] = nil

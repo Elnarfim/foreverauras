@@ -33,17 +33,18 @@ function Display.IconTexCoords(data, zoom, native)
   return 0.5 - xSpan / 2 - x, 0.5 + xSpan / 2 - x, 0.5 - ySpan / 2 + y, 0.5 + ySpan / 2 + y
 end
 
-function Display.StyleIconTexCoords(native, data, zoom)
-  local skin = data.regionType == "icon" and native.masqueCoords
+function Display.StyleIconTexCoords(native, data, zoom, texture)
+  local skin = not texture and data.regionType == "icon" and native.masqueCoords
+  texture = texture or native.icon
   if not skin then
-    native.icon:SetTexCoord(Display.IconTexCoords(data, zoom, native))
+    texture:SetTexCoord(Display.IconTexCoords(data, zoom, native))
     return
   end
   -- A Masque skin sets its own crop; zoom, aspect and offsets apply on top of
   -- it, as on ordinary Icons.
   local left, right, top, bottom = Display.IconTexCoords(data, zoom, native)
   local xSpan, ySpan, xMid, yMid = right - left, bottom - top, (left + right) / 2, (top + bottom) / 2
-  native.icon:SetTexCoord(
+  texture:SetTexCoord(
     (skin[1] - 0.5) * xSpan + xMid, (skin[2] - 0.5) * ySpan + yMid,
     (skin[3] - 0.5) * xSpan + xMid, (skin[4] - 0.5) * ySpan + yMid,
     (skin[5] - 0.5) * xSpan + xMid, (skin[6] - 0.5) * ySpan + yMid,
@@ -303,8 +304,9 @@ function Display.ReadRosterIdentity(unit, identity, needsClass)
   return identity
 end
 
-local function RosterNamePart(identity, part)
-  local name, surname = identity.name, identity.surname
+-- Regional UnitName returns either a pair or one joined player name.
+-- Only pass public strings. Cast text also uses this without a roster table.
+function Private.ForeverNamePart(name, surname, part, surnameWithheld)
   if surname then
     if part == "last" then return surname end
     -- If the given name is already complete, avoid adding the surname twice.
@@ -319,7 +321,7 @@ local function RosterNamePart(identity, part)
     return part == "first" and name or name .. surnameSeparator .. surname
   end
   if part == "full" then return name end
-  if part == "last" and identity.surnameWithheld then return "" end
+  if part == "last" and surnameWithheld then return "" end
   -- The player can arrive with both parts already joined in the first return.
   local from, to = name:find(surnameSeparator, 1, true)
   if not from then from, to = name:find("%s+") end
@@ -339,7 +341,7 @@ function Display.GroupRosterUnitName(unit, element, token, identity, format, pre
     if not identity or not identity.name then return "" end
     local part = identity.regional and not identity.isPet and element[prefix .. "_name_part"]
     if not memberNameParts[part] then part = nil end
-    name = part and RosterNamePart(identity, part) or identity.name
+    name = part and Private.ForeverNamePart(identity.name, identity.surname, part, identity.surnameWithheld) or identity.name
     if name == "" then return "" end
     if format == "Unit" then
       name = FormattedRealmName(name, identity, element[prefix .. "_realm_name"])
@@ -364,10 +366,71 @@ function Display.GroupRosterUnitName(unit, element, token, identity, format, pre
   return name
 end
 
--- A per-member icon already belongs to one roster token. Its recipient label
+-- As with Modern icons, a Dynamic Group positions the child once.
+-- The native list owns the individual matches inside that child.
+function Display.MemberBarParent(data)
+  if data.regionType ~= "aurabar" then return end
+  local parent = data.parent and WeakAuras.GetData(data.parent)
+  if parent and parent.regionType == "dynamicgroup" then return parent end
+end
+
+-- The text picker and validation share this check. Group ordering and
+-- sorting affect placement, never whether a member name is available.
+local function MemberBarProblem(data, trigger)
+  if not trigger or trigger.type ~= "secretAura" or trigger ~= Display.GetSavedTrigger(data) then
+    return L["Set Dynamic Information to this trigger."]
+  end
+  if trigger.unit ~= "party" and trigger.unit ~= "raid" and trigger.unit ~= "group" then
+    return L["For member names on bars, choose Smart Group, Party or Raid."]
+  end
+  if trigger.secretGained or Display.ShowOn(trigger) ~= "showOnActive" then
+    return L["For member names on bars, choose Aura(s) Found."]
+  end
+  if trigger.useGroup_count or trigger.useMatch_count or trigger.useMatchPerUnit_count then
+    return L["A saved count filter prevents member names on this bar."]
+  end
+  if Display.FlowGroup(data) then
+    return L["Move this bar out of the Modern Aura Group to show member names."]
+  end
+  if data.anchorFrameType == "NAMEPLATE" or data.anchorFrameType == "UNITFRAME" then
+    return L["Move this bar off the nameplate or unit frame to show member names."]
+  end
+end
+
+-- A fixed-height window is an optional enhancement for the last bar of
+-- a simple vertical list. Other layouts keep the child's own stack, like
+-- icons. Check siblings only when setting up a capped window.
+function Display.MemberBarCanClip(data, parent, height)
+  local order = parent.controlledChildren
+  if not order or order[#order] ~= data.id or parent.useAnchorPerUnit
+    or (parent.stagger or 0) ~= 0 or (parent.space or 0) < 0
+    or (parent.align and parent.align ~= "CENTER")
+    or (parent.selfPoint and parent.selfPoint ~= (parent.grow == "UP" and "BOTTOM" or "TOP")) then return false end
+  local sort = parent.sort
+  if sort and sort ~= "none" and (#order ~= 1 or #data.triggers ~= 1
+    or (sort ~= "ascending" and sort ~= "descending" and sort ~= "hybrid")) then return false end
+  for _, id in ipairs(order) do
+    if id ~= data.id then
+      local other = WeakAuras.GetData(id)
+      if not other or other.regionType ~= "aurabar" or other.height ~= height then return false end
+      if other.conditions then
+        for _, condition in ipairs(other.conditions) do
+          for _, change in ipairs(condition.changes or {}) do
+            if change.property == "height" then return false end
+          end
+        end
+      end
+    end
+  end
+  return true
+end
+
+-- A per-member bar or icon already belongs to one roster token. Its recipient label
 -- follows that public token while the native button or Missing clip draws it.
 function Display.SupportsDebuffRecipientText(data, trigger)
-  if not trigger or trigger.type ~= "secretAura" or trigger.debuffType ~= "HARMFUL" or data.regionType ~= "icon"
+  if data and data.regionType == "aurabar" then return not MemberBarProblem(data, trigger) end
+  if not trigger or trigger.type ~= "secretAura" or not data
+    or data.regionType ~= "icon" or trigger.debuffType ~= "HARMFUL"
     or (trigger.unit ~= "party" and trigger.unit ~= "raid" and trigger.unit ~= "group")
     or trigger.secretGained
     or trigger.useGroup_count or trigger.useMatch_count or trigger.useMatchPerUnit_count
@@ -378,16 +441,46 @@ function Display.SupportsDebuffRecipientText(data, trigger)
   return Display.FrameAnchorType(data) == "UNITFRAME" or Display.ScreenMemberMissing(data, trigger)
 end
 
+-- Only opt into the new geometry when a previously unsupported name/token
+-- is actually visible. No saved options or ordinary bar defaults change.
+function Display.HasMemberBarLabel(data)
+  if data.regionType ~= "aurabar" then return end
+  for _, sub in ipairs(data.subRegions or {}) do
+    if sub.type == "subtext" and sub.text_visible ~= false and not Display.IsDetachedElement(data, sub) then
+      local token = Display.GroupRosterTextToken(sub.text_text, data)
+      if token == "%unit" or token == "%unitName" then return true end
+    end
+  end
+end
+
+function Display.MemberBarLayout(data)
+  if data.regionType ~= "aurabar" or not Display.SupportsDebuffRecipientText(data, Display.GetSavedTrigger(data))
+    or not Display.HasMemberBarLabel(data) then return end
+  local parent = Display.MemberBarParent(data)
+  if parent and (parent.grow == "UP" or parent.grow == "DOWN") then
+    local space = parent.space or 0
+    if space < 0 then
+      local _, height = Display.Dimensions(data)
+      space = math.max(space, 1 - height)
+    end
+    return parent.grow, space, parent
+  end
+  local settings = data.blizzardAuraDisplay
+  local growth = settings and settings.growth
+  if growth == "CENTER_VERTICAL" or growth == "CENTER_HORIZONTAL" then growth = nil end
+  return growth or "DOWN", settings and settings.spacing or 6
+end
+
 function Display.ConfigureDebuffRecipientText(region, data)
   local fields
   local trigger = Display.GetSavedTrigger(data)
-  if trigger and trigger.debuffType == "HARMFUL" then
+  if trigger and (trigger.debuffType == "HARMFUL" or data.regionType == "aurabar") then
     for index, sub in ipairs(data.subRegions or {}) do
       local token = sub.type == "subtext" and sub.text_visible ~= false and not Display.IsDetachedElement(data, sub)
         and Display.GroupRosterTextToken(sub.text_text, data)
       if token == "%unitName" or token == "%unit" then
         if not fields and not Display.SupportsDebuffRecipientText(data, trigger) then break end
-        fields = fields or {}
+        fields = fields or {bar = data.regionType == "aurabar" or nil}
         local format, prefix = Display.GroupRosterNameFormat(sub)
         fields[#fields + 1] = {index = index, element = sub, token = token, format = format, prefix = prefix}
         if token == "%unitName" or format == "Unit" then fields.needsName = true end
@@ -399,6 +492,7 @@ function Display.ConfigureDebuffRecipientText(region, data)
   if display.recipientTextFields and not fields then
     for _, instance in ipairs(display.instances) do
       instance.recipientUnit, instance.recipientFormatFields = nil, nil
+      instance.recipientRetry, instance.recipientIncomplete = nil, nil
       instance.recipientLabels, instance.recipientIdentity = nil, nil
       local missing = instance.single and instance.single.missing
       if missing and missing.native then
@@ -426,7 +520,7 @@ end
 
 local function RecipientLabel(instance, unit, fields, index)
   -- The two native containers can accept a unit change at different times.
-  if not fields or not unit or unit ~= instance.boundUnit then return "" end
+  if not fields or not unit or unit ~= (instance.boundUnit or instance.initialRecipient) then return "" end
   -- A refused slot may be restyled before the normal roster pass reaches it.
   -- Resolve its current settings once, including for a button created on retry.
   if instance.recipientFormatFields ~= fields or instance.recipientUnit ~= unit then
@@ -446,9 +540,11 @@ function Display.RefreshMissingRecipient(instance)
 end
 
 function Display.RefreshDebuffRecipient(instance, fields, force)
-  local unit = instance.boundUnit
+  local unit = instance.boundUnit or instance.initialRecipient
   local configured = instance.recipientFormatFields == fields
-  if configured and instance.recipientUnit == unit and (not force or not fields.needsName) then return end
+  if configured and instance.recipientUnit == unit and not instance.recipientRetry
+    and (not force or not fields.needsName) then return end
+  instance.recipientRetry = nil
   local changed = not configured or instance.recipientUnit ~= unit
   local labels = instance.recipientLabels or {}
   if not configured then wipe(labels) end
@@ -460,12 +556,28 @@ function Display.RefreshDebuffRecipient(instance, fields, force)
       instance.recipientIdentity = identity
     end
   end
+  if fields.bar then
+    instance.recipientIncomplete = fields.needsName and (not identity or identity.realmWithheld
+      or identity.surnameWithheld or fields.needsClass and not identity.class) or nil
+  end
   for _, field in ipairs(fields) do
     local label = Display.GroupRosterUnitName(unit, field.element, field.token, identity, field.format, field.prefix)
     if labels[field.index] ~= label then
       changed = true
       labels[field.index] = label
-      for _, native in ipairs(instance.buttons) do WriteRecipientLabel(native, field.index, label) end
+      for _, native in ipairs(instance.buttons) do
+        if fields.bar then
+          -- A forbidden text must not interrupt the remaining members. Keep
+          -- the failed field dirty for the existing restriction-end pass.
+          if not pcall(WriteRecipientLabel, native, field.index, label) then
+            labels[field.index] = nil
+            Display.MuteMemberBar(native.region, instance)
+            break
+          end
+        else
+          WriteRecipientLabel(native, field.index, label)
+        end
+      end
     end
   end
   if identity then identity.name, identity.surname, identity.class, identity.realm = nil, nil, nil, nil end
@@ -487,7 +599,13 @@ function Display.RefreshDebuffRecipientEvent(event, unit)
     local display = region.blizzardAuraDisplay
     if display.active and not display.groupResultOwned and region:IsShown() then
       for _, instance in ipairs(display.instances) do
-        if instance.boundUnit and (not targeted or instance.boundUnit == unit) then
+        -- A combat transition alone does not change public member names.
+        -- Retry only withheld or refused bar labels. Actual roster/name events
+        -- still invalidate successful labels even if the token stayed put.
+        if instance.boundUnit and (not targeted or instance.boundUnit == unit)
+          and not instance.recipientRetry
+          and (not display.recipientTextFields.bar or instance.recipientIncomplete
+            or (event ~= "PLAYER_REGEN_ENABLED" and event ~= "ADDON_RESTRICTION_STATE_CHANGED")) then
           Display.RefreshDebuffRecipient(instance, display.recipientTextFields, true)
         end
       end
@@ -518,6 +636,10 @@ function Display.TextKind(value, data)
 end
 
 function Display.ValidateAppearance(data)
+  if data.regionType == "aurabar" and Display.HasMemberBarLabel(data) then
+    local reason = MemberBarProblem(data, Display.GetSavedTrigger(data))
+    if reason then return reason end
+  end
   local used = {}
   local function CheckText(value, visible)
     if visible == false then return end
@@ -696,6 +818,55 @@ local function TextLayout(text, mode, width, wrap)
 end
 Display.TextLayout = TextLayout
 
+-- As in AuraBar.AnchorSubRegion and SubText, point names refer to the
+-- track or icon. A bar's automatic text point follows that same edge.
+-- The hidden-icon case uses the full-width track instead of a stale icon.
+function Display.SetBarPoint(widget, native, data, selfPoint, point, x, y)
+  local target = native.bar
+  if type(point) ~= "string" then point = "CENTER" end
+  if point:sub(1, 5) == "ICON_" then
+    if data.icon then target = native.icon end
+    point = point:sub(6)
+  elseif point:sub(1, 6) == "INNER_" then
+    point = point:sub(7)
+    if point:find("LEFT", 1, true) then x = x + 2
+    elseif point:find("RIGHT", 1, true) then x = x - 2 end
+    if point:find("TOP", 1, true) then y = y - 2
+    elseif point:find("BOTTOM", 1, true) then y = y + 2 end
+  elseif point:sub(1, 6) == "OUTER_" then
+    -- Conversion and mixed edits can retain an Icon's outer edge.
+    point, target = point:sub(7), native.outer
+    if not selfPoint or selfPoint == "AUTO" then selfPoint = Private.inverse_point_types[point] end
+  end
+  -- Imported points can refer to an unsupported Spark or sub-region.
+  local points = Private.point_types or Private.inverse_point_types
+  if not points[point] then point = "CENTER" end
+  if not selfPoint or selfPoint == "AUTO" then selfPoint = point end
+  if not points[selfPoint] then selfPoint = "CENTER" end
+  widget:SetPoint(selfPoint, target, point, x, y)
+end
+
+-- Converted displays can keep bar-only points, including ICON_LEFT and
+-- SPARK. Match the centre fallback used for unknown points in SecretAuraChain.
+function Display.SafeElementPoints(selfPoint, point)
+  local points = Private.point_types or Private.inverse_point_types
+  return points[selfPoint] and selfPoint or "CENTER", points[point] and point or "CENTER"
+end
+
+local function SetArtworkPoint(widget, native, data, element, default)
+  local point, selfPoint = element.anchor_point or default, element.self_point or default
+  local x, y = element.xOffset or 0, element.yOffset or 0
+  if data.regionType == "aurabar" then
+    return Display.SetBarPoint(widget, native, data, selfPoint, point, x, y)
+  end
+  local target = Display.Box(native)
+  local area = type(point) == "string" and point:sub(1, 6)
+  if area == "INNER_" then target = native.inner; point = point:sub(7)
+  elseif area == "OUTER_" then target = native.outer; point = point:sub(7) end
+  selfPoint, point = Display.SafeElementPoints(selfPoint, point)
+  widget:SetPoint(selfPoint, target, point, x, y)
+end
+
 local function Area(native, data, name)
   if data.regionType == "aurabar" and name == "bar" then return native.bar, native.barWidth, native.barHeight end
   if data.regionType == "aurabar" and data.icon and name == "icon" then return native.icon, native.iconSize, native.iconSize end
@@ -824,6 +995,115 @@ local function SetElementTexture(texture, asset, mirror)
   end
 end
 
+-- The actual CustomAuraButton has intrinsic enter/leave scripts. Only
+-- enable motion where that button is also the visible aura's rectangle.
+-- No hover scripts, aura identifiers or focus queries enter the addon.
+function Display.AuraTooltipSupported(data)
+  local trigger = Display.GetSavedTrigger(data)
+  if not trigger or trigger.secretGained or Display.ShowOn(trigger) == "showOnMissing" then return false end
+  local total = Display.TotalFilter(trigger)
+  if total == "=" or total == ">=" or Display.StackFilter(trigger) or Display.RemainingWindow(trigger) then return false end
+  -- Opacity is painted on the artwork, not the native button. Never
+  -- attach an invisible hover area for zero-alpha display conditions.
+  if data.alpha == 0 then return false end
+  if data.conditions then
+    for _, rule in ipairs(data.conditions) do
+      if rule.changes then
+        for _, change in ipairs(rule.changes) do
+          if change.property == "alpha" and change.value == 0 then return false end
+        end
+      end
+    end
+  end
+  local mode = Display.GroupMatchMode(data, trigger)
+  if mode then
+    -- A summary has no single owner. Inverse and count-filtered hosts can
+    -- still have assignments when they are being used for measurement only.
+    if mode == "aggregate" or Display.GroupPositiveDisposition(trigger, 40, false) ~= true then return false end
+    if mode == "perUnit" and (trigger.perUnitMode == "unaffected" or trigger.useMatchPerUnit_count
+      or trigger.combineMode == "showLowestSpellId" or trigger.combineMode == "showHighestSpellId") then return false end
+  end
+  local group = Display.FlowGroup(data)
+  if group and Display.FlowGrid(group) and Display.FlowGroupOwned(group)
+    and ((tonumber(data.xOffset) or 0) ~= 0 or (tonumber(data.yOffset) or 0) ~= 0) then return false end
+  -- A shared row may resume with individual lists after an editor change.
+  -- Offer motion only if its ordinary layout can keep the button aligned too.
+  if group and Display.FlowGroupOwned(group) and Display.IsSingleUnit(trigger)
+    and Display.FlowIndependent(data) and not Display.CanAlignRowTooltip(group, data, trigger) then return false end
+  -- The target grid moves the art only. Even after an edit falls
+  -- back to ordinary readers, keep the same rule as at login. Test
+  -- the layout directly, without rebuilding a plan for every button.
+  if not group and data.parent and trigger.unit == "target" and trigger.debuffType == "HARMFUL"
+    and data.regionType == "icon" and data.triggers[2] then
+    local follow = data.triggers[2].trigger
+    local parent = WeakAuras.GetData(data.parent)
+    if follow and follow.event == "Unit Characteristics" and follow.unit == "target"
+      and parent and parent.parent and parent.regionType == "dynamicgroup"
+      and parent.grow == "GRID" and parent.gridType == "LU" then return false end
+  end
+  return true
+end
+
+local function SetAuraMotion(button, enabled)
+  -- BuildNativeButton starts with mouse input disabled. Leave clicks off
+  -- even when the mouse is over a cancellable buff.
+  if enabled then button:SetMouseClickEnabled(false) end
+  button:SetMouseMotionEnabled(enabled)
+end
+
+local function UpdateAuraMotion(native, enabled)
+  if (native.tooltipMotion == true) == enabled then return true end
+  -- The game can refuse a late change. Do not lose the display or
+  -- record a successful change if the native button is locked.
+  if pcall(SetAuraMotion, native.button, enabled) then
+    native.tooltipMotion = enabled or nil
+    return true
+  end
+  -- Use the existing restriction-end repair, never a timer or flag poll.
+  local instance = native.instance
+  if instance then
+    instance.tooltipDirty = true
+    Display.SetStatusAlphaPending(instance, true)
+  end
+end
+
+-- Alpha-only editor parking and unit masking must also release motion.
+function Display.MuteAuraTooltips(instance)
+  local muted = (instance.statusHidden or instance.previewMuted or instance.retainedMuted) and true or nil
+  if instance.tooltipMuted == muted and not instance.tooltipDirty then return end
+  instance.tooltipMuted, instance.tooltipDirty = muted, nil
+  for _, native in ipairs(instance.buttons) do
+    if native.tooltipWanted or native.tooltipMotion then
+      UpdateAuraMotion(native, native.tooltipWanted == true and not muted)
+    end
+  end
+end
+
+function Display.StyleAuraTooltip(native, data)
+  if native.preview then return end
+  local settings = data.blizzardAuraDisplay
+  local allowed = settings and settings.tooltip == true and Display.AuraTooltipSupported(data)
+  if allowed and native.box then
+    -- Only a successfully aligned box or an unshifted Modern Grid.
+    -- A saved tick alone must never enable a translated button.
+    local group = Display.FlowGroup(data)
+    local placed = native.carrierPlaced
+    allowed = group and (Display.FlowGrid(group) or (placed and placed.complete and placed.pin == native.button
+      and placed.box == native.box and native.instance and native.instance.independent))
+  end
+  local instance = native.instance
+  allowed = allowed and true or nil
+  if instance and native.tooltipWanted ~= allowed then
+    local count = (instance.tooltipCount or 0) + (allowed and 1 or -1)
+    instance.tooltipCount = count > 0 and count or nil
+  end
+  native.tooltipWanted = allowed
+  if instance and allowed then
+    instance.tooltipMuted = (instance.statusHidden or instance.previewMuted or instance.retainedMuted) and true or nil
+  end
+  UpdateAuraMotion(native, not not (allowed and not (instance and instance.tooltipMuted)))
+end
+
 function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlow)
   -- Stop the private writer before clearing or changing its target elements.
   -- Refusal leaves the current construction intact for the normal apply retry.
@@ -884,6 +1164,7 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
   -- leaves it unbound, would otherwise show a stale countdown.
   for _, entry in pairs(native.sharedElements or {}) do
     if entry.text then entry.text:SetText("") end
+    if entry.barCountdownNumbers then entry.barCountdownNumbers = nil end
   end
   if native.mainText then native.mainText:SetText("") end
   button:ClearDurationBar()
@@ -937,13 +1218,18 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
   native.icon:SetDesaturated(data.desaturate == true)
   Display.StyleIconTexCoords(native, data)
   native.icon:SetVertexColor(unpack(data.regionType == "aurabar" and data.icon_color or data.color or {1, 1, 1, 1}))
-  if data.regionType == "icon" or (data.regionType == "aurabar" and data.icon) then
+  -- The timed picture owns the only live icon binding for a paired filter.
+  -- Reuse the same trigger and cutoff when the remaining widgets are styled.
+  local trigger = not native.preview and data.regionType == "icon" and Display.StyleRemainingList and Display.GetTrigger(data) or false
+  local pairedTime = trigger and trigger.secretUseStacks and Display.BothFilters(trigger)
+  if not pairedTime and (data.regionType == "icon" or (data.regionType == "aurabar" and data.icon)) then
     if data.iconSource == 0 and data.displayIcon and data.displayIcon ~= "" then native.icon:SetTexture(data.displayIcon) else button:SetIcon(native.icon) end
     -- Keep icon rasterization consistent with ordinary icons; bar icons keep their existing policy.
     Display.SnapTexture(native.icon, data.regionType ~= "icon" and Display.FlowGroup(data) ~= nil)
     native.icon:Show()
   end
-  if data.regionType == "icon" and data.cooldown ~= false then
+  -- A paired live picture owns its timer. Its swipe and text bindings would be cleared again below.
+  if not pairedTime and data.regionType == "icon" and data.cooldown ~= false then
     native.cooldown:SetFrameLevel(base:GetFrameLevel() + 1)
     native.cooldown:SetDrawSwipe(data.cooldownSwipe ~= false)
     native.cooldown:SetDrawEdge(data.cooldownEdge == true)
@@ -1027,12 +1313,12 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
         native.cooldown:SetFrameLevel(base:GetFrameLevel() + 1)
       elseif element.type == "subforeground" and native.bar then
         native.bar:SetFrameLevel(frame:GetFrameLevel())
-      elseif element.type == "subtext" and element.text_visible ~= false then
+      elseif element.type == "subtext" and not pairedTime and element.text_visible ~= false then
         local kind = Display.TextKind(element.text_text, data)
         local field = matchTextBindings[kind] and "matchedText" or "text"
         local text = entry[field] or frame:CreateFontString(nil, "OVERLAY")
         entry[field] = text
-        StyleText(text, native, TextSettings(element), "text", 18, "CENTER", 0, 0)
+        StyleText(text, native, TextSettings(element), "text", 18, "CENTER", 0, 0, data)
         text:SetAlpha(element.text_alpha or 1)
         TextLayout(text, element.text_automaticWidth, element.text_fixedWidth, element.text_wordWrap)
         if field == "matchedText" then
@@ -1050,7 +1336,7 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
           elseif (kind == "unitName" or kind == "unit") and not native.preview and native.instance and native.region
             and native.region.blizzardAuraDisplay and native.region.blizzardAuraDisplay.recipientTextFields then
             entry.recipientText = text
-            entry.recipientValue = RecipientLabel(native.instance, native.instance.boundUnit,
+            entry.recipientValue = RecipientLabel(native.instance, native.instance.boundUnit or native.instance.initialRecipient,
               native.region.blizzardAuraDisplay.recipientTextFields, index)
             text:SetText(entry.recipientValue)
           else
@@ -1086,11 +1372,8 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
         local anchor = entry.dispelAnchor
         anchor:ClearAllPoints(); anchor:Show()
         if element.anchor_mode == "point" then
-          local point, target = element.anchor_point or "CENTER", box
-          if point:sub(1, 6) == "INNER_" then target = native.inner; point = point:sub(7)
-          elseif point:sub(1, 6) == "OUTER_" then target = native.outer; point = point:sub(7) end
           anchor:SetSize(element.width or 32, element.height or 32)
-          anchor:SetPoint(element.self_point or "CENTER", target, point, element.xOffset or 0, element.yOffset or 0)
+          SetArtworkPoint(anchor, native, data, element, "CENTER")
         else
           local target = Area(native, data, element.anchor_area)
           anchor:SetPoint("TOPLEFT", target, "TOPLEFT", -(element.xOffset or 0) / 2, (element.yOffset or 0) / 2)
@@ -1110,12 +1393,8 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
             texture:SetPoint("TOPLEFT", target, "TOPLEFT", -(element.xOffset or 0) / 2, (element.yOffset or 0) / 2)
             texture:SetPoint("BOTTOMRIGHT", target, "BOTTOMRIGHT", (element.xOffset or 0) / 2, -(element.yOffset or 0) / 2)
           else
-            local point = element.anchor_point or "TOPLEFT"
-            local target = box
-            if point:sub(1, 6) == "INNER_" then target = native.inner; point = point:sub(7)
-            elseif point:sub(1, 6) == "OUTER_" then target = native.outer; point = point:sub(7) end
             texture:SetSize(element.width or 16, element.height or 16)
-            texture:SetPoint(element.self_point or "TOPLEFT", target, point, element.xOffset or 0, element.yOffset or 0)
+            SetArtworkPoint(texture, native, data, element, "TOPLEFT")
           end
           button:AddDispelTypeTexture(texture, {showWhenHelpful = true, showWhenHarmful = true,
             style = Enum.CustomAuraButtonDispelTypeTextureStyle.Icon})
@@ -1125,12 +1404,8 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
         local texture = entry.texture
         texture:ClearAllPoints()
         if element.anchor_mode == "point" then
-          local point = element.anchor_point or "CENTER"
-          local target = box
-          if point:sub(1, 6) == "INNER_" then target = native.inner; point = point:sub(7)
-          elseif point:sub(1, 6) == "OUTER_" then target = native.outer; point = point:sub(7) end
           texture:SetSize(element.width or 32, element.height or 32)
-          texture:SetPoint(element.self_point or "CENTER", target, point, element.xOffset or 0, element.yOffset or 0)
+          SetArtworkPoint(texture, native, data, element, "CENTER")
         else
           local target = Area(native, data, element.anchor_area)
           texture:SetPoint("TOPLEFT", target, "TOPLEFT", -(element.xOffset or 0) / 2, (element.yOffset or 0) / 2)
@@ -1156,7 +1431,7 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
   -- Preview frames evaluate public samples; live frames register native rules.
   Display.StyleNativeConditionIndicators(native, data)
   -- Remaining Time keeps only the countdown and glows on live list buttons.
-  if Display.StyleRemainingList then Display.StyleRemainingList(native, data) end
+  if Display.StyleRemainingList then Display.StyleRemainingList(native, data, trigger, pairedTime) end
   -- Masque, once the icon's final visibility is known.
   Display.StyleMasque(native, data)
   -- Total Duration gate (SecretAuraSingle.lua).

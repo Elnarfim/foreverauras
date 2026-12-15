@@ -85,7 +85,9 @@ local delayTimerEvents = {}
 local loaded_auras = {}; -- id to bool map
 -- Which event and unit event lists each loaded aura was put into, so
 -- UnloadDisplays can leave exactly those (see GenericTrigger.UnloadDisplays).
-local loadedEventsByAura = {}
+-- Keep these reverse indices separate so that each display allocates
+-- only the sets it actually needs. Both are discarded on unload.
+local loadedEventsByAura, loadedUnitsByAura = {}, {}
 
 -- Local functions
 local LoadEvent, HandleEvent, HandleUnitEvent, TestForTriState, TestForToggle, TestForLongString, TestForMultiSelect
@@ -1510,6 +1512,7 @@ function GenericTrigger.UnloadAll()
   wipe(loaded_events);
   wipe(loaded_unit_events);
   wipe(loadedEventsByAura);
+  wipe(loadedUnitsByAura);
   Private.CancelAllDelayedTriggers();
   Private.UnregisterAllEveryFrameUpdate();
 end
@@ -1521,16 +1524,20 @@ function GenericTrigger.UnloadDisplays(toUnload)
     -- Only the lists this aura was loaded into are touched (recorded by
     -- LoadEvent); walking every event and unit event list for each of the
     -- dozens of auras a combat change unloads was most of the unload cost.
-    local record = loadedEventsByAura[id]
-    if record then
-      for eventname in pairs(record.events) do
+    local plain = loadedEventsByAura[id]
+    if plain then
+      for eventname in pairs(plain) do
         local events = loaded_events[eventname]
         if events then
           events[id] = nil
           if not next(events) then loaded_events[eventname] = nil end
         end
       end
-      for unit, unitEvents in pairs(record.unitEvents) do
+      loadedEventsByAura[id] = nil
+    end
+    local units = loadedUnitsByAura[id]
+    if units then
+      for unit, unitEvents in pairs(units) do
         local events = loaded_unit_events[unit]
         if events then
           for eventname in pairs(unitEvents) do
@@ -1543,7 +1550,7 @@ function GenericTrigger.UnloadDisplays(toUnload)
           if not next(events) then loaded_unit_events[unit] = nil end
         end
       end
-      loadedEventsByAura[id] = nil
+      loadedUnitsByAura[id] = nil
     end
 
     Private.CancelDelayedTrigger(id);
@@ -1592,6 +1599,8 @@ function GenericTrigger.Rename(oldid, newid)
   watched_trigger_events[oldid] = nil
   loadedEventsByAura[newid] = loadedEventsByAura[oldid]
   loadedEventsByAura[oldid] = nil
+  loadedUnitsByAura[newid] = loadedUnitsByAura[oldid]
+  loadedUnitsByAura[oldid] = nil
 
   Private.EveryFrameUpdateRename(oldid, newid)
 end
@@ -1662,23 +1671,48 @@ local function MultiUnitLoop(Func, unit, includePets, ...)
   end
 end
 
--- Notes an event list an aura was loaded into (see loadedEventsByAura).
-local function NoteLoadedEvent(id, event)
-  local record = loadedEventsByAura[id]
-  if not record then record = {events = {}, unitEvents = {}}; loadedEventsByAura[id] = record end
-  record.events[event] = true
+-- One trigger often listens to many unit events (Cast alone has 14).
+-- Only share when there is just one trigger for this category of events.
+-- If the loaded definition changes before unload, detach the affected
+-- event before adding or replacing a listener. No persistent listener cache.
+local sharedListeners = {}
+local function AddEventListener(list, id, triggernum, data, single)
+  local current = list[id]
+  if not current then
+    if single then
+      list[id] = single
+    else
+      current = {}
+      current[triggernum] = data
+      list[id] = current
+    end
+  elseif current[triggernum] ~= data then
+    if getmetatable(current) == sharedListeners then
+      local first, previous = next(current)
+      current = {}
+      current[first] = previous
+      list[id] = current
+    end
+    current[triggernum] = data
+  end
 end
 
--- MultiUnitLoop callback for LoadEvent: registers one trigger for one unit event.
-local function LoadUnitEvent(u, event, id, triggernum, data)
-  loaded_unit_events[u] = loaded_unit_events[u] or {};
-  loaded_unit_events[u][event] = loaded_unit_events[u][event] or {};
-  loaded_unit_events[u][event][id] = loaded_unit_events[u][event][id] or {}
-  loaded_unit_events[u][event][id][triggernum] = data;
-  local record = loadedEventsByAura[id]
-  if not record then record = {events = {}, unitEvents = {}}; loadedEventsByAura[id] = record end
-  record.unitEvents[u] = record.unitEvents[u] or {}
-  record.unitEvents[u][event] = true
+local function SoleUnitTrigger(triggers)
+  local only
+  for _, data in pairs(triggers) do
+    if data.unit_events and next(data.unit_events) then
+      if only then return nil end
+      only = data
+    end
+  end
+  return only
+end
+
+-- Notes an event list an aura was loaded into (see loadedEventsByAura).
+local function NoteLoadedEvent(id, event)
+  local plain = loadedEventsByAura[id]
+  if not plain then plain = {}; loadedEventsByAura[id] = plain end
+  plain[event] = true
 end
 
 local eventsToRegister = {};
@@ -1692,20 +1726,33 @@ local function NoteUnitEventToRegister(u, event)
   end
 end
 
-function LoadEvent(id, triggernum, data)
+-- MultiUnitLoop callback for LoadEvent: registers one trigger for one unit event.
+local function LoadUnitEvent(u, event, id, triggernum, data, single, register)
+  if register then NoteUnitEventToRegister(u, event) end
+  local unitList = loaded_unit_events[u]
+  if not unitList then unitList = {}; loaded_unit_events[u] = unitList end
+  local listeners = unitList[event]
+  if not listeners then listeners = {}; unitList[event] = listeners end
+  AddEventListener(listeners, id, triggernum, data, single)
+  local units = loadedUnitsByAura[id]
+  if not units then units = {}; loadedUnitsByAura[id] = units end
+  local set = units[u]
+  if not set then set = {}; units[u] = set end
+  set[event] = true
+end
+
+function LoadEvent(id, triggernum, data, single, onlyUnit, register)
   if data.events then
     for index, event in pairs(data.events) do
       loaded_events[event] = loaded_events[event] or {};
-      loaded_events[event][id] = loaded_events[event][id] or {};
-      loaded_events[event][id][triggernum] = data;
+      AddEventListener(loaded_events[event], id, triggernum, data, single)
       NoteLoadedEvent(id, event)
     end
   end
   if (data.internal_events) then
     for index, event in pairs(data.internal_events) do
       loaded_events[event] = loaded_events[event] or {};
-      loaded_events[event][id] = loaded_events[event][id] or {};
-      loaded_events[event][id][triggernum] = data;
+      AddEventListener(loaded_events[event], id, triggernum, data, single)
       NoteLoadedEvent(id, event)
     end
   end
@@ -1714,19 +1761,21 @@ function LoadEvent(id, triggernum, data)
     local internal_events = data.loadInternalEventFunc(data.trigger)
     for index, event in pairs(internal_events) do
       loaded_events[event] = loaded_events[event] or {};
-      loaded_events[event][id] = loaded_events[event][id] or {};
-      loaded_events[event][id][triggernum] = data;
+      AddEventListener(loaded_events[event], id, triggernum, data, single)
       NoteLoadedEvent(id, event)
     end
   end
   if data.unit_events then
     local includePets = data.includePets
     for unit, events in pairs(data.unit_events) do
-      unit = string.lower(unit)
       for index, event in pairs(events) do
+        if onlyUnit and not single then
+          single = setmetatable({}, sharedListeners)
+          single[triggernum] = data
+        end
         -- One shared function with arguments instead of a closure per unit event:
         -- loading many auras at once (a combat change) made hundreds of them.
-        MultiUnitLoop(LoadUnitEvent, unit, includePets, event, id, triggernum, data)
+        MultiUnitLoop(LoadUnitEvent, unit, includePets, event, id, triggernum, data, single, register)
       end
     end
   end
@@ -1766,6 +1815,21 @@ function GenericTrigger.LoadDisplays(toLoad, loadEvent, ...)
     local register_for_frame_updates = false;
     if(events[id]) then
       loaded_auras[id] = true;
+      local single, onlyUnit
+      if not loadedEventsByAura[id] and not loadedUnitsByAura[id] then
+        local first = next(events[id])
+        if first and not next(events[id], first) then
+          local data = events[id][first]
+          if (data.events and next(data.events)) or (data.internal_events and next(data.internal_events)) then
+            single = setmetatable({}, sharedListeners)
+            single[first] = data
+          else
+            onlyUnit = data
+          end
+        else
+          onlyUnit = SoleUnitTrigger(events[id])
+        end
+      end
       for triggernum, data in pairs(events[id]) do
         if data.events then
           for index, event in pairs(data.events) do
@@ -1776,7 +1840,10 @@ function GenericTrigger.LoadDisplays(toLoad, loadEvent, ...)
             end
           end
         end
-        if data.unit_events then
+        -- Register static unit events during the same walk that installs
+        -- their listeners. Keep the original order around callbacks.
+        local register = not data.counter and not data.loadInternalEventFunc
+        if not register and data.unit_events then
           local includePets = data.includePets
           for unit, events in pairs(data.unit_events) do
             for index, event in pairs(events) do
@@ -1789,7 +1856,7 @@ function GenericTrigger.LoadDisplays(toLoad, loadEvent, ...)
           data.counter:Reset()
         end
 
-        LoadEvent(id, triggernum, data);
+        LoadEvent(id, triggernum, data, single, onlyUnit == data, register);
       end
     end
 
@@ -2380,7 +2447,7 @@ do
     timing.Finish(kind, started, accounted)
   end
 
-  local ReadNamedSpellCooldown
+  local ReadWatchedCooldown
 
   local function CheckGCD(deferEvent)
     if C_Secrets.ShouldSpellCooldownBeSecret(GCD_REFERENCE_SPELL) then
@@ -2738,7 +2805,7 @@ do
       local charges, maxCharges, startTime, duration, unifiedCooldownBecauseRune,
             startTimeCooldown, durationCooldown, cooldownBecauseRune, startTimeCharges, durationCharges,
             spellCount, unifiedModRate, modRate, modRateCharges, paused
-            = WeakAuras.GetSpellCooldownUnified(effectiveSpellId, GetRuneDuration());
+            = ReadWatchedCooldown(effectiveSpellId, GetRuneDuration(), spellDetail);
 
       spellDetail.charges = charges
       spellDetail.chargesMax = maxCharges
@@ -2988,27 +3055,32 @@ do
         -- (an instant such as Thunder Clap stayed drawn as ready until combat
         -- ended). Quiet checks (usability batches, the poller) stay quiet.
         local announceChange = stateChanged or (ready ~= true and not self.quietSecretCheck)
-        if (announceChange or detail.cooldownDataMissing) and not WeakAuras.IsPaused() then
+        -- Track the same public enabled flag across restriction changes.
+        -- The global cooldown guard can change ready without changing it.
+        local disabled = cooldown.paused or nil
+        local disabledChanged = detail.nativeDisabled ~= disabled
+        if (announceChange or detail.cooldownDataMissing or disabledChanged) and not WeakAuras.IsPaused() then
+          if disabledChanged then detail.nativeDisabled = disabled end
           if detail.cooldownDataMissing then detail.cooldownDataMissing = nil end
           if announceChange then
             self:SendEventsForSpell(effectiveSpellId, "SPELL_COOLDOWN_CHANGED", effectiveSpellId)
           else
-            -- The same ready/count state can now supply a duration object again.
+            -- A display binding recovered or the enabled flag alone changed.
             self:SendEventsForSpell(effectiveSpellId, "FA_SPELL_COOLDOWN_DATA_UPDATE", effectiveSpellId)
           end
         end
         return
       end
       secretPolled[effectiveSpellId] = nil
-      local readCooldown = namedEvent and ReadNamedSpellCooldown or WeakAuras.GetSpellCooldownUnified
+      local spellDetail = self.data[effectiveSpellId]
+      local wasDisabled = spellDetail.nativeDisabled
       local charges, maxCharges, startTime, duration, unifiedCooldownBecauseRune,
         startTimeCooldown, durationCooldown, cooldownBecauseRune, startTimeCharges, durationCharges,
         spellCount, unifiedModRate, modRate, modRateCharges, paused
-        = readCooldown(effectiveSpellId, runeDuration);
+        = ReadWatchedCooldown(effectiveSpellId, runeDuration, spellDetail, namedEvent);
 
       local time = GetTime();
 
-      local spellDetail = self.data[effectiveSpellId]
       spellDetail.ready = nil
       spellDetail.numericCooldownsCleared = nil
       if not hasanysecretvalues(startTime, duration) and (duration == 0 or startTime == 0) then
@@ -3066,8 +3138,9 @@ do
         if recovered then spellDetail.cooldownDataMissing = nil end
         if changed or chargesChanged then
           self:SendEventsForSpell(effectiveSpellId, "SPELL_COOLDOWN_CHANGED", effectiveSpellId)
-        elseif recovered then
-          -- The first public observation may also restore the ordinary display.
+        elseif recovered or wasDisabled ~= spellDetail.nativeDisabled then
+          -- A zero-length disabled cooldown has the same timer as a ready
+          -- spell, but its On Cooldown condition uses the native enabled flag.
           self:SendEventsForSpell(effectiveSpellId, "FA_SPELL_COOLDOWN_DATA_UPDATE", effectiveSpellId)
         end
 
@@ -3836,7 +3909,7 @@ do
 
   ---@param id string
   ---@param runeDuration? number
-  local function ReadSpellCooldownUnified(id, runeDuration, eventInfo)
+  local function ReadSpellCooldownUnified(id, runeDuration, eventInfo, watch)
     local startTimeCooldown, durationCooldown, enabled, modRate
     if GetSpellCooldown then
       startTimeCooldown, durationCooldown, enabled, modRate = GetSpellCooldown(id)
@@ -3907,6 +3980,13 @@ do
         startTimeCooldown = startTimeCooldown - 2^32 / 1000
       end
 
+      -- Normalization below deliberately treats short pauses as zero.
+      -- The display also uses isEnabled. Remember that separate state only
+      -- on watched reads. Missing info does not establish a transition.
+      if watch and enabled ~= nil and (not enabled or watch.nativeDisabled) then
+        watch.nativeDisabled = not enabled or nil
+      end
+
       -- Paused cooldowns are:
       -- Spells like Presence of Mind/Nature's Swiftness that start their cooldown after the effect is consumed
       -- But also oddly some Evoker spells
@@ -3964,12 +4044,13 @@ do
   end
 
   local publicCooldownReader = WeakAuras.GetSpellCooldownUnified
-  function ReadNamedSpellCooldown(id, runeDuration)
+  function ReadWatchedCooldown(id, runeDuration, watch, namedEvent)
     -- Custom hooks and the legacy tuple API keep their public entry point.
     if WeakAuras.GetSpellCooldownUnified ~= publicCooldownReader or GetSpellCooldown then
       return WeakAuras.GetSpellCooldownUnified(id, runeDuration)
     end
-    return ReadSpellCooldownUnified(id, runeDuration, Private.NamedEventCooldownInfo(id))
+    local info = namedEvent and Private.NamedEventCooldownInfo(id)
+    return ReadSpellCooldownUnified(id, runeDuration, info, watch)
   end
 
   ---@type fun(id): boolean|nil
@@ -6430,6 +6511,7 @@ Private.memoryRootAccessors["GenericTrigger: loaded_unit_events"] = function() r
 Private.memoryRootAccessors["GenericTrigger: delayTimerEvents"] = function() return delayTimerEvents end
 Private.memoryRootAccessors["GenericTrigger: loaded_auras"] = function() return loaded_auras end
 Private.memoryRootAccessors["GenericTrigger: loadedEventsByAura"] = function() return loadedEventsByAura end
+Private.memoryRootAccessors["GenericTrigger: loadedUnitsByAura"] = function() return loadedUnitsByAura end
 Private.memoryRootAccessors["GenericTrigger: nameplateExists"] = function() return nameplateExists end
 Private.memoryRootAccessors["GenericTrigger: triggerContexts"] = function() return triggerContexts end
 Private.memoryRootAccessors["GenericTrigger: onceAFrameSeen"] = function() return onceAFrameSeen end
