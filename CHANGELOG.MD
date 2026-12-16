@@ -1,5 +1,81 @@
 # Changelog
 ## VERSIONS
+## 1.4.69
+Aura (Modern) (2):
+- Restore buff sharing for eligible rows with outdated group class settings
+- Fix delayed icons after a display change when text measurement fails
+
+Performance (3):
+- Avoid redundant raid frame aura refreshes when leaving combat
+- Reduce work when finding unit frames in large UIs
+- Reuse group member names and class colours when changing zones
+
+## 1.4.68
+Aura (Modern) (1):
+- Fix a freeze when logging in or entering an instance with a group spell tracker
+
+## 1.4.67
+Spell Cooldowns (3):
+- Enable cooldown pings by default on supported spell icons
+
+Aura (Modern) (2):
+- Fix missing debuff icons when nameplates are reused in combat
+- Stop tracking departed enemies while the editor is open
+
+Performance (3):
+- Create fewer frames when loading nameplate icons
+- Skip unnecessary layout updates when nameplates disappear
+- Reduce repeated target checks in Unit Characteristics triggers
+
+## 1.4.66
+Aura (Modern) (4):
+- Fix missing Total Duration = 0 bars at some UI scales
+- Update permanent aura lists after UI scale or resolution changes
+- Fix row clipping when alerts appear above a capped list
+- Improve setup warnings and recovery for permanent aura lists
+
+Performance (2):
+- Create fewer frames when loading named group bars
+- Skip redundant raid roster lookups on player health updates
+
+## 1.4.65
+Performance (2):
+- Share buff checks per player in compatible Smart Group rows while keeping spell priority
+- Skip duplicate buff checks for some Show Always reminders
+
+Aura (Modern) (1):
+- Hide icons when the game refuses a Total Duration or Remaining Time filter
+
+## 1.4.64
+Highlights
+- Player names in text can be shown as first name, surname or full name, with class colour
+- Glows, borders and "Any of" conditions on Aura (Modern) displays behave as configured
+- Less work when combat ends and when the options are closed
+
+Names (5):
+- Add Name Format (Default, First Name, Surname, Full Name) and class colour for player names in text
+- Apply it to cast source and target, Aura (Legacy) caster and unit, Health, Power, Unit Characteristics, Threat and player GUIDs
+- Fix an Aura (Legacy) caster name staying on the previous group member
+- Fix Smart Group name filters missing players whose surname is returned separately
+- Give a newly typed %unit the same class colour default as %1.unit
+
+Aura (Modern) (6):
+- Keep Unit Count and Match Count rules removable after another filter is enabled
+- Keep hover explanations when bars and icons are selected together
+- Fix a Remaining Time glow showing without its icon
+- Fix "Any of" becoming always true when only Aura Active is left
+- Fix a condition being unable to show a border that starts hidden
+- A glow condition on Remaining Time with an unsupported comparison no longer stays on permanently
+
+Performance (7):
+- Stop creating highlight frames for displays that have no conditions
+- Skip repeated permission checks while condition changes wait for combat to end
+- Reuse unavailable-member checks within one combat-exit pass
+- Keep shared grid readers when the options are closed before the list has finished loading
+- Let a shared grid lay out once and recheck before falling back to separate readers
+- Keep a shared target grid across leaving and re-entering an instance
+- Use the faster raid-frame lookup when restrictions lift as well as at the end of combat
+
 ## 1.4.63
 Aura (Modern)
 - Bars: list group members by name

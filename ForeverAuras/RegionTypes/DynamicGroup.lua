@@ -1458,6 +1458,8 @@ local function modify(parent, region, data)
 
       local childData = controlPoint.regionData.data
       local childRegion = controlPoint.regionData.region
+      -- Only a capped permanent list whose measured pitch needed rounding.
+      if childRegion.faFitPermanentWindow then childRegion:faFitPermanentWindow(self, y) end
       local strata = childData.frameStrata == 1 and region:GetFrameStrata() or Private.frame_strata_types[childData.frameStrata]
       if strata and childRegion:GetFrameStrata() ~= strata then
         childRegion:SetFrameStrata(strata);

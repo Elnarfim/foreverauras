@@ -2657,13 +2657,16 @@ Private.event_prototypes = {
       local ret = [=[
         unit = string.lower(unit)
         local smart = %s
-        local extraUnit = %q;
+        local extraUnit = %s
         local name, realm = WeakAuras.UnitNameWithRealm(unit)
+        local creatureType, creatureTypeIndex = UnitCreatureType(unit)
+        local creatureFamily, creatureFamilyIndex = UnitCreatureFamily(unit)
+        local unitGUID = UnitGUID(unit)
       ]=];
 
       ret = ret .. unitHelperFunctions.SpecificUnitCheck(trigger)
 
-      return ret:format(trigger.unit == "group" and "true" or "false", trigger.unitisunit or "");
+      return ret:format(trigger.unit == "group" and "true" or "false", trigger.unitisunit and string.format("%q", trigger.unitisunit) or "nil");
     end,
     statesParameter = "unit",
     args = {
@@ -2683,7 +2686,7 @@ Private.event_prototypes = {
         name = "unitisunit",
         display = L["Unit is Unit"],
         type = "unit",
-        init = "Private.ExecEnv.UnitIsUnit(unit, extraUnit)",
+        init = "extraUnit and Private.ExecEnv.UnitIsUnit(unit, extraUnit)",
         values = function(trigger)
           if Private.multiUnitUnits[trigger.unit] then
             return Private.actual_unit_types
@@ -2764,7 +2767,6 @@ Private.event_prototypes = {
         name = "creatureTypeIndex",
         display = L["Creature Type"],
         type = "multiselect",
-        init = "select(2, UnitCreatureType(unit))",
         values = "creature_type_types",
         store = true,
         sorted = true,
@@ -2775,7 +2777,6 @@ Private.event_prototypes = {
       {
         name = "creatureType",
         display = L["Creature Type Name"],
-        init = "UnitCreatureType(unit)",
         store = true,
         test = "true",
         hidden = true,
@@ -2785,7 +2786,6 @@ Private.event_prototypes = {
         name = "creatureFamilyIndex",
         display = L["Creature Family"],
         type = "multiselect",
-        init = "select(2, UnitCreatureFamily(unit))",
         values = "creature_family_types",
         store = true,
         sorted = true,
@@ -2796,7 +2796,6 @@ Private.event_prototypes = {
       {
         name = "creatureFamily",
         display = L["Creature Family Name"],
-        init = "UnitCreatureFamily(unit)",
         store = true,
         test = "true",
         hidden = true,
@@ -2919,7 +2918,7 @@ Private.event_prototypes = {
         type = "string",
         multiline = true,
         store = true,
-        init = "not issecretvalue(UnitGUID(unit)) and select(6, strsplit('-', UnitGUID(unit) or ''))",
+        init = "not issecretvalue(unitGUID) and select(6, strsplit('-', unitGUID or ''))",
         conditionType = "string",
         preamble = "local npcIdChecker = Private.ExecEnv.ParseStringCheck(%q)",
         test = "npcIdChecker:Check(npcId)",

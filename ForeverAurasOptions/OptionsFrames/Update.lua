@@ -260,6 +260,10 @@ local function Diff(ours, theirs)
   -- generates a diff which ForeverAuras.Update can use
   local debug = false
   if not ours or not theirs then return end
+  -- Keep the player's saved ping preference when updating an existing icon.
+  if ours.regionType == "icon" and theirs.regionType == "icon" and type(ours.allowCooldownPing) == "boolean" then
+    ignored.allowCooldownPing = true
+  end
   local diff = RecurseDiff(ours, theirs, ignored)
   if diff then
     if debug then

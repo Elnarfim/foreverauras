@@ -372,6 +372,123 @@ local cooldownAlphaCurve = C_CurveUtil.CreateCurve()
 cooldownAlphaCurve:AddPoint(0, 0)
 cooldownAlphaCurve:AddPoint(0.001, 1)
 
+-- An absent setting is the default for new icons and older packs.
+function Private.CooldownPingEnabled(data)
+  return data.allowCooldownPing == nil or data.allowCooldownPing == true
+end
+
+-- A custom cooldown list can show several spells at once. Only accept an
+-- explicit subscription, and check the whole ID again for the hovered clone.
+local function WatchesCooldown(events, spellId)
+  for event in events:gmatch("[^,%s]+") do
+    if event:match("^SPELL_COOLDOWN_CHANGED:%d[%d:]*$") then
+      if not spellId then return true end
+      for id in event:gmatch(":(%d+)") do
+        if tonumber(id) == spellId then return true end
+      end
+    end
+  end
+end
+
+-- The ping belongs to the tracked spell, even when another trigger supplies the artwork.
+function Private.CooldownPingTrigger(data, region)
+  if not PingableType_CooldownViewerItemMixin or not PingableType_CooldownViewerItemMixin.GetTargetInfo then return end
+  if not data.triggers then return end
+  local index, multiple
+  local source = data.progressSource and data.progressSource[1]
+  for i, entry in ipairs(data.triggers) do
+    local trigger = entry.trigger
+    if trigger then
+      if trigger.type == "secretAura" or trigger.type == "cdm" then return end
+      if trigger.type == "spell" and trigger.event == "Cooldown Progress (Spell)" then
+        if index then multiple = true end
+        if not index or source == i then index = i end
+      end
+    end
+  end
+  local customEvents
+  if not index then
+    local active = 1
+    if data.triggers[2] then active = data.triggers.activeTriggerMode end
+    local entry = type(active) == "number" and active > 0 and data.triggers[active]
+    local trigger = entry and entry.trigger
+    if not trigger or trigger.type ~= "custom" or trigger.custom_type ~= "stateupdate" or trigger.check ~= "event" then return end
+    -- Options ask about the display. In play, only its numbered spell clones
+    -- should catch the Ping key, never the base frame or an unrelated clone.
+    local id
+    if region then
+      id = region.cloneId
+      if issecretvalue(id) or type(id) ~= "number" or id <= 0 then return end
+    end
+    if type(trigger.events) ~= "string" or not WatchesCooldown(trigger.events, id) then return end
+    index, customEvents = active, trigger.events
+  end
+  if multiple and source ~= index then return end
+  if Private.BlizzardAuraDisplay.FlowGroup(data) then return end
+  return index, multiple, customEvents
+end
+
+local function GetPingSpellID(receiver)
+  local region = receiver.owner
+  if not receiver.triggerIndex or not region.toShow or WeakAuras.IsOptionsOpen() or WeakAuras.IsPaused() then return end
+  local stand = region.flowNormal and region.flowNormal.stand
+  if region.unitGone or (stand and stand.active) then return end
+  local visible = receiver:IsVisible()
+  if issecretvalue(visible) or not visible then return end
+  -- A gated icon can remain shown while the client hides its alpha.
+  local ok, alpha = pcall(receiver.GetEffectiveAlpha, receiver)
+  if not ok or issecretvalue(alpha) or type(alpha) ~= "number" or alpha <= 0 then return end
+  if receiver.multiple and not (region.progressSource and region.progressSource[1] == receiver.triggerIndex) then return end
+  local state = region.states and region.states[receiver.triggerIndex]
+  if not state or issecretvalue(state.show) or not state.show then return end
+  if receiver.customEvents then
+    local id = state.spellId
+    if state ~= region.state or issecretvalue(id) or type(id) ~= "number" or id <= 0 then return end
+    if issecretvalue(region.cloneId) or region.cloneId ~= id then return end
+    if issecretvalue(state.progressType) or state.progressType ~= "durationObject" then return end
+    if WatchesCooldown(receiver.customEvents, id) then return id end
+    return
+  end
+  local id = state.effectiveSpellId
+  if not issecretvalue(id) and type(id) == "number" and id > 0 then return id end
+end
+
+local function CanPingSpell(receiver)
+  return GetPingSpellID(receiver) ~= nil
+end
+
+local function NoPingItem()
+  return nil
+end
+
+local function ConfigureCooldownPing(region, data)
+  local receiver = region.cooldownPing
+  local index, multiple, customEvents
+  if Private.CooldownPingEnabled(data) then index, multiple, customEvents = Private.CooldownPingTrigger(data, region) end
+  if not index then
+    if receiver then
+      receiver.triggerIndex, receiver.multiple, receiver.customEvents = nil, nil, nil
+      receiver:Hide()
+    end
+    return
+  end
+
+  -- Only the game's Ping binding targets this frame. Ordinary clicks and hover pass through.
+  if not receiver then
+    receiver = CreateFrame("Frame", nil, region, "PingableCooldownViewerItemTemplate")
+    receiver:EnableMouse(false)
+    receiver:SetAllPoints(region)
+    receiver.owner = region
+    receiver.GetIsPingable = CanPingSpell
+    receiver.GetSpellID = GetPingSpellID
+    receiver.GetItemLocation = NoPingItem
+    receiver.GetSpellCategory = NoPingItem
+    region.cooldownPing = receiver
+  end
+  receiver.triggerIndex, receiver.multiple, receiver.customEvents = index, multiple, customEvents
+  receiver:Show()
+end
+
 local function modify(parent, region, data)
   -- Legacy members stacks and text2
   region.stacks = nil
@@ -468,6 +585,8 @@ local function modify(parent, region, data)
   region:UpdateSize()
 
   icon:SetDesaturation(data.desaturate and 1 or 0);
+
+  ConfigureCooldownPing(region, data)
 
   local tooltipType = Private.CanHaveTooltip(data);
   if(tooltipType and data.useTooltip) then

@@ -539,13 +539,27 @@ local function MissingLayout(width, height, margin)
   return {elementWidth = width + 1 + 2 * margin, elementHeight = height}
 end
 
--- A plain dynamic group positions the region itself. Its child's unwrapped,
--- right-growing aura list can use its spare vertical extent for the fallback.
+-- An unwrapped, right-growing list can use its spare vertical extent for
+-- the fallback. Layout calls this only after anchoring the list succeeded.
 function Display.TargetFallbackClipMargin(data, trigger, region, width, height)
-  if data.regionType ~= "icon" or not trigger or trigger.unit ~= "target" or trigger.debuffType ~= "HARMFUL"
-    or data.anchorFrameType ~= "SCREEN" or not data.parent or not Display.FoundFollow(data, trigger) then return end
-  local parent = WeakAuras.GetData(data.parent)
-  if not parent or parent.regionType ~= "dynamicgroup" or Display.FlowGroup(data) then return end
+  if data.regionType ~= "icon" or not trigger or data.anchorFrameType ~= "SCREEN" or not data.parent then return end
+  if trigger.unit == "player" then
+    -- A fixed Always cell advances from the row start by one icon plus
+    -- spacing. Its live list and missing picture use the same spell list.
+    if trigger.debuffType ~= "HELPFUL" or trigger.secretShowOn ~= "showAlways" or data.alwaysClone
+      or not Display.UsesSpellList(trigger) or not data.triggers or data.triggers[2]
+      or (data.conditions and next(data.conditions)) then return end
+    local flow = region.blizzardAuraDisplay and region.blizzardAuraDisplay.flow
+    local group = Display.FlowGroup(data)
+    if not flow or not group or flow.growth ~= Display.GROWTH.RIGHT or Display.ContentAnchor(region) ~= flow.start
+      or Display.FlowGroupOwned(group) or Display.FlowFrameMode(data) or Display.FlowGrid(group)
+      or Display.MergesAcross(group) then return end
+  elseif trigger.unit == "target" and trigger.debuffType == "HARMFUL" and Display.FoundFollow(data, trigger) then
+    local parent = WeakAuras.GetData(data.parent)
+    if not parent or parent.regionType ~= "dynamicgroup" or Display.FlowGroup(data) then return end
+  else
+    return
+  end
   -- The compact vertical clip uses the icon's configured height. A size
   -- action, animation or condition may resize the region independently.
   for _, action in pairs(data.actions or {}) do
@@ -1470,6 +1484,9 @@ local function EnsureMissing(single, region, data, trigger, instance)
     local clipMargin = mainList and mainList.fallbackClipMargin or (px and math.ceil(margin * px) / px or margin)
     local clipCorner, clipOffset = "BOTTOMLEFT", 0
     local flow = region.blizzardAuraDisplay.flow
+    -- The missing frame can fall back to the region on a refused anchor.
+    -- Only reuse the row list when both anchors still share the same origin.
+    if mainClip and trigger.unit == "player" and (not flow or anchor ~= flow.start) then mainClip = nil end
     if mainList and not perUnit and data.regionType == "icon" and flow
       and Display.ShowOn(trigger) == "showOnMissing" and anchor == flow.start
       and ((flow.growth == Display.GROWTH.RIGHT and trigger.unit == "player" and Display.UsesSpellList(trigger))
@@ -1881,12 +1898,12 @@ end
 -- same formatter gate as the icon's) is a block while fewer than X seconds
 -- are left and empty otherwise; the clip hung on that text holds the glow,
 -- centred on the icon's box. Exact for every rank, as the icon's window is.
-local function EnsureConditionGlow(single, instance, region, data, trigger, index, element, seconds)
+local function EnsureConditionGlow(single, instance, region, data, trigger, index, element, lower, upper)
   local key = "FAGlow" .. index
   local width, height = Display.Dimensions(data)
   local margin = Display.GlowMargin(width, height, element)
   local size, fill, gateMargin = Display.GateFill(width + 2 * margin, height + 2 * margin)
-  local formatter = Display.GateFormatter(0, seconds, fill)
+  local formatter = Display.GateFormatter(lower, upper, fill)
   if not formatter then return end
   local slot = EnsureSlot(single, instance, region, key, trigger, data, function(button, me)
     PlaceAsIcon(single, region, button)
@@ -1945,7 +1962,7 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
   local color = data.color or {1, 1, 1, 1}
   local left, right, top, bottom = Display.IconTexCoords(data)
   -- A glow turned on by a "Remaining Time < X" condition is drawn by a slot
-  -- of its own (EnsureConditionGlow), whose gate opens at X; any other
+  -- of its own (EnsureConditionGlow), inside the icon window. Any other
   -- condition that turns a glow on counts as on, as on the live button.
   local onAlways, onBelow = {}, {}
   for _, condition in ipairs(data.conditions or {}) do
@@ -1956,7 +1973,7 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
         local glowX = Display.RemainingBelowCheck(data, check)
         if glowX then
           onBelow[glowIndex] = math.max(onBelow[glowIndex] or 0, glowX)
-        else
+        elseif not (check and check.variable == "faAuraRemaining") then
           onAlways[glowIndex] = true
         end
       end
@@ -2133,7 +2150,12 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
   for index, element in ipairs(data.subRegions or {}) do
     if element.type == "subglow" and not Display.IsDetachedElement(data, element)
       and not (element.glow or onAlways[index]) and onBelow[index] then
-      EnsureConditionGlow(single, instance, region, data, trigger, index, element, onBelow[index])
+      -- This slot has its own clip. Intersect the two configured ranges.
+      -- GateFormatter includes the upper edge, but the condition is strict.
+      local last = math.min(upper or math.huge, onBelow[index] - REMAIN_EPS)
+      if lower <= last then
+        EnsureConditionGlow(single, instance, region, data, trigger, index, element, lower, last)
+      end
     end
   end
   instance.container:SetAuraSlotEnabled(SLOT_ICON, true)
@@ -3081,6 +3103,25 @@ Display.GateFormatter = GateFormatter
 -- its zero text one step on ANY zero timer. Subtract their shared baseline
 -- and one step. Empty and timed both advance zero. Permanent advances once.
 -- All measurements here use static markup on an unbound, private ruler.
+function Display.FitPermanentWindow(region, group, y)
+  local native = region.blizzardAuraDisplay
+  local spec = native and native.permanentBars
+  if not spec or not spec.pitch or group ~= native.memberBarFrame or not native.memberBarWindow
+    or issecretvalue(y) or type(y) ~= "number" then return end
+  -- The group already computed this public offset from ordinary child
+  -- heights. Only the rows remaining below those alerts use our pitch.
+  local offset = math.abs(y)
+  if offset == spec.offset then return true end
+  local slots = native.memberBarLimit - math.floor(offset / spec.step + 0.5)
+  if slots < 1 then return true end
+  local extent = offset + (slots - 1) * spec.pitch + spec.last
+  if pcall(native.memberBarWindow.SetHeight, native.memberBarWindow, extent) then
+    spec.offset = offset
+    return true
+  end
+  if spec.offset ~= nil then Display.RequestReapply(region, "permanent bar limit") end
+end
+
 function Display.PreparePermanentBars(region, data, native)
   native.permanentBars = nil
   if not native.memberBarDirection then return end
@@ -3090,7 +3131,9 @@ function Display.PreparePermanentBars(region, data, native)
   local width, height = Display.Dimensions(data)
   local step = height + native.memberBarSpacing
   local px = (Display.CarrierPixelScale and Display.CarrierPixelScale(region)) or 1
-  if step <= 0 or px <= 0 then error("Invalid permanent bar spacing") end
+  if not (step > 0 and step < math.huge and px > 0 and px < math.huge) then
+    return L["Permanent aura list needs a positive row height including spacing, and a valid UI scale."]
+  end
   -- Use a taller mark on a smaller holder so its height exceeds line height.
   local scale = math.max(2, math.ceil(32 / (step * px))) * px
   scale = math.floor(step * scale + 0.5) / step
@@ -3111,7 +3154,11 @@ function Display.PreparePermanentBars(region, data, native)
   text:SetWidth(0)
   text:SetWordWrap(false)
   text:SetPoint("TOPLEFT", probe.holder, "TOPLEFT")
-  ruler:SetAllPoints(text)
+  -- As with the tracker ruler, a blank row can measure one pixel even
+  -- when its anchors coincide. Remove known padding, not the frame minimum.
+  ruler:ClearAllPoints()
+  ruler:SetPoint("TOPLEFT", text, "TOPLEFT", 0, 8)
+  ruler:SetPoint("BOTTOMRIGHT", text, "BOTTOMRIGHT", 0, -8)
   local function value(x)
     if issecretvalue(x) or type(x) ~= "number" or not (x >= 0 and x < math.huge) then
       error("No public bar calibration")
@@ -3119,12 +3166,18 @@ function Display.PreparePermanentBars(region, data, native)
     return x
   end
   text:SetText("")
-  local blank = value(ruler:GetHeight())
-  local wide = math.ceil((width + 2 * margin + 4) * scale)
+  local function extent()
+    local padded = value(ruler:GetHeight())
+    if padded < 15.999 then error("No public bar calibration") end
+    return math.max(0, padded - 16)
+  end
+  local blank = extent()
+  local required = width + 2 * margin
+  local wide = math.ceil((required + 4) * scale)
   local function measure(n)
     local fill = ("|T%s:%d:%d|t"):format(WHITE, n, wide)
     text:SetText(fill)
-    return value(ruler:GetHeight()), fill
+    return extent(), fill
   end
   local n = math.floor(step * scale + 0.5)
   local full, fill = measure(n)
@@ -3132,9 +3185,50 @@ function Display.PreparePermanentBars(region, data, native)
     n = math.max(1, n + math.floor((step + blank - full) * scale + 0.5))
     full, fill = measure(n)
   end
-  if math.abs(full - blank - step) > 0.51 / scale or value(ruler:GetWidth()) < width + 2 * margin
+  -- Texture markup can render narrower than its nominal width. Correct
+  -- the private mark once using its measured width, never the bar itself.
+  local actual = value(ruler:GetWidth())
+  if actual < required and actual >= required / 2 and actual > 0 then
+    wide = math.ceil(wide * (required + 4) / actual)
+    full, fill = measure(n)
+    actual = value(ruler:GetWidth())
+  end
+  if actual < required then
+    return L["Permanent aura list could not measure enough width for the bar and its border."]
+  end
+  if n <= 4 or math.abs(full - blank - step) > 0.51 / scale
     or math.abs((full - measure(n-4)) * scale - 4) > 1 then
-    error("Could not measure permanent bar step")
+    -- Some font metrics can only represent whole screen pixels. Try a
+    -- nearby mark, accepting the nearest pixel only if actually measured.
+    -- A fixed or clipped ruler must never be mistaken for a working step.
+    local pixels = math.floor(step * px + 0.5)
+    local center = n + math.floor((step + blank - full) * scale + 0.5)
+    local best, size, code
+    for offset = -2, 2 do
+      local i = center + offset
+      if i > 4 then
+        local h = measure(i)
+        local err = math.abs(h - blank - step)
+        if (not best or err < best or (err == best and math.abs(offset) < math.abs(code - center)))
+          and (err <= 0.51 / scale
+            or (pixels >= 1 and math.abs((h - blank) * px - pixels) < 0.001)) then
+          best, size, code = err, h, i
+        end
+      end
+    end
+    local valid = code ~= nil
+    if valid then
+      local delta = math.max(4, math.floor(4 * scale / px + 0.5))
+      local shorter = code > delta and measure(code - delta)
+      local taller = measure(code + delta)
+      valid = shorter and math.abs((size - shorter - delta / scale) * px) <= 1.25
+        and math.abs((taller - size - delta / scale) * px) <= 1.25
+      text:SetText("")
+      valid = valid and math.abs(extent() - blank) < 0.0001
+      full, fill = measure(code)
+      valid = valid and math.abs(full - size) < 0.0001 and value(ruler:GetWidth()) >= required
+    end
+    if not valid then return L["Permanent aura list could not match the row height and spacing."] end
   end
   text:SetText("")
   -- A different width/height on each edit must not grow gateFormatters.
@@ -3147,6 +3241,21 @@ function Display.PreparePermanentBars(region, data, native)
   native.permanentBars = {scale=scale, fill=fill, margin=margin,
     up=down and 0 or 1, near=down and "TOPLEFT" or "BOTTOMLEFT", far=down and "BOTTOMLEFT" or "TOPLEFT",
     cancel=(down and 1 or -1) * (full + blank), formatter=probe.formatter}
+  local pitch = full - blank
+  if native.memberBarWindow and math.abs(pitch - step) * px > 0.0001 then
+    local spec, group = native.permanentBars, native.memberBarFrame
+    spec.step, spec.pitch, spec.last = step, pitch, math.min(height, pitch)
+    local children = group.controlledChildren and group.controlledChildren[data.id]
+    local point = children and children[""]
+    local row = point and point.regionData
+    local y = row and row.region == region and row.yOffset
+    if issecretvalue(y) or type(y) ~= "number" then y = 0 end
+    if not Display.FitPermanentWindow(region, group, y) then
+      native.permanentBars = nil
+      return L["The game could not size the permanent aura list window."]
+    end
+    region.faFitPermanentWindow = Display.FitPermanentWindow
+  end
 end
 
 -- Make the public chain before the first native button can be locked. Keep
@@ -3851,8 +3960,9 @@ Display.HandOffCountdown = HandOffCountdown
 function Display.StyleDurationGate(native, data)
   if native.preview or not native.gateClip then return end
   local clip, gate, button = native.gateClip, native.gateText, native.button
-  if native.permanentActive then
-    -- Restore a failed mask even on a transition to a chained list.
+  if native.permanentActive or native.timeGateRefused then
+    -- The next normal style pass can bind the check again or remove it.
+    native.timeGateRefused = nil
     native.permanentActive = nil
     clip:Show()
   end
@@ -4028,6 +4138,10 @@ function Display.StyleDurationGate(native, data)
     })
   end
   if not ok then
+    -- The native maximum alone also admits shorter auras. If the exact
+    -- check could not be installed, never leave the full artwork visible.
+    native.timeGateRefused = true
+    clip:Hide()
     Warn(data, L["Blizzard refused the %s check: %s"]:format(label, tostring(err)))
     return
   end

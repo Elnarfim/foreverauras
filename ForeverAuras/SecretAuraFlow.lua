@@ -700,7 +700,20 @@ function Display.ChainOrderBlocker(region, data, pendingTable)
         elseif Display.MeasuresEnd and Display.MeasuresEnd(d) then
           -- (dev.78) a member whose end is a measurement chain is whole when that chain is
           local mc = native and native.flow and native.flow.measureChain
-          if not (mc and #mc.buttons >= (Display.CHAIN_RECORDS or 10)) then return id end
+          -- A finished ordinary display can use its container edge when
+          -- the detached ruler failed before it could build a chain. A new
+          -- queued build, a partial chain or an unbound end still blocks.
+          local fallback = mc and mc.unmeasured and mc.region == r and mc.data == d
+            and not mc.applying and not mc.base
+            and #mc.buttons == 0 and native.flow.endFrame and native.active
+            and not native.applying and not native.instanceQueue and native.data == d
+            and native.instances[1] and not native.instances[1].flowMeasure
+            and native.flow.carrierPinned and native.flow.carrierEnd
+            and native.flow.endFrame == native.flow.carrierEnd.out
+            and not native.flow.carrierProblem and not native.flow.carrierBoxProblem
+            and not native.flow.carrierPinError and not native.flow.tooltipDirect
+            and Display.MeasuresEnd(data) and Display.FlowIndependent(data) and Display.FlowIndependent(d)
+          if not fallback and not (mc and #mc.buttons >= (Display.CHAIN_RECORDS or 10)) then return id end
         end
       end
     elseif id == data.id then after = true end
@@ -3116,7 +3129,14 @@ local function RetryUnitGroup(group)
 end
 
 local function PlaceFlowUnitPoint(group, frame, point, rel, relPoint, x, y)
-  if group.blizzardFlowFrames == "NAMEPLATE" then return Place(frame, point, rel, relPoint, x, y) end
+  if group.blizzardFlowFrames == "NAMEPLATE" then
+    -- These callers clear their plate anchors first. A previous point
+    -- cannot stand in for the write, even on a recycled plate token.
+    frame.faPlace = nil
+    local ok = not Busy(frame) and pcall(frame.SetPoint, frame, point, rel, relPoint, x, y)
+    if not ok then RetryUnitGroup(group) end
+    return ok
+  end
   if not rel then
     if not pcall(frame.ClearAllPoints, frame) then RetryUnitGroup(group) end
     return false
@@ -3180,7 +3200,7 @@ function Display.RelinkFlowUnits(group, onlyUnits, frames)
             local linked = lastShadow[unit] and PlaceFlowUnitPoint(group, shadow, shStart, lastShadow[unit], shEnd, sh.pixel[1], sh.pixel[2])
             if not linked then
               local frame = UnitAnchor(mode, unit, frames)
-              if unitFrames then PlaceFlowUnitPoint(group, shadow, shStart, frame, point, frameX, frameY)
+              if unitFrames or (frame and lastShadow[unit]) then PlaceFlowUnitPoint(group, shadow, shStart, frame, point, frameX, frameY)
               elseif frame then shadow:SetPoint(shStart, frame, point, frameX, frameY) end
             end
             lastShadow[unit] = shadow
@@ -3250,9 +3270,10 @@ function Display.RelinkFlowUnits(group, onlyUnits, frames)
                   - Display.FlowHalf(entry.region, Display.FlowSpacing(group, entry.region, 0))
               end
               local x, y = ContainerUnits(container, frame, frameX - g.sign[1] * back + ox, frameY - g.sign[2] * back + oy)
-              if unitFrames then PlaceFlowUnitPoint(group, container, start, frame, point, x, y)
+              if unitFrames or previous or lastShadow[unit] then
+                -- A failed plate link may also have its fallback refused.
+                PlaceFlowUnitPoint(group, container, start, frame, point, x, y)
               else
-                container:ClearAllPoints()
                 container:SetPoint(start, frame, point, x, y)
               end
             elseif unitFrames then
@@ -4470,7 +4491,7 @@ combatWatcher:SetScript("OnEvent", function(_, event)
     local current = WeakAuras.GetData(group.id)
     if current and current.regionType == "group" and current.blizzardFlow and not attempted[current] then
       attempted[current] = true
-      if not exitFrames and event == "PLAYER_REGEN_ENABLED" and current.blizzardFlowFrames == "UNITFRAME"
+      if not exitFrames and current.blizzardFlowFrames == "UNITFRAME"
           and frameFinder and frameFinder.NewLiveRosterLookup then
         exitFrames = frameFinder.NewLiveRosterLookup()
       end

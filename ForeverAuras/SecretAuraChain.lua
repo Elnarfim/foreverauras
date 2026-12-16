@@ -1596,6 +1596,12 @@ function Display.EnsureMeasureChain(region, data, native, instance, opts)
   -- the geometry: the member's own measured calibration where there is one
   -- (its numbers reused, q doubled for a half-step chain), else measured now
   local okC, calib, why = pcall(Display.ChainCalibrate, region, data, native, {shadow = opts.shadow, reverse = opts.reverse, half = opts.shadow, from = opts.from})
+  -- An unmeasurable blank ruler cannot create any records on this pass.
+  -- An ordinary member will publish its native edge instead. Do not infer
+  -- this from a partially initialized, prepared, or previously bound chain.
+  mc.unmeasured = okC and not calib and why == "the fill could not be measured"
+    and opts.slot == "measureChain" and not opts.reverse
+    and not mc.scaffold and not mc.base and not instance[opts.containerKey] and #mc.buttons == 0 or nil
   if not okC then return Fail("measurement calibration: " .. tostring(calib)) end
   if not calib then return Fail("measurement calibration: " .. tostring(why)) end
   -- the base: the frame the chain hangs from. A LOCAL chain (opts.localChain) is
@@ -1799,7 +1805,7 @@ end
 function Display.ReleaseMeasureChain(mc)
   if not mc then return end
   Display.ReleaseChainSpine(mc)
-  mc.flow.chainEndReady, mc.scaffold = nil, nil
+  mc.flow.chainEndReady, mc.scaffold, mc.unmeasured = nil, nil, nil
   -- (dev.84) under restrictions the base stays anchored too (ReleaseChainSpine)
   if mc.base then pcall(mc.base.Hide, mc.base) end
 end
