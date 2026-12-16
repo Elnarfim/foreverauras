@@ -99,6 +99,22 @@ end
 -- Modern names have always been case-insensitive. Only public roster data
 -- participates; an unavailable realm cannot certify that nobody matched.
 local lower = strlower or string.lower
+-- The editor accepts "First Surname". A regional client can return that
+-- label as one field or as two. Index split labels once per name setting.
+local function IndexRegionalNames(check)
+  if not (RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled()) then return end
+  for full in pairs(check.name) do
+    local first, surname = full:match("^(%S+) (.+)$")
+    if first then
+      local byFirst = check.regionalNames or {}
+      check.regionalNames = byFirst
+      local names = byFirst[first] or {}
+      byFirst[first] = names
+      names[surname] = true
+    end
+  end
+end
+
 local function NameMatch(check, unit)
   if not (next(check.name) or next(check.realm) or next(check.full)) then return false end
   local ok, name, realm = pcall(UnitName, unit)
@@ -106,6 +122,11 @@ local function NameMatch(check, unit)
   if type(name) ~= "string" or name == "" then return nil, true end
   name = lower(name)
   if check.name[name] then return true end
+  local surnames = check.regionalNames and check.regionalNames[name]
+  if surnames then
+    if issecretvalue(realm) then return nil end
+    if type(realm) == "string" and surnames[lower(realm)] then return true end
+  end
   if not (next(check.realm) or next(check.full)) then return false end
   if issecretvalue(realm) then return nil end
   if realm == nil or realm == "" then
@@ -278,7 +299,7 @@ end
 -- Lend only discarded work to a new roster dispatch. Remove it from the
 -- pool while in use so a nested event cannot overwrite the outer check.
 local spareRosterWork
-local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken, flagStatus)
+local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken, flagStatus, worldReads)
   local data = state.data
   if leaving or not region:IsShown() or (WeakAuras.IsOptionsOpen() and not InCombatLockdown()) then
     state.epoch = state.epoch + 1
@@ -325,14 +346,15 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
   -- An unchanged row below discards its calculations. Hand those four
   -- temporary tables to the next comparable row in this dispatch. A row
   -- that installs them as live state never hands them on.
-  local units, statuses, ids, seenIds, previousIDs
+  local units, statuses, ids, seenIds, previousIDs, unavailable
+  local shareUnavailable = shareRoster and (refresh == "combatExit" or refresh == "restrictions")
   local borrowed = shareRoster and not rosterWork and spareRosterWork
   if borrowed then
     rosterWork, spareRosterWork = spareRosterWork, nil
   end
   if shareRoster and rosterWork then
     units, statuses, ids, seenIds = rosterWork.units, rosterWork.statuses, rosterWork.ids, rosterWork.seenIds
-    previousIDs = rosterWork.checkedIDs
+    previousIDs, unavailable = rosterWork.checkedIDs, rosterWork.unavailable
     if not borrowed then
       wipe(units); wipe(statuses); wipe(ids); wipe(seenIds)
     end
@@ -344,11 +366,19 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
   if trigger.unit ~= "raid" and not IsInRaid() and IsInGroup() and #owners ~= GetNumGroupMembers() then complete = false end
   for _,token in ipairs(roster) do
     -- Consecutive unchanged rows can share the eligible identities
-    -- confirmed earlier in this roster or combat-exit dispatch. Unavailable identities
-    -- and all non-eligible statuses are checked again on every row.
+    -- confirmed earlier in this roster or combat-exit dispatch. Only confirmed disconnections or visibility losses
+    -- can also be reused on combat exit or a restriction change. Retry refused answers.
     local priorID = previousIDs and previousIDs[token]
     local status = priorID and "eligible" or token == flagToken and flagStatus
-      or Status(trigger,token,state,filters)
+    if not status and shareUnavailable and unavailable and unavailable[token] then status = "unknown" end
+    if not status then
+      local confirmed
+      status, confirmed = Status(trigger, token, state, filters)
+      if shareUnavailable and confirmed and status == "unknown" then
+        unavailable = unavailable or {}
+        unavailable[token] = true
+      end
+    end
     statuses[token] = status
     if status == "pending" and filters and filters[token] == "pending" then pendingFilter = true end
     if status == "pending" then pending, complete = true, false
@@ -391,7 +421,7 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
       if shareRoster then
         rosterWork = rosterWork or {units=units, statuses=statuses, ids=ids, seenIds=seenIds}
         -- No replacement or unidentified eligible member can reach this branch.
-        rosterWork.checkedIDs = state.ids
+        rosterWork.checkedIDs, rosterWork.unavailable = state.ids, unavailable
         return true, rosterWork
       end
       return true
@@ -405,7 +435,7 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
   local info = {units=units,complete=complete}
   state.info, state.statuses, state.ids = info, statuses, ids
   local settling = missing and complete and show and (changed or force or not state.ready)
-  local ok = Display.RefreshGroupResult(region,data,units,show and not settling,info,force)
+  local ok = Display.RefreshGroupResult(region,data,units,show and not settling,info,force,worldReads,worldReads and ids)
   if ok then stopped[region] = nil end
   state.ready = ok and not settling
   if ok and settling then
@@ -494,7 +524,11 @@ local unitRosterEvents = {
   UNIT_FLAGS="status", UNIT_FACTION="status", UNIT_NAME_UPDATE="name", UNIT_HEALTH="health", UNIT_PET="pet",
 }
 
+-- A nested roster event can invalidate the caller's answers. This token
+-- never contains player data or references to the borrowed workspace.
+local currentWorldPass
 local function OnRosterEvent(_, event, unit)
+  if currentWorldPass then currentWorldPass.interrupted = true; currentWorldPass = nil end
   -- The roster and its name labels are keyed only by group owners and pets.
   -- Other tokens never select an entry, even when they refer to the same unit.
   local publicUnit = not issecretvalue(unit) and type(unit) == "string"
@@ -503,16 +537,18 @@ local function OnRosterEvent(_, event, unit)
     and WeakAuras.unitToPetUnit and not WeakAuras.unitToPetUnit[unit] and not WeakAuras.petUnitToUnit[unit] then
     return
   end
+  local returning = leaving and event == "PLAYER_ENTERING_WORLD" and shareLabelNames
   if event == "PLAYER_LEAVING_WORLD" then leaving = true
   elseif event == "PLAYER_ENTERING_WORLD" then leaving = nil end
   if event == "PLAYER_REGEN_ENABLED" or event == "ADDON_RESTRICTION_STATE_CHANGED" then
     for region in pairs(stopped) do Park(region) end
   end
-  local checkedUnit, checkedStatus, raidToken, rosterWork, labelReads
+  local checkedUnit, checkedStatus, raidToken, rosterWork, labelReads, worldReads
   for region,state in pairs(live) do
     local mode, token, changedPet, rebindToken, rebindStatus = nil, unit
     if publicUnit and (unit == "player" or state.pets and unit == "pet")
-      and state.statuses and not state.statuses[unit] and UnitInRaid then
+      and state.statuses and not state.statuses[unit] and UnitInRaid
+      and (unitEvent ~= "health" or state.ignoreDead or state.filterStatuses) then
       if raidToken then
         token = raidToken
       else
@@ -584,7 +620,23 @@ local function OnRosterEvent(_, event, unit)
     end
     if mode then
       checkedUnit, checkedStatus, raidToken = nil, nil, nil
-      local _, nextWork = Rebind(region,state,mode,changedPet,rosterWork,rebindToken,rebindStatus)
+      -- After zoning, all ordinary rows re-enable their own native lists.
+      -- Reuse only the public label of the same confirmed player in this event.
+      local resume
+      if returning then
+        local clones = region.faGroupClones
+        if state.labels and state.labels.name and not state.configure and clones and clones.memberCandidate
+          and not clones.shared and not clones.shown and not state.hasFilters and not state.pets then
+          if not worldReads then
+            currentWorldPass = {}
+            worldReads = Display.AcquireGroupLabelReads()
+            worldReads.worldPass = currentWorldPass
+          end
+          if not worldReads.worldPass.interrupted then resume = worldReads end
+        end
+      end
+      local ok, nextWork = Rebind(region,state,mode,changedPet,rosterWork,rebindToken,rebindStatus,resume)
+      if worldReads and (not resume or not ok) then worldReads.generation = worldReads.generation + 1 end
       rosterWork = nextWork
       if labelReads and not nextWork then labelReads.generation=labelReads.generation+1 end
     end
@@ -613,8 +665,13 @@ local function OnRosterEvent(_, event, unit)
   -- theirs as live state. No occupant or roster answer crosses events.
   if rosterWork then
     rosterWork.checkedIDs = nil
+    if rosterWork.unavailable then wipe(rosterWork.unavailable) end
     wipe(rosterWork.units); wipe(rosterWork.statuses); wipe(rosterWork.ids); wipe(rosterWork.seenIds)
     spareRosterWork = rosterWork
+  end
+  if worldReads then
+    currentWorldPass, worldReads.worldPass = nil, nil
+    Display.ReleaseGroupLabelReads(worldReads)
   end
   if labelReads then Display.ReleaseGroupLabelReads(labelReads) end
   if not next(live) then Subscriptions() end
@@ -646,6 +703,7 @@ function Display.StartGroupResultRoster(region,data,preview)
   if not trigger.useUnitNames then state.names, state.nameSetting = nil, nil
   elseif state.configure or state.nameSetting ~= trigger.unitNames or not state.names then
     state.names = Private.ExecEnv.ParseNameCheck(lower(table.concat(trigger.unitNames or {}, ",")))
+    IndexRegionalNames(state.names)
     state.nameSetting = trigger.unitNames
   end
   if not region.faGroupRosterHooks then

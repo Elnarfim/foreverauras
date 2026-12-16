@@ -455,6 +455,7 @@ do
   local fixedBindingObservers, bindingEventsForMode = {}, {}
   local weakKeys = {__mode = "k"}
   local bindingViews = {}
+  fixedBindingObservers.UNIT_FACTION = setmetatable({}, weakKeys)
   for key, modes in pairs(Display.fixedBindingModes) do
     local observers = setmetatable({}, weakKeys)
     fixedBindingObservers[key] = observers
@@ -512,7 +513,14 @@ do
           wanted = wanted or {}
           for _, observers in ipairs(bindings) do wanted[observers] = true end
         end
-        place = place or t.unit == "nameplate" or (sound and Display.UsesUnitEligibility(t))
+        -- Faction changes can affect hostility and sound eligibility.
+        -- Include every potential source, even a currently inactive one.
+        local eligible = Display.UsesUnitEligibility(t)
+        if eligible then
+          wanted = wanted or {}
+          wanted[fixedBindingObservers.UNIT_FACTION] = true
+        end
+        place = place or t.unit == "nameplate" or (sound and eligible)
         names = names or t.unit == "group" or t.unit == "party" or t.unit == "raid"
           or t.useUnitClass or (t.unit == "member" and t.useUnitNames)
       end
@@ -1972,6 +1980,8 @@ function Display.HideUnitGlows(region)
 end
 
 function Display.Release(region)
+  local failedLists = Display.failedPermanentLists
+  if failedLists and type(failedLists) == "table" then failedLists[region] = nil end
   if Display.recipientNameDisplays then Display.StopDebuffRecipientNames(region) end
   if region.blizzardAuraDisplay and region.blizzardAuraDisplay.groupResultOwned then
     Display.StopGroupResultRoster(region)
@@ -2622,6 +2632,7 @@ function Display.MemberBarWindowTarget(data, parent)
 end
 
 function Display.ConfigureMemberBarWindow(region, data)
+  region.faFitPermanentWindow = nil
   local native = region.blizzardAuraDisplay
   if not (native.recipientTextFields and native.recipientTextFields.bar) then
     native.memberBarWindow, native.memberBarDirection, native.memberBarSpacing = nil, nil, nil
@@ -2749,7 +2760,7 @@ local function Layout(native, region, data)
   container:SetAuraGroupMaxFrameCount("Auras", Display.MaxAuras(data))
 end
 
-local function BuildButton(container, button, withBox, carrierFlow, inFlow)
+local function BuildButton(container, button, withBox, carrierFlow, inFlow, memberMark)
   local native = {container = container}
   native.button = button
   button:EnableMouse(false)
@@ -2788,11 +2799,21 @@ local function BuildButton(container, button, withBox, carrierFlow, inFlow)
   native.gateClip = CreateFrame("Frame", nil, button, "DisableUntrustedLayoutScriptsTemplate")
   Display.ClipChildren(native.gateClip)
   native.gateClip:SetAllPoints(box)
-  native.gateText = button:CreateFontString(nil, "BACKGROUND")
-  for _, area in ipairs({"inner", "outer"}) do
-    native[area] = CreateFrame("Frame", nil, button)
-    native[area]:SetPoint("CENTER", box, "CENTER")
-    native[area]:EnableMouse(false)
+  if memberMark then
+    native.memberMarkHolder = CreateFrame("Frame", nil, button, "DisableUntrustedLayoutScriptsTemplate")
+    native.memberMarkHolder:EnableMouse(false)
+    native.gateText = native.memberMarkHolder:CreateFontString(nil, "BACKGROUND")
+  else
+    native.gateText = button:CreateFontString(nil, "BACKGROUND")
+  end
+  -- SharedCloneLayout accepts only box-relative text and a square border.
+  -- An edit needing other anchors uses the ordinary buttons instead.
+  if not memberMark then
+    for _, area in ipairs({"inner", "outer"}) do
+      native[area] = CreateFrame("Frame", nil, button)
+      native[area]:SetPoint("CENTER", box, "CENTER")
+      native[area]:EnableMouse(false)
+    end
   end
   -- Eraser for the Missing look (SecretAuraSingle.lua, Display.StyleEraser):
   -- drawn with blending disabled inside a frame buffer, it overwrites what is
@@ -3368,6 +3389,11 @@ end
 local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plateIndices, unitFramesByToken, rosterRead, memberIndex)
   local native = region.blizzardAuraDisplay
   if not native or not native.active then return end
+  -- Never lose a content retry if a later update fails before visiting
+  -- the first protected member (or if an earlier placement is still owed).
+  if lockedUnits[region] == "placement" and (unitChanged or changedUnit or removedUnit or not unitFramesByToken) then
+    lockedUnits[region] = true
+  end
   if native.groupResultOwned then return end -- The aggregate has its own roster subscriptions.
   if native.memberNameRoster then native.memberNameRoster = nil end
   if native.instanceQueue and not IsPreview() and Display.FlushInstanceQueue then Display.FlushInstanceQueue(region) end
@@ -3429,6 +3455,9 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
   local tokenSet = type(changedUnit) == "table" and changedUnit or nil
   local owed = pendingTokens[region]
   local fullPass = not changedUnit and not removedUnit
+  local placementOnly = unitFramesByToken and fullPass and not unitChanged and not owed
+    and frameMode == "UNITFRAME" and groupModes[trigger.unit] and not pending[region] and not lockedHide[region]
+    and not native.applying and not native.instanceQueue and InCombatLockdown() and not IsPreview()
   local selected = 0
   if counting then
     local what = "all tokens"
@@ -3437,7 +3466,10 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
     Private.HitchCount(("units refresh %s: %s"):format(tostring(trigger.unit), what))
     Private.HitchCount("units refresh: " .. tostring(data.id))   -- (1.3.6-dev.17, diagnostic) the display
   end
-  for position = memberIndex or 1, memberIndex or #(plateIndices or native.instances) do
+  -- A single public plate token has a fixed slot. Other modes can still
+  -- have outstanding name or layout work on earlier slots.
+  local first = memberIndex or (plateIndex and not fields and not native.screenMemberMode and plateIndex) or 1
+  for position = first, memberIndex or #(plateIndices or native.instances) do
     local index = plateIndices and plateIndices[position] or position
     local instance = native.instances[index]
     if not instance then break end -- ascending public slots; later ones have not been built either
@@ -3446,13 +3478,17 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
     if units then unit = units[index]
     elseif plateIndices then unit = "nameplate" .. index
     elseif memberIndex or index == plateIndex then unit = changedUnit end
+    -- Record protection separately from denied access. Probe accessibility
+    -- once and only on the complete placement pass in combat.
+    local inaccessible = placementOnly and not instance.recipientRetry and Display.Locked(container)
     if changedUnit and not (tokenSet and unit ~= nil and tokenSet[unit] or unit == changedUnit) then
       -- not selected: nothing is asked of this instance
     elseif instance.recipientRetry and Restricted() then
       -- A member label was refused. Do not re-enable this same host in
       -- the unit refresh that follows the name event.
       lockedUnits[region] = true
-    elseif Locked(container) then
+    elseif inaccessible or (placementOnly and container and container.IsProtected and container:IsProtected())
+      or (not placementOnly and Locked(container)) then
       selected = selected + 1
       -- ForeverAuras (1.3.6-dev.10/12): a targeted event owes work for the
       -- token it could not serve; a full refresh (no token) still marks the
@@ -3463,6 +3499,12 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
           pendingTokens[region] = owed
           owed[unit] = true
         end
+      elseif placementOnly and not inaccessible and instance.visible and instance.boundUnit == unit
+        and container.faEnabled == true and container.faPending == nil
+        and not instance.retainedMuted and not instance.previewMuted then
+        -- Discovery and resize ask for placement only. Retry that same pass after
+        -- lockdown. A roster change or a failed content update still wins.
+        lockedUnits[region] = lockedUnits[region] or "placement"
       else
         lockedUnits[region] = true
       end
@@ -3551,7 +3593,9 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
         -- (dev.97) and only under a parent that is visible: moved under a hidden one, the container would
         -- hide and the client rebuild it when shown (the region's OnShow runs this pass again)
         muted = true
-        if not IsPreview() and wouldShow then
+        -- A nameplate can leave while its list lives under the editor holder.
+        -- Let the normal hidden path disable that list when the region returns.
+        if not IsPreview() and (wouldShow or (nameplates and trigger.unit == "nameplate" and region:IsShown())) then
           local ok, visible = pcall(parent.IsVisible, parent)
           if ok and not (issecretvalue and issecretvalue(visible)) and visible then
             muted = not RestoreRetained(instance, parent)
@@ -3612,7 +3656,12 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
         if not movedLive then
           container:SetEnabled(false)
           if unit then container:SetUnit(unit); Private.HitchCount("container SetUnit") end
-          native.statusIndexedCount = nil
+          -- A plate can leave or arrive without changing its slot's token.
+          -- A different or opaque binding still invalidates the index.
+          if native.statusIndexedCount and (trigger.unit ~= "nameplate" or issecretvalue(unit)
+            or issecretvalue(instance.boundUnit) or instance.boundUnit ~= unit) then
+            native.statusIndexedCount = nil
+          end
           instance.boundUnit = unit
           -- A previous mode may still own a slot during a restricted rebind.
           -- Once a nameplate or unreadable token was bound, keep checking this display.
@@ -3676,6 +3725,14 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
         -- Placed by RelinkFlowUnits.
       elseif not reanchor then
         -- Same anchor frame as before: the points stand.
+      elseif instance.fallbackClipMargin and native.flow and growth == "RIGHT"
+        and instance.single and instance.single.missing and instance.single.missing.mainClip == container
+        and native.flow.start and Display.ContentAnchor(region) == native.flow.start
+        and container.faPlace and container.faPlace[1] == "TOPLEFT" and container.faPlace[2] == native.flow.start
+        and container.faPlace[3] == "TOPLEFT" and container.faPlace[4] == 0 and container.faPlace[5] == 0 then
+        -- Layout already placed this fixed Always cell on the row start.
+        -- Clearing and retrying a successful point can split the two sides
+        -- of its missing clip if the second write is refused.
       elseif nameplates then
         container:ClearAllPoints()
         if data.anchorFrameType == "NAMEPLATE" then
@@ -3909,7 +3966,17 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
   if native.screenLayoutOwed then
     if Display.LayoutMemberDebuffs(region) then native.screenLayoutOwed = nil else lockedUnits[region] = true end
   end
-  if frameMode then Display.RelinkFlowUnits(Display.FlowGroup(data), changedUnit, unitFramesByToken) end
+  if frameMode then
+    local group = Display.FlowGroup(data)
+    local children = group and group.controlledChildren
+    -- Relinking places only visible entries for this token. A one-child
+    -- plate row has none after its sole cell has been parked.
+    local gone = removedUnit and plateIndex and native.instances[plateIndex]
+    if not (gone and frameMode == "NAMEPLATE" and gone.visible == false and gone.container.faEnabled == false
+      and children and children[1] == data.id and not children[2]) then
+      Display.RelinkFlowUnits(group, changedUnit, unitFramesByToken)
+    end
+  end
   Private.StopProfileSystem("aura (modern) - units: relink")
   Private.StartProfileSystem("aura (modern) - units: levels")
   Display.UpdateDetachedFrameLevels(region)
@@ -4057,9 +4124,18 @@ local function ApplyInstance(region, data, index, instance)
     depth = depth or 0
     if type(value) ~= "table" then return tostring(value) end
     if depth > 6 then return "{...}" end
-    local keys = {}
-    for k in pairs(value) do keys[#keys + 1] = k end
-    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    -- The comparison key only needs a stable order. Sort spell IDs
+    -- numerically instead of converting each pair to strings repeatedly.
+    local keys, numeric = {}, true
+    for k in pairs(value) do
+      keys[#keys + 1] = k
+      if type(k) ~= "number" then numeric = false end
+    end
+    if numeric then
+      table.sort(keys)
+    else
+      table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    end
     local parts = {}
     for _, k in ipairs(keys) do parts[#parts + 1] = tostring(k) .. "=" .. SerializeValue(value[k], depth + 1) end
     return "{" .. table.concat(parts, ",") .. "}"
@@ -5006,7 +5082,33 @@ function Display.RestoreTargetOrdinary(region, data, restoreLive)
   return ok and native.active and not lockedHide[region] and not lockedUnits[region]
 end
 
+-- A refused list must stay hidden. Release removes it from activeRegions,
+-- so let the next scale change try again for this exact loaded display.
+function Display.StopPermanentList(region, data, native, reason, slotFailed)
+  native.applying = nil
+  native.editorApplyOwed = true
+  region.faFitPermanentWindow = nil
+  Display.Release(region)
+  Suppress(region)
+  Warn(data, reason)
+  if Private.loaded[data.id] then
+    -- A refused slot can leave a retired native container. Allow only
+    -- one scale-triggered retry until a successful build or a new edit.
+    if slotFailed then
+      local epoch = native.settingsEpoch or 0
+      if native.permanentSlotErrorEpoch == epoch then return end
+      native.permanentSlotErrorEpoch = epoch
+    end
+    local failed = Display.failedPermanentLists
+    if type(failed) ~= "table" then failed = setmetatable({}, {__mode = "k"}) end
+    Display.failedPermanentLists = failed
+    failed[region] = {data = data, epoch = native.settingsEpoch}
+  end
+end
+
 function ApplyDisplay(region, data)
+  local failedLists = Display.failedPermanentLists
+  if failedLists and type(failedLists) == "table" then failedLists[region] = nil end
   if not Display.Enabled(data) then Display.Release(region); Warn(data); SoundWarning(data); return end
   -- Remember rejected layouts too. A parent-only edit can make its child
   -- eligible again without changing the child's saved settings.
@@ -5185,14 +5287,16 @@ function ApplyDisplay(region, data)
   Display.ConfigureDebuffRecipientText(region, data)
   Display.ConfigureMemberBarWindow(region, data)
   if native.memberBarDirection or native.permanentBars then
-    local ok = pcall(Display.PreparePermanentBars, region, data, native)
-    if not ok then
-      if native.probeBuild then AbandonProbeBuild(region, data, "member bar measurement failed"); return end
-      Display.Release(region)
-      Suppress(region)
-      Warn(data, L["Could not prepare the permanent aura list."])
+    local ok, reason = pcall(Display.PreparePermanentBars, region, data, native)
+    if not ok or reason then
+      -- Only our own translated outcomes can reach the warning. A thrown
+      -- client error can contain private data or be a non-string object.
+      if not ok then reason = L["The game could not measure the permanent aura list."] end
+      if native.probeBuild then AbandonProbeBuild(region, data, reason); return end
+      Display.StopPermanentList(region, data, native, reason)
       return
     end
+    if native.permanentBars then native.permanentBars.scaleEvent = Display.permanentScaleEvent end
   end
   if activeRegions[region] and plateObservers then Display.IndexPlateObserver(region, data) end
   if activeRegions[region] and statusObservers then IndexStatusObserver(region, data) end
@@ -5340,11 +5444,9 @@ function ApplyDisplay(region, data)
   if native.permanentBars then
     local ok = pcall(Display.PreparePermanentPoints, region, total)
     if not ok then
-      if native.probeBuild then AbandonProbeBuild(region, data, "member bar setup failed"); return end
-      native.applying = nil
-      Display.Release(region)
-      Suppress(region)
-      Warn(data, L["Could not prepare the permanent aura list."])
+      local reason = L["The game could not position the permanent aura list rows."]
+      if native.probeBuild then AbandonProbeBuild(region, data, reason); return end
+      Display.StopPermanentList(region, data, native, reason)
       return
     end
   end
@@ -5378,10 +5480,7 @@ function ApplyDisplay(region, data)
         local ok, created = pcall(Create, region, data, index)
         if not ok then
           Private.StopProfileSystem("aura (modern) - build: create")
-          native.applying = nil
-          Display.Release(region)
-          Suppress(region)
-          Warn(data, L["Could not prepare the permanent aura list."])
+          Display.StopPermanentList(region, data, native, L["The game could not create row %d of the permanent aura list."]:format(index), true)
           return
         end
         native.instances[index] = created
@@ -5451,6 +5550,7 @@ function ApplyDisplay(region, data)
   if native.slotFailure and not native.instanceQueue then
     native.slotFailure = nil
   end
+  if native.permanentSlotErrorEpoch then native.permanentSlotErrorEpoch = nil end
   native.editorApplyOwed = nil
   -- ForeverAuras: a finished build is not tried again (a retry noted by an
   -- earlier stopped build would have rebuilt it once more).
@@ -5550,7 +5650,11 @@ function Display.Activate(region, data)
   -- Outside restrictions the construction is reused only while it was built from the current list;
   -- otherwise the ordinary Apply below rebuilds it. Under restrictions reuse stays as before and the
   -- existing combat-end stale-list recovery (SecretAuraTrigger.lua) catches up.
+  -- Active displays receive both scale events. Unloaded permanent bars
+  -- need to catch up once, keeping live instances until restrictions end.
+  local staleScale = native and native.permanentBars and native.permanentBars.scaleEvent ~= Display.permanentScaleEvent
   if native and native.data == data and not native.editorApplyOwed and (not pending[region] or ownRepair or repack) and not native.rebuildFresh and Display.Validate(data) == nil
+    and (not staleScale or Restricted())
     and (Restricted() or not Display.ListSignature or native.listSignature == Display.ListSignature(data))
     and #native.instances >= Capacity(Display.GetTrigger(data), data)
     and (not native.memberBarTail or Display.CanKeepMemberBar(native, data)) then
@@ -5558,7 +5662,7 @@ function Display.Activate(region, data)
     if native.permanentBars and native.permanentBars.failed and not Restricted() then
       Display.RetryPermanentBars(region)
     end
-    if native.memberBarTail and not pending[region] then
+    if (native.memberBarTail or staleScale) and not pending[region] then
       pending[region] = data
       if MarkRequest then MarkRequest(region) end
     end
@@ -5778,6 +5882,7 @@ function Display.RefreshMemberBarChild(parent, id)
 end
 
 function Display.Modify(region, data)
+  if Display.CheckMemberReaders then Display.CheckMemberReaders(data) end
   if Display.InvalidateGroupMatchOptions then Display.InvalidateGroupMatchOptions(data) end
   if data.regionType == "dynamicgroup" and WeakAuras.IsLoginFinished() then
     -- Group edits can move the last child, resize its viewport or change
@@ -6134,24 +6239,37 @@ statusEvents:SetScript("OnEvent", function(_, event, unit)
       end
       if checkSlots then
         local first, last = 1, #native.instances
-        if not everyUnit and not single and groupModes[trigger.unit] and not native.statusMayHaveNameplates
-          and not issecretvalue(unit) then
+        if not everyUnit and not single and (trigger.unit == "nameplate"
+          or groupModes[trigger.unit] and not native.statusMayHaveNameplates) and not issecretvalue(unit) then
           -- Slots can be filtered, duplicated or retained across a refused rebind.
           -- Index their actual bound tokens and keep the full walk for duplicates.
           if native.statusIndexedCount ~= last then
             local slots = native.statusSlots or {}
             wipe(slots)
+            native.statusSlotsBlocked = nil
             for index, instance in ipairs(native.instances) do
               local token = instance.boundUnit
-              if issecretvalue(token) then native.statusMayHaveNameplates = true; break end
+              if issecretvalue(token) then
+                -- Nameplate displays normally have plate tokens. A refused
+                -- token, however, rules out this index until the next bind.
+                native.statusMayHaveNameplates, native.statusSlotsBlocked = true, true
+                break
+              end
               if token then slots[token] = slots[token] and 0 or index end
             end
             native.statusSlots, native.statusIndexedCount = slots, last
           end
-          if not native.statusMayHaveNameplates then
+          if not native.statusSlotsBlocked then
             local index = native.statusSlots[unit]
             if index == nil then last = 0
-            elseif index ~= 0 then first, last = index, index end
+            elseif index ~= 0 then
+              local slot = native.instances[index]
+              if trigger.unit == "nameplate" and (not slot or issecretvalue(slot.boundUnit) or slot.boundUnit ~= unit) then
+                native.statusIndexedCount = nil
+              else
+                first, last = index, index
+              end
+            end
           end
         end
         for index = first, last do
@@ -6974,6 +7092,22 @@ events:SetScript("OnEvent", function(_, event, unit)
     FlushRaidFrameRoster()
   end
   if event == "UI_SCALE_CHANGED" or event == "DISPLAY_SIZE_CHANGED" then
+    Display.permanentScaleEvent = (Display.permanentScaleEvent or 0) + 1
+    local failed = Display.failedPermanentLists
+    if type(failed) == "table" then
+      Display.failedPermanentLists = nil
+      for region, request in pairs(failed) do
+        local native, data = region.blizzardAuraDisplay, request.data
+        local entry = Private.regions[data.id]
+        if native and native.editorApplyOwed and native.settingsEpoch == request.epoch
+          and native.data == data and entry and entry.region == region and Private.loaded[data.id] == true
+          and WeakAuras.GetData(data.id) == data and not pending[region] and not activeRegions[region] then
+          pending[region] = data
+          MarkRequest(region)
+        end
+      end
+    end
+    if Display.MemberReaderScaleChanged then Display.MemberReaderScaleChanged() end
     for region in pairs(activeRegions) do pending[region] = region.blizzardAuraDisplay.data; if MarkRequest then MarkRequest(region) end end
     if buildTrace.Idle() then
       draining = true
@@ -7015,6 +7149,17 @@ events:SetScript("OnEvent", function(_, event, unit)
       local data = region.blizzardAuraDisplay.data
       local trigger = Display.GetSavedTrigger(data)
       local mode = trigger and trigger.unit
+      -- A paused editor can keep this reader enabled even with the display
+      -- hidden. End that binding before the same token can name a new unit.
+      if mode == "nameplate" and event == "NAME_PLATE_UNIT_REMOVED" and (editorRetaining or not region:IsShown())
+        and type(unit) == "string" and not issecretvalue(unit) then
+        local index = tonumber(unit:match("^nameplate([1-9]%d?)$"))
+        local instances = region.blizzardAuraDisplay.instances
+        local instance = instances and index and instances[index]
+        if instance and instance.retainedMuted and instance.boundUnit == unit then
+          QuietRetained(instance)
+        end
+      end
       if Display.ModeUsesNameplates(data, mode) and region:IsShown() then
         if event == "NAME_PLATE_UNIT_ADDED" then
           -- Bind all additions at frame end. Plate anchors watching a different
@@ -7119,7 +7264,7 @@ events:SetScript("OnEvent", function(_, event, unit)
     for _ in pairs(lockedHide) do hides = hides + 1 end
     for _ in pairs(lockedUnits) do locks = locks + 1 end
     if hides > 0 then Private.HitchCount(("drain on %s: lockedHide regions"):format(tostring(event)), hides) end
-    if locks > 0 then Private.HitchCount(("drain on %s: lockedUnits regions (full refresh each)"):format(tostring(event)), locks) end
+    if locks > 0 then Private.HitchCount(("drain on %s: lockedUnits regions awaiting retry"):format(tostring(event)), locks) end
     local owed = 0
     for _, tokens in pairs(pendingTokens) do for _ in pairs(tokens) do owed = owed + 1 end end
     if owed > 0 then Private.HitchCount(("drain on %s: owed tokens (one pass per region)"):format(tostring(event)), owed) end
@@ -7138,12 +7283,15 @@ events:SetScript("OnEvent", function(_, event, unit)
       if not xpcall(DrainHidden, geterrorhandler(), region) then lockedHide[region] = true end
     end
   end
-  for region in pairs(lockedUnits) do
+  for region, reason in pairs(lockedUnits) do
     lockedUnits[region] = nil
     -- (1.3.6-dev.12) a full pass covers the region's owed tokens too (RefreshUnits drops them)
     if region.blizzardAuraDisplay and region.blizzardAuraDisplay.active then
-      Private.HitchOp("owed full unit refresh attempted", region.blizzardAuraDisplay.data and region.blizzardAuraDisplay.data.id)   -- (1.4.6-dev.9, capture only)
-      RefreshUnits(region, nil, nil, true)
+      local placement = reason == "placement" and not pendingTokens[region] and not pending[region] and not lockedHide[region]
+        and not region.blizzardAuraDisplay.applying and not region.blizzardAuraDisplay.instanceQueue
+      Private.HitchOp(placement and "owed unit placement attempted" or "owed full unit refresh attempted",
+        region.blizzardAuraDisplay.data and region.blizzardAuraDisplay.data.id)
+      RefreshUnits(region, nil, nil, not placement)
     else pendingTokens[region] = nil end
   end
   -- ForeverAuras (1.3.6-dev.10/12, Astra's reviews): the tokens a region still

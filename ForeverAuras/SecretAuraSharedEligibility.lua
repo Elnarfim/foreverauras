@@ -69,13 +69,13 @@ end
 
 -- The selected member must carry every active condition of its containing
 -- group. Comparing both directions for siblings also checks extra conditions.
-local function includesLoad(member, required, legacyParent)
+local function includesLoad(member, required, inheritedGroup)
   if member == nil then member = emptyLoad end
   if required == nil then required = emptyLoad end
   if type(member) ~= "table" or type(required) ~= "table" then return false end
   for key, value in pairs(required) do
     if type(key) == "string" and key:sub(1, 4) == "use_" and not (key == "use_never" and value == false)
-       and not (legacyParent and key == "use_class_and_spec") then
+       and not (inheritedGroup and key == "use_class_and_spec") then
       if type(value) ~= "boolean" or member[key] ~= value then return false end
       local picker = pickerLoads[key]
       if picker then
@@ -198,7 +198,7 @@ local function plainMember(data, reference, pet)
   return exact and ranks and exact + ranks > 0
 end
 
-local function screenAncestors(group, load, anchorAncestors, rowID, legacy)
+local function screenAncestors(group, load, anchorAncestors, rowID, inheritedGroup)
   local seen
   while group.parent do
     seen = seen or {}
@@ -207,7 +207,7 @@ local function screenAncestors(group, load, anchorAncestors, rowID, legacy)
     group = WeakAuras.GetData(group.parent)
     if not group or group.id == rowID or group.regionType ~= "group" or group.blizzardFlow or group.anchorFrameParent
       or (group.anchorFrameType and group.anchorFrameType ~= "SCREEN")
-      or not includesLoad(load, group.load, legacy) or effects(group) then return false end
+      or not includesLoad(load, group.load, inheritedGroup) or effects(group) then return false end
     if anchorAncestors then anchorAncestors[#anchorAncestors + 1] = group.id end
   end
   return true
@@ -269,9 +269,10 @@ function Display.SharedRowPlan(group)
     if i == 1 then
       memberLoad = child.load
       -- ScanForLoadsGroup derives nonempty group state from the leaves.
-      -- Imported parent class pickers may still describe a different class.
-      if not includesLoad(memberLoad, memberLoad) or not includesLoad(memberLoad, group.load, legacy)
-        or not screenAncestors(group, memberLoad, nil, nil, legacy) then return end
+      -- Both row origins can inherit stale class pickers. Still check every
+      -- child and the separate anchor chain without this exception.
+      if not includesLoad(memberLoad, memberLoad) or not includesLoad(memberLoad, group.load, true)
+        or not screenAncestors(group, memberLoad, nil, nil, true) then return end
       if target then
         anchorAncestors = {anchorID}
         if not includesLoad(memberLoad, target.load)
@@ -478,4 +479,95 @@ function Display.SharedGridPlan(group, targetSettingsOnly)
   if waitingFor and #members <= 20 then return nil, "player grid member not ready", waitingFor end
   if #members < 2 or #members > 20 then return nil, "grid needs 2 to 20 members" end
   return {group=group, slots=true, target=target, members=members, indices=indices}
+end
+
+-- Spell-ordered member lists require the same clipped presentation on every child.
+do
+  local function plain(d)
+    return type(d) == "table" and d.anchorFrameType == "SCREEN" and not d.anchorFrameParent
+      and d.anchorPoint == "CENTER" and d.selfPoint == "CENTER" and (d.scale or 1) == 1
+      and (d.alpha or 1) == 1 and (d.frameStrata or 1) == 1 and not d.frameLevel
+      and not d.sharedFrameLevel and not effects(d)
+  end
+
+  -- Only artwork is translated. Exclude hover surfaces, additional anchors
+  -- and users of the application count binding.
+  local function text(s, token, point, size)
+    return type(s) == "table" and s.type == "subtext" and s.text_visible ~= false
+      and not s.secretAuraDetached and s.text_text == token and s.anchor_point == point
+      and s.text_fontSize == size and s.text_selfPoint == "AUTO" and s.text_justify == "CENTER"
+      and s.text_automaticWidth == "Auto" and (s.rotateText or "NONE") == "NONE"
+      and (s.anchorXOffset or 0) == 0 and (s.anchorYOffset or 0) == 0
+      and (s.text_anchorXOffset or 0) == 0 and (s.text_anchorYOffset or 0) == 0
+      and (s.text_shadowXOffset or 0) == 1 and (s.text_shadowYOffset or 0) == -1
+  end
+
+  local function artwork(d)
+    local a, s = d.blizzardAuraDisplay, d.subRegions
+    if d.width ~= 42 or d.height ~= 42 or (d.xOffset or 0) ~= 0 or (d.yOffset or 0) ~= 0
+      or d.iconSource ~= -1 or not d.icon or d.useTooltip or d.flowOne or d.inverse
+      or not d.cooldown or d.cooldownEdge or not d.cooldownSwipe or not d.cooldownTextDisabled
+      or type(a) ~= "table" or not a.sharedDisplay or a.tooltip or a.glow or a.unitGlow
+      or (not a.actionSounds and a.soundMode and a.soundMode ~= "none")
+      or Display.AuraAnimation(d,"start") ~= "none" or Display.AuraAnimation(d,"main") ~= "none"
+      or denseLength(s) ~= 5 then return false end
+    local b = s[2]
+    return type(s[1]) == "table" and s[1].type == "subbackground"
+      and type(b) == "table" and b.type == "subborder" and b.border_visible ~= false
+      and b.border_edge == "Square Full White" and b.border_size == 1 and (b.border_offset or 0) == 0
+      and text(s[3], "%p", "CENTER", 14) and text(s[4], "%unitName", "BOTTOM", 12)
+      and text(s[5], "%casterName", "TOP", 12)
+  end
+
+  local function selector(d, tail)
+    local entries = d.triggers
+    if type(entries) ~= "table" or type(entries[1]) ~= "table"
+      or (entries.activeTriggerMode or 1) ~= 1 or type(d.progressSource) ~= "table"
+      or d.progressSource[1] ~= -1 then return false end
+    for k in pairs(entries) do if type(k) == "number" and k ~= 1 then return false end end
+    local t = entries[1].trigger
+    if type(t) ~= "table" or t.type ~= "secretAura" or t.unit ~= "group" or t.debuffType ~= "HELPFUL"
+      or t.auraTracking ~= "native" or t.showClones ~= (not tail) or t.combinePerUnit
+      or t.useGroup_count or t.useMatch_count or t.useMatchPerUnit_count
+      or t.secretUseRem or t.secretUseTotal or t.secretUseStacks or t.secretGained or t.secretTracking
+      or t.useUnitNames or t.useUnitRoles or t.useUnitClass or t.useHostility or t.unitExists
+      or t.ignoreDead or t.ignoreDisconnected or t.ignoreInvisible or t.ignoreSelf or Display.IncludesPets(t)
+      or (t.auraspellids and type(t.auraspellids) ~= "table")
+      or (t.excludedAuraSpellIDs and type(t.excludedAuraSpellIDs) ~= "table")
+      or (t.nativeFilters and type(t.nativeFilters) ~= "table")
+      or (t.includeDispelTypes and type(t.includeDispelTypes) ~= "table")
+      or (t.excludeDispelTypes and type(t.excludeDispelTypes) ~= "table")
+      or Display.ShowOn(t) ~= "showOnActive" or not Display.UsesRankSpellIDs(t)
+      or Display.UsesSpellIDs(t) or Display.HasAdditionalFilters(t) or Display.UsesApproximate(t) then return false end
+    local n = staticIDs(t.auraRankSpellIDs)
+    if not n or n < 1 or n > 5 or Display.GetSavedTrigger(d) ~= t then return false end
+    if not tail then return Display.GroupMatchMode(d,t) == "clones" end
+    -- A saved aggregate with per-member text already fails stock validation.
+    -- Never drop a ninth selector which could display anything.
+    return Display.GroupMatchMode(d,t) == "aggregate" and Display.GroupResultAppearanceProblem(d,t) ~= nil
+  end
+
+  function Display.SharedCloneLayout(group)
+    if masque then return nil, "Masque" end
+    if not plain(group) or group.regionType ~= "group" or not group.blizzardFlow
+      or group.blizzardFlowOrigin ~= "group" or group.blizzardFlowGrowth ~= "LEFT"
+      or group.blizzardFlowSpacing ~= 2 or not group.blizzardFlowUseLimit or group.blizzardFlowLimit ~= 8
+      or group.blizzardFlowFrames ~= nil or Display.FlowGrid(group) or Display.FlowSortMode(group) ~= "none"
+      or group.border then return nil, "row layout" end
+    local children = group.controlledChildren
+    local count = denseLength(children)
+    if count ~= 8 and count ~= 9 then return nil, "row size" end
+    for i = 1, count do
+      local id = children[i]
+      for j = 1, i-1 do if children[j] == id then return nil, "duplicate member" end end
+      local d = type(id) == "string" and WeakAuras.GetData(id)
+      if not plain(d) or d.id ~= id or d.parent ~= group.id or d.regionType ~= "icon"
+        or Display.FlowGroup(d) ~= group then return nil, "row member", i end
+      if not artwork(d) then return nil, "icon artwork", i end
+      if not selector(d, i == 9) then return nil, "selector", i end
+    end
+    -- Keep the ordinary per-spell layout. The shared prefix anchors are
+    -- implicated in a client freeze when a tracker first loads in an instance.
+    return nil, "shared tracker layout suspended"
+  end
 end

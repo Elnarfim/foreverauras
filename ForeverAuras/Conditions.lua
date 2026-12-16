@@ -890,7 +890,8 @@ local function CombinationWithoutNative(data, condition, allConditionsTemplate, 
   for _, child in ipairs(condition.check.checks or {}) do
     if child ~= native then rest.checks[#rest.checks + 1] = CopyTable(child) end
   end
-  if #rest.checks == 0 then return "true", operator, nil end
+  -- With only Aura Active left there is no independent reason to activate Any of.
+  if #rest.checks == 0 then return operator == "AND" and "true" or "false", operator, nil end
   local test, recheckCode = CreateTestForCondition(data, rest, allConditionsTemplate, usedStates)
   return test or "false", operator, recheckCode
 end

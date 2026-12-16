@@ -441,7 +441,8 @@ local function createOptions(id, data)
       return child["displayText_format_" .. key]
     end
 
-    OptionsPrivate.AddTextFormatOption(texts, true, get, addOption, hidden, setHidden, false, index, total)
+    OptionsPrivate.AddTextFormatOption(texts, true, get, addOption, hidden, setHidden, false, index, total,
+      nil, child, child, "displayText_format_")
     index = index + 1
   end
 

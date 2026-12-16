@@ -169,6 +169,7 @@ local function MemberLabel(result, index, field, unit, identity, reads)
   return identity.label
 end
 
+local Readers = {}
 local function RefreshEntryLabels(result, entry, kind, changed, reads)
   local demand, unit = result.rosterDemand, entry.unit
   if not demand then return end
@@ -202,15 +203,19 @@ local function RefreshEntryLabels(result, entry, kind, changed, reads)
       end
     end
   end
-  if not changed then return end
+  if not changed and not entry.labelPending then return end
+  -- The cached string can outlive a refused write. Only mark it painted
+  -- once every button has received its label, including after a fallback.
+  entry.labelPending=true
   -- Setting text can run a hook. Subsequent labels get fresh public data.
   if reads then reads.generation=reads.generation+1 end
   for _,native in ipairs(entry.buttons) do PaintRosterText(result,native,entry) end
   if entry.sample then PaintRosterText(result,entry.sample,entry) end
   if entry.zeroSample then PaintRosterText(result,entry.zeroSample,result.perUnit and entry or nil) end
+  entry.labelPending=nil
 end
 
-function D.RefreshGroupCloneLabels(region,unit,kind,reads)
+local function RefreshLabels(region,unit,kind,reads)
   local result=region.faGroupClones
   if not result or not result.units or not result.rosterDemand or kind and not result.rosterDemand[kind] then return end
   if unit then
@@ -218,6 +223,15 @@ function D.RefreshGroupCloneLabels(region,unit,kind,reads)
     if entry and entry.active then RefreshEntryLabels(result,entry,kind,nil,reads) end
   else
     for _,token in ipairs(result.units) do RefreshEntryLabels(result,result.entries[token],kind,nil,reads) end
+  end
+end
+
+function D.RefreshGroupCloneLabels(region,unit,kind,reads)
+  local shared=region.faGroupClones and region.faGroupClones.shared
+  if shared then
+    if not pcall(RefreshLabels,region,unit,kind,reads) then Readers.Abort(shared,nil,"updating labels") end
+  else
+    RefreshLabels(region,unit,kind,reads)
   end
 end
 
@@ -298,6 +312,577 @@ local function Style(result, entry, native)
   end
   Counts(result,native,result.facts,result.facts and result.facts.members[entry.unit])
   PaintRosterText(result,native,entry,true)
+end
+
+local Layout = {}
+do
+  -- Detached from every aura, even before the first button is made. A holder
+  -- with physical pixel units is shared by the sample and its measuring frame.
+  local probe = {}
+  local function MarkFont(text)
+    if text:SetFont(STANDARD_TEXT_FONT, 12, "") == false then error("marker font") end
+    text:SetWidth(0)
+    text:SetWordWrap(false)
+    text:SetJustifyH("RIGHT")
+  end
+
+  local function Fill(n)
+    return ("|TInterface\\Buttons\\WHITE8X8:1:%d|t"):format(n)
+  end
+
+  local function Extent(value)
+    probe.text:SetText(value)
+    local width = probe.ruler:GetWidth()
+    if issecretvalue(width) or type(width) ~= "number" or not (width >= 0 and width < math.huge) then
+      error("marker calibration unavailable")
+    end
+    if width < 15.999 then error("invalid marker span") end
+    return math.max(0, width - 16)
+  end
+
+  local function Measure(pixels, block)
+    local px = D.CarrierPixelScale(UIParent)
+    if not px or not (px > 0 and px < math.huge) then return end
+    if not probe.holder then probe.holder = Layer(UIParent) end
+    local holder = probe.holder
+    holder:SetAlpha(0)
+    holder:SetScale(1 / px)
+    Point(holder, "TOPRIGHT", UIParent, "TOPRIGHT", 0, 0)
+    if not probe.text then probe.text = holder:CreateFontString(nil, "BACKGROUND") end
+    if not probe.ruler then probe.ruler = CreateFrame("Frame", nil, holder) end
+    local text, ruler = probe.text, probe.ruler
+    MarkFont(text)
+    text:ClearAllPoints()
+    text:SetPoint("TOPRIGHT", holder, "TOPRIGHT", 0, 0)
+    ruler:EnableMouse(false)
+    ruler:SetHeight(1)
+    ruler:ClearAllPoints()
+    -- Keep a blank sample clear of minimum frame width rounding.
+    ruler:SetPoint("LEFT", text, "LEFT", -8, 0)
+    ruler:SetPoint("RIGHT", text, "RIGHT", 8, 0)
+    local blank = Extent("")
+    -- A markup unit need not render as exactly one pixel. Estimate its
+    -- scale on the detached ruler, then compare nearby integer lengths.
+    local n, filled = pixels, Extent(Fill(pixels))
+    local span = filled - blank
+    if span <= 0 then return nil, "no measured width" end
+    local residual = math.abs(span - pixels)
+    if residual > 0.0001 then
+      local center = math.floor(pixels * pixels / span + 0.5)
+      for candidate = math.max(5, center - 3), math.min(2044, center + 3) do
+        local extent = Extent(Fill(candidate))
+        local err = math.abs(extent - blank - pixels)
+        if err < residual then n, filled, residual = candidate, extent, err end
+      end
+    end
+    -- Only occupied buttons contribute this error. The prefix and art
+    -- divide it by 2*block, and at most seven icons precede visible icon
+    -- eight. Stay below 7/32 pixel there, keeping clearance on short steps.
+    if residual > math.min(block / 16, pixels / (20 * block)) then return nil, "width out of range" end
+    local shorter = Extent(Fill(n - 4))
+    local longer = Extent(Fill(n + 4))
+    local repeatWidth = Extent(Fill(n))
+    local empty = Extent("")
+    -- A clipped or constant ruler cannot establish the marker length.
+    -- Keep the empty baseline strict because every idle button uses it.
+    if math.abs(empty - blank) > 0.0001 or math.abs(repeatWidth - filled) > 0.0001
+      or math.abs(filled - shorter - 4) > 2 or math.abs(longer - filled - 4) > 2 then return nil, "unstable or clipped ruler" end
+    return blank, D.GateFormatter(0, nil, Fill(n))
+  end
+
+  function Layout.Calibrate(s, region, pitch)
+    local scale = D.CarrierPixelScale(region)
+    if not scale or not (scale > 0 and scale < math.huge) then return nil, "row scale" end
+    local step = pitch * scale
+    if not (step >= 2 and step < 255) or math.abs(step - math.floor(step + 0.5)) > 0.0001 then
+      return nil, "row pitch"
+    end
+    -- Keep the markup below 2,048 pixels, including room for font padding.
+    -- At 44 pixels per cell this gives a 16-entry block and a 1,408 px mark.
+    local pixels = math.floor(step + 0.5)
+    local block, reason = 16, "marker calibration"
+    while block >= 4 do
+      if 2 * block * pixels <= 2040 then
+        local ok, blank, formatter = pcall(Measure, 2 * block * pixels, block)
+        if not ok then return nil, "ruler or formatter refused" end
+        if not blank and formatter then reason = formatter end
+        if blank and formatter then
+          s.pitch, s.scale, s.block = pitch, scale, block
+          s.blank, s.formatter = blank, formatter
+          return true
+        end
+      end
+      block = block / 2
+    end
+    return nil, reason
+  end
+
+  function Layout.Origin(s, group, region, height)
+    local frame, point, x, y = D.SharedRowOrigin(group, region, height)
+    if not frame or D.CarrierPixelScale(s.start) ~= s.scale or D.CarrierPixelScale(region) ~= s.scale then
+      return nil, "row origin or scale"
+    end
+    Point(s.start, "TOPRIGHT", frame, point, x, y)
+    return true
+  end
+
+  -- Keep the origin and block start separate. Linking both to the same
+  -- frame would force all ten markers to wait for the previous entry.
+  -- Neither a marker nor its holder needs a roster rebind.
+  function Layout.Mark(result, entry, native, index)
+    local s = result.shared
+    local holder, text = native.memberMarkHolder, native.gateText
+    holder:SetScale(1 / s.scale)
+    holder:SetSize(1, 1)
+    holder:SetAlpha(0)
+    if not entry.base then entry.base = Layer(s.start) end
+    Point(holder, "TOPRIGHT", entry.base, "TOPRIGHT", 0, 0)
+    MarkFont(text)
+    text:ClearAllPoints()
+    if index == 1 then
+      text:SetPoint("TOPRIGHT", holder, "TOPRIGHT", 0, 0)
+    else
+      text:SetPoint("TOPRIGHT", entry.buttons[index-1].gateText, "TOPLEFT", s.blank, 0)
+    end
+    text:Show()
+    native.button:SetApplicationCount(text, {formatter = s.formatter})
+
+    -- Native local motion is doubled. Average it with the doubled prefix.
+    local mid, box = native.gateClip, native.box
+    mid:SetClipsChildren(false)
+    mid:ClearAllPoints()
+    mid:SetHeight(1)
+    mid:SetPoint("TOPLEFT", entry.origin, "TOPRIGHT", -11 * s.pitch, 0)
+    mid:SetPoint("TOPRIGHT", native.button, "TOPRIGHT", 11 * s.pitch, 0)
+    box:ClearAllPoints()
+    if box.SetRoundLayoutToNearestPixel then box:SetRoundLayoutToNearestPixel(true) end
+    box:SetSize(result.width, result.height)
+    box:SetPoint("TOPRIGHT", mid, "TOP", 0, 0)
+  end
+
+  function Layout.Finish(s, entry)
+    assert(#entry.buttons == 10, "unexpected button count")
+    local spans = {[1] = entry.buttons[10].gateText}
+    local n = 2
+    while n < s.block do
+      spans[n] = Layer(s.start)
+      n = n * 2
+    end
+    spans[s.block] = entry.finish
+    entry.spans = spans
+  end
+
+  -- Average the previous two independent intervals at each level. For an
+  -- interval extending past the start of this block, use the block's origin
+  -- in place of the missing half. Each completed total is at twice the
+  -- display pitch, including short final blocks. Padding cancels at TOP.
+  local function Append(entry, last, edge, base, corner, block, index, s)
+    Point(entry.base, "TOPRIGHT", base, corner, 0, 0)
+    Point(entry.origin, "TOPRIGHT", last, edge, 0, 0)
+    local n, anchor, shift = 1, "TOPLEFT", s.blank / s.scale
+    local pad = (10 * s.block + 1) * s.pitch
+    while n < s.block do
+      local span = entry.spans[n*2]
+      local other, side, x = base, corner, pad
+      if index > n then
+        other, side, x = block[index-n].spans[n], anchor, shift + pad
+      end
+      -- The scale, block size and left input are fixed for this cell.
+      -- Reuse both anchors if the same interval still precedes it.
+      if span.faPrefixFrom ~= other then
+        span.faPrefixFrom = nil
+        span:ClearAllPoints()
+        span:SetHeight(1)
+        span:SetPoint("TOPLEFT", entry.spans[n], anchor, shift - pad, 0)
+        span:SetPoint("TOPRIGHT", other, side, x, 0)
+        span.faPrefixFrom = other
+      end
+      n, anchor, shift = n * 2, "TOP", 0
+    end
+  end
+
+  function Layout.Place(result, s, i)
+    local last, edge = s.ends[i-1], "TOPRIGHT"
+    if result.shown then
+      local block, count, base, corner, band = {}, 0
+      for _, unit in ipairs(result.units) do
+        local entry = result.entries[unit]
+        if entry and entry.active then
+          -- Partition by public unit token, not by visible head count.
+          -- Losing raid3 must not move raid17 into the preceding block.
+          if not entry.band then
+            local slot = tonumber(unit:match("^raid(%d+)$")) or 1
+            entry.band = math.floor((slot - 1) / s.block)
+          end
+          if entry.band ~= band then count, band = 0, entry.band end
+          if count == 0 then base, corner = last, edge end
+          count = count + 1
+          block[count] = entry
+          Append(entry, last, edge, base, corner, block, count, s)
+          last, edge = entry.finish, "TOP"
+          if count == s.block then count = 0 end
+        end
+      end
+    end
+    Point(s.ends[i], "TOPRIGHT", last, edge, 0, 0)
+  end
+end
+
+-- A compatible Smart Group row needs one native list per unit, with an
+-- independent filter group per selector. The unit still owns its native
+-- buttons and the normal roster path still supplies member names.
+do
+  local active = {}
+  -- A snapshot of the addon's own tracking state. No native aura, text
+  -- or layout reads and no request to register, enable or refresh a list.
+  function WeakAuras.GetSharedTrackerStatus(id)
+    local group=WeakAuras.GetData(id)
+    if not group then return "Group not found" end
+    local parent=WeakAuras.GetRegion(id)
+    local s=parent and parent.faMemberReaders
+    if s and s.blocked then
+      return "Sharing stopped - "..(s.reason or "reader setup or refresh")
+    end
+    if WeakAuras.IsOptionsOpen() then return "Editor open - check again after closing" end
+    if not s then
+      local ok,eligible,why,i=pcall(D.SharedCloneLayout,group)
+      if not ok then return "Layout check unavailable" end
+      if not eligible then
+        return "Using separate readers - "..(why or "layout")..(i and (" #"..i) or "")
+      end
+      if not parent or not parent.toShow then return "Tracker not active" end
+      -- The parent can be shown just for prewarming in an excluded zone.
+      local loaded, ordinary = 0, 0
+      for index=1,8 do
+        local child=group.controlledChildren[index]
+        if WeakAuras.IsAuraLoaded(child) then loaded=loaded+1 end
+        local region=WeakAuras.GetRegion(child)
+        local row=region and region.faGroupClones
+        if row and row.shown and not row.shared then ordinary=ordinary+1 end
+      end
+      if ordinary>0 then return ("Using separate readers - %d active filters"):format(ordinary) end
+      if loaded==0 then return "Tracker inactive - no spell filters loaded (check Load settings)" end
+      return ("Waiting for readers - %d of 8 spell filters loaded"):format(loaded)
+    end
+    if not next(s.rows) then return "Shared readers parked" end
+    local hosts,filters=0,0
+    for _,b in pairs(s.buckets) do
+      if b.host.faPending~=nil then return "Reader update pending" end
+      if b.host.faEnabled and b.n>0 then
+        hosts,filters=hosts+1,filters+b.n
+      end
+    end
+    if hosts==0 then return "No active shared readers" end
+    if hosts==1 then return ("Shared - 1 reader, %d filters"):format(filters) end
+    return ("Shared - %d readers, %d filters"):format(hosts,filters)
+  end
+
+  local function Retire(s)
+    local clean = pcall(s.start.Hide, s.start)
+    if not clean then pcall(Alpha,s.start,0) end
+    for _, b in pairs(s.buckets) do
+      if not pcall(Bind,b.host,false) then clean=false end
+    end
+    if clean and s.retry then
+      s.retry:UnregisterAllEvents()
+      s.retry:SetScript("OnEvent",nil)
+      s.retry=nil
+    elseif not clean and not s.retry then
+      s.retry=CreateFrame("Frame")
+      s.retry:SetScript("OnEvent",function() Retire(s) end)
+      s.retry:RegisterEvent("PLAYER_REGEN_ENABLED")
+      s.retry:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
+      s.retry:RegisterEvent("PLAYER_ENTERING_WORLD")
+    end
+  end
+
+  local function Detach(r)
+    r.entries,r.ordinaryEntries,r.placed=r.ordinaryEntries,nil,nil
+    r.shared,r.selector=nil,nil
+  end
+
+  -- Never position a shared suffix after an ordinary selector. If a write
+  -- fails, stop the entire lane and rebuild live siblings from their public
+  -- rosters. The failing caller performs its own normal refresh or hide.
+  function Readers.Abort(s, caller, reason)
+    if s.blocked then Retire(s); return end
+    s.reason=s.reason or reason or "reader setup or refresh"
+    s.blocked,s.cancelled=true,true
+    active[s.id]=nil
+    Retire(s)
+    local rows=s.rows
+    s.rows={}
+    for _,r in pairs(rows) do Detach(r) end
+    for _,r in pairs(rows) do
+      if r~=caller and r.shown and r.units then
+        local measured,growth,spacing=pcall(D.FlowGrowth,r.data)
+        if measured and growth=="LEFT" and spacing then
+          r.spacing=spacing
+          r.step=math.max(1,r.width+spacing)
+          r.generation=r.generation+1
+        end
+        local ok, restored=pcall(Readers.Ordinary,r.region,r.data,r.units,true,{complete=r.complete},true)
+        if not ok or not restored then
+          pcall(D.HideGroupClones,r.region)
+          local state=r.region.faGroupRosterState
+          if state then state.ready=false; state.info=nil end
+        end
+      end
+    end
+  end
+
+  local function Compatible(s,group)
+    if not group or not D.SharedCloneLayout(group) then return false end
+    for i=1,8 do
+      if s.members[i]~=group.controlledChildren[i] then return false end
+    end
+    return true
+  end
+
+  -- A live edit can change a sibling to another trigger type entirely.
+  -- Check this before the normal display dispatcher chooses a renderer.
+  function D.CheckMemberReaders(data)
+    local s=active[data.id] or active[data.parent]
+    if s then
+      local ok,compatible=pcall(Compatible,s,WeakAuras.GetData(s.id))
+      if not ok or not compatible then Readers.Abort(s,nil,"layout or settings changed") end
+    end
+  end
+
+  function D.MemberReaderScaleChanged()
+    for id,s in pairs(active) do
+      local _,r=next(s.rows)
+      if not r or s.busy or D.CarrierPixelScale(r.region)~=s.scale then
+        Readers.Abort(s,nil,"UI scale changed")
+      else
+        local ok,valid=pcall(Layout.Origin,s,WeakAuras.GetData(id),r.region,r.height)
+        if not ok or not valid then Readers.Abort(s,nil,"row position after scale change") end
+      end
+    end
+  end
+
+  local function State(r)
+    local group=D.FlowGroup(r.data)
+    local parent=group and WeakAuras.GetRegion(group.id)
+    if not parent then return end
+    local s=parent.faMemberReaders
+    if s and s.blocked then return end
+    local eligible=r.dx==-1 and r.width==42 and r.height==42 and not r.needFacts
+      and not r.perUnit and not r.centered and r.filter=="HELPFUL"
+      and r.candidates and r.candidates.includeSpellIDs and next(r.candidates.includeSpellIDs)
+      and D.SharedCloneLayout(group)
+    local i
+    if eligible then
+      for k=1,8 do if group.controlledChildren[k]==r.data.id then i=k; break end end
+    end
+    if not i then
+      if s and next(s.rows) then Readers.Abort(s,r) end
+      return
+    end
+    -- During a partial import a sibling may already own ordinary lists.
+    -- Keep the whole row ordinary until all those entries have parked.
+    for k=1,8 do
+      local peer=WeakAuras.GetRegion(group.controlledChildren[k])
+      local other=peer and peer.faGroupClones
+      if other and other.shown and not other.shared then
+        if s and next(s.rows) then Readers.Abort(s,r) end
+        return
+      end
+    end
+    local clip=D.FlowClipParent(r.data,r.region)
+    if not clip then error("missing group clip") end
+    if not s then
+      s={start=Layer(clip),clip=clip,id=group.id,members={},ends={},rows={},cells={},buckets={}}
+      parent.faMemberReaders=s
+      s.reason="row frame setup"
+      s.start:Hide()
+      if s.start.SetRoundLayoutToNearestPixel then s.start:SetRoundLayoutToNearestPixel(true) end
+      s.reason="ruler setup"
+      local measured,why=Layout.Calibrate(s,r.region,r.step)
+      if not measured then s.reason=why; error("layout unavailable") end
+      s.reason="row anchors"
+      s.ends[0]=s.start
+      for k=1,8 do
+        s.members[k]=group.controlledChildren[k]
+        s.cells[k]={}
+        s.ends[k]=Layer(s.start)
+        Point(s.ends[k],"TOPRIGHT",s.ends[k-1],"TOPRIGHT",0,0)
+      end
+    end
+    if s.clip~=clip or s.pitch~=r.step or s.rows[i] or s.blocked then error("row changed") end
+    if s.start:GetParent()~=clip or r.region:GetParent()~=clip or not Layout.Origin(s,group,r.region,r.height) then
+      error("row origin unavailable")
+    end
+    if s.members[i]~=r.data.id then error("member order changed") end
+    s.reason=nil
+    active[s.id]=s
+    r.ordinaryEntries,r.entries=r.entries,s.cells[i]
+    r.shared,r.selector=s,i
+    r.sharedStyle=r.sharedStyle or {}
+    s.rows[i]=r
+    return s
+  end
+
+  -- Native initialization can swallow an error. Verify every completed
+  -- button and drop the callback's references to display and roster data.
+  local function Initializer(token)
+    return function(button)
+      local e=token.entry
+      if not e then return end
+      local k=#e.buttons+1
+      local native=D.BuildNativeButton(e.host,button,true,nil,true,true)
+      e.buttons[k]=native
+      Style(token.result,e,native)
+      Layout.Mark(token.result,e,native,k)
+      token.done=token.done+1
+    end
+  end
+
+  local function PrepareCell(r,unit)
+    local s,i=r.shared,r.selector
+    local e=r.entries[unit]
+    if not e then
+      local b=s.buckets[unit]
+      if not b then
+        local host,opted=D.CreateAuraContainer(s.start,D.FlowGroup(r.data),true,"shared group clones")
+        b={host=host,n=0,owner=s}
+        s.buckets[unit]=b
+        host:SetEnabled(false)
+        if not opted then error("no layout template") end
+        host:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
+        host:SetUnit(unit)
+        Point(host,"TOPRIGHT",s.start,"TOPRIGHT",0,0)
+        host:SetFlowLayoutAxis(AnchorUtil.FlowLayoutAxis.Horizontal)
+        host:SetFlowLayoutAnchorPoint("TOPRIGHT")
+        host:SetFlowLayoutGrowthDirection(AnchorUtil.FlowDirection.Left,AnchorUtil.FlowDirection.Down)
+      end
+      e={unit=unit,host=b.host,bucket=b,origin=Layer(s.start),finish=Layer(s.start),buttons={},key="g"..i}
+      r.entries[unit]=e
+      local token={result=r,entry=e,done=0}
+      local ok=pcall(e.host.AddAuraGroup,e.host,e.key,r.filter,{
+        maxFrameCount=10,candidateFilters=r.candidates,sortMethod=r.sortMethod,sortDirection=r.sortDirection,
+        layout={elementWidth=s.pitch*2+1,elementHeight=0,elementSpacing=-1,layoutIndex=i,forceNewLine=true,groupLineSpacing=0},
+        initializeFrame=Initializer(token)
+      })
+      token.entry,token.result=nil,nil
+      if not ok or token.done~=10 or #e.buttons~=10 then error("incomplete shared buttons") end
+      Layout.Finish(s,e)
+      e.enabled,e.fresh=true,true
+      b.n=b.n+1
+    elseif e.style~=r.sharedStyle then
+      e.host:SetAuraGroupCandidateFilters(e.key,r.candidates)
+      for k,n in ipairs(e.buttons) do Style(r,e,n); Layout.Mark(r,e,n,k) end
+    end
+    e.generation,e.style=r.generation,r.sharedStyle
+    return e
+  end
+
+  local function Enable(e,on,refresh)
+    local b=e.bucket
+    if e.enabled~=on then
+      e.host:SetAuraGroupEnabled(e.key,on)
+      e.enabled=on
+      b.n=b.n+(on and 1 or -1)
+      refresh=false
+    end
+    if b.owner.cancelled then error("reader retired") end
+    Bind(e.host,b.n>0,refresh and not e.fresh)
+    e.fresh=nil
+    if e.host.faPending~=nil or e.host.faEnabled~=(b.n>0) then error("reader change refused") end
+    e.active=on
+  end
+
+  local function ParkRow(r)
+    local s,i=r.shared,r.selector
+    for _,e in pairs(r.entries) do if e.active then Enable(e,false) end end
+    Point(s.ends[i],"TOPRIGHT",s.ends[i-1],"TOPRIGHT",0,0)
+    s.rows[i]=nil
+    Detach(r)
+    if not next(s.rows) then active[s.id]=nil; s.start:Hide() end
+  end
+
+  function Readers.Release(r)
+    local s=r.shared
+    if not s then return end
+    if s.busy then Readers.Abort(s,r,"nested release"); return end
+    s.busy=true
+    local ok=pcall(ParkRow,r)
+    s.busy=nil
+    if not ok or s.cancelled then Readers.Abort(s,r,"parking readers") end
+  end
+
+  local function Update(r,units,shown,info,force)
+    local s=r.shared or State(r)
+    if not s then return false end
+    if s.busy then s.cancelled=true; error("nested member update") end
+    s.busy=true
+    -- Disabling a native group releases its assigned buttons and clears
+    -- their text. An absent member therefore occupies zero width. Keep
+    -- the existing anchors for any ordered subset, including reappearances.
+    local placed,index=r.placed,1
+    local change=not placed or r.shown~=shown
+    r.shown,r.complete=shown,info and info.complete==true
+    r.maxUnitCount=r.complete and #units or nil
+    r.visit=(r.visit or 0)+1
+    for _,unit in ipairs(units) do
+      local e=PrepareCell(r,unit)
+      local replace=force==true or type(force)=="table" and force[unit]
+      local restyled=e.labelStyle~=r.sharedStyle
+      if not e.active or replace or restyled then
+        e.labelGeneration=r.generation
+        RefreshEntryLabels(r,e,nil,restyled)
+        e.labelStyle=r.sharedStyle
+      end
+      if not change then
+        while index<=#placed and placed[index]~=unit do index=index+1 end
+        change=index>#placed
+        index=index+1
+      end
+      e.visit=r.visit
+      Enable(e,shown,replace)
+      if s.cancelled then error("roster changed while binding") end
+    end
+    for _,e in pairs(r.entries) do if e.active and e.visit~=r.visit then Enable(e,false) end end
+    r.units=units
+    if change then
+      Layout.Place(r,s,r.selector)
+      -- Return to normal row coordinates for the flow manager.
+      local mid=r.memberMid
+      if not mid or mid.faMemberEnd~=s.ends[r.selector] then
+        mid=Layer(s.start)
+        mid:SetHeight(1)
+        mid:SetPoint("TOPLEFT",s.ends[r.selector],"TOPRIGHT",-20,0)
+        mid:SetPoint("TOPRIGHT",s.start,"TOPRIGHT",20,0)
+        mid.faMemberEnd=s.ends[r.selector]
+        r.memberMid=mid
+      end
+      Point(r.edge,"TOPLEFT",mid,"TOP",0,0)
+      r.placed=units
+    end
+    s.start:Show()
+    s.busy=nil
+    if s.cancelled then error("roster changed during setup") end
+    return true
+  end
+
+  function Readers.Refresh(r,units,shown,info,force)
+    local state=r.region.faGroupRosterState
+    local epoch=state and state.epoch
+    local ok,handled=pcall(Update,r,units,shown,info,force)
+    if ok then return handled end
+    local group=D.FlowGroup(r.data)
+    local parent=group and WeakAuras.GetRegion(group.id)
+    local s=r.shared or parent and parent.faMemberReaders
+    if s then
+      s.busy=nil
+      local why=not next(s.buckets) and "row origin or container" or "reader setup or refresh"
+      Readers.Abort(s,r,why)
+    end
+    if state and (state.epoch~=epoch or state~=r.region.faGroupRosterState or not r.region:IsShown()) then
+      return true
+    end
+    return false
+  end
 end
 
 local function Prepare(result, unit)
@@ -529,6 +1114,8 @@ end
 
 function D.ConfigureGroupClones(region, data)
   local result = Result(region)
+  Readers.Release(result)
+  D.CheckMemberReaders(data)
   result.root:Hide()
   result.shown, result.units, result.facts = false, nil, nil
   if D.GroupCloneFacts then D.GroupCloneFacts(region,nil) end
@@ -606,6 +1193,9 @@ function D.ConfigureGroupClones(region, data)
   result.nameScratch=result.rosterDemand and result.rosterDemand.name and {} or nil
   result.hasCountText = next(result.countFields)~=nil
   result.needFacts = t.useGroup_count or t.useMatch_count or t.useMatchPerUnit_count or result.sortByID or result.hasCountText or result.timePreference
+  result.sharedStyle = nil
+  result.memberCandidate = not result.needFacts and not result.perUnit and result.dx==-1
+    and t.unit=="group" and t.debuffType=="HELPFUL" and D.FlowGroup(data)~=nil
   result.generation = result.generation+1
   return true
 end
@@ -613,6 +1203,7 @@ end
 function D.HideGroupClones(region)
   local result = region.faGroupClones
   if not result then return true end
+  Readers.Release(result)
   result.shown, result.units, result.facts = false, nil, nil
   result.root:Hide()
   if result.origin then Point(result.edge,"TOPLEFT",result.origin,"TOPLEFT",0,0) end
@@ -623,9 +1214,17 @@ function D.HideGroupClones(region)
   return ok
 end
 
-function D.RefreshGroupClones(region, data, units, shown, info, force)
+function D.RefreshGroupClones(region, data, units, shown, info, force, worldReads, ids)
   local result = region.faGroupClones
   if not result or result.data~=data then D.ConfigureGroupClones(region,data); result=region.faGroupClones end
+  -- SharedCloneLayout is suspended in 1.4.68. Keep its diagnostics on
+  -- request, but skip evaluating all siblings again on each roster change.
+  -- Restore the Readers.Refresh dispatch here only with a verified layout.
+  return Readers.Ordinary(region,data,units,shown,info,force,worldReads,ids)
+end
+
+function Readers.Ordinary(region,data,units,shown,info,force,worldReads,ids)
+  local result=region.faGroupClones
   result.root:Show()
   Alpha(result.root,0)
   result.shown, result.complete = shown, info and info.complete==true
@@ -638,10 +1237,22 @@ function D.RefreshGroupClones(region, data, units, shown, info, force)
     local entry = Prepare(result,unit)
     local replace = force==true or type(force)=="table" and force[unit]
     if result.rosterDemand then
-      local restyled=entry.labelGeneration~=result.generation
+      local restyled=entry.labelPending or entry.labelGeneration~=result.generation
       if not entry.active or replace or restyled then
         entry.labelGeneration=result.generation
-        RefreshEntryLabels(result,entry,nil,restyled or newSize and result.rosterDemand.size)
+        local reads
+        if worldReads and not worldReads.worldPass.interrupted then
+          local guid = ids[unit]
+          if guid and guid ~= "" and not restyled and not entry.active and entry.host.faPending == nil then
+            local identity = worldReads.members[unit]
+            if not identity then identity = {}; worldReads.members[unit] = identity end
+            if identity.guid ~= guid then identity.guid, identity.generation = guid, nil end
+            reads = worldReads
+          else
+            worldReads.generation = worldReads.generation + 1
+          end
+        end
+        RefreshEntryLabels(result,entry,nil,restyled or newSize and result.rosterDemand.size,reads)
       elseif newSize and result.rosterDemand.size then RefreshEntryLabels(result,entry,"size",true) end
     end
     entry.active, entry.visit = true,result.visit
@@ -664,7 +1275,21 @@ function D.CountGroupClones(region)
   local result=region.faGroupClones
   local allocated,enabled=0,0
   if result then
-    for _,entry in pairs(result.entries) do
+    local shared=result.shared
+    if shared then
+      for i=1,result.selector do
+        if shared.rows[i] then
+          if i==result.selector then
+            for _,b in pairs(shared.buckets) do
+              allocated=allocated+1
+              if b.host.faEnabled then enabled=enabled+1 end
+            end
+          end
+          break
+        end
+      end
+    end
+    for _,entry in pairs(result.ordinaryEntries or result.entries) do
       if entry.host then allocated=allocated+1; if entry.host.faEnabled then enabled=enabled+1 end end
       if entry.erase then allocated=allocated+1; if entry.erase.faEnabled then enabled=enabled+1 end end
       if entry.zeroErase then allocated=allocated+1; if entry.zeroErase.faEnabled then enabled=enabled+1 end end

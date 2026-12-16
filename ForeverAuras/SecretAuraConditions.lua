@@ -959,12 +959,16 @@ function Display.SetConditionProperty(region, property, ...)
   end
   -- While access to the native buttons is denied the values below are not
   -- applied; RefreshConditionAppearance applies them once access returns.
-  if InCombatLockdown() or C_Secrets.ShouldAurasBeSecret() then
+  local deferred = InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()
+  if deferred then
     region.secretAuraConditionDirty = true
     pendingAppearance[region] = true
   end
   for _, instance in ipairs(native.instances) do
-    for _, button in ipairs(instance.buttons) do ApplyProperty(button, native.data, property, value, region.secretAuraConditionValues) end
+    -- These are the live buttons. Missing samples below still paint immediately.
+    if not deferred then
+      for _, button in ipairs(instance.buttons) do ApplyProperty(button, native.data, property, value, region.secretAuraConditionValues) end
+    end
     -- The Missing look follows the same non-aura conditions.
     local missing = instance.single and instance.single.missing
     if missing and missing.native then
@@ -1126,6 +1130,12 @@ function Display.StyleNativeConditionIndicators(native, data)
     elseif button.AddPandemicRegion then
       button:AddPandemicRegion(holder)
     end
+  end
+  -- First-time setup without conditions needs no highlight frame. Reused
+  -- overlays still follow the normal reset, positioning and level updates.
+  if not native.conditionOverlay and (not data.conditions or not next(data.conditions)) then
+    if native.preview then Display.UpdateConditionPreview(native, data, 6) end
+    return
   end
   -- Highlight textures must be above the icon and swipe. The button itself is
   -- below both; placing textures there hid thin borders and exposed only overflow.

@@ -881,6 +881,7 @@ Upgrade your version of WeakAuras or wait for next release before installing thi
 	L["Toggle the visibility of all non-loaded displays"] = "Toggle the visibility of all non-loaded displays"
 	L["Toggle the visibility of this display"] = "Toggle the visibility of this display"
 	L["Tooltip Content"] = "Tooltip Content"
+	L["Allow Cooldown Pings"] = "Allow Cooldown Pings"
 	L["Tooltip on Mouseover"] = "Tooltip on Mouseover"
 	L["Tooltip Pattern Match"] = "Tooltip Pattern Match"
 	L["Tooltip Text"] = "Tooltip Text"

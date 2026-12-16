@@ -37,7 +37,7 @@ end
 
 local function ExplicitlyShown(region)
   local ok, shown = pcall(region.IsShown, region)
-  return ok and not issecretvalue(shown) and shown
+  if ok and not issecretvalue(shown) then return shown end
 end
 
 local function HasOrdinary(region)
@@ -79,6 +79,7 @@ local knownErrors = {
   ["target fallback visibility refused"]=true, ["target fallback picture unavailable"]=true,
   ["target artwork placement refused"]=true, ["grid font unavailable"]=true,
   ["grid template refused"]=true, ["grid membership changed"]=true, ["grid changed"]=true,
+  ["grid layer unavailable"]=true, ["grid frame level changed"]=true, ["grid frame strata changed"]=true,
   ["target cells moved"]=true, ["grid owner changed"]=true, ["row commit restricted"]=true,
   ["group replaced during construction"]=true, ["group frame unavailable"]=true,
   ["group frame changed"]=true, ["group frame already owned"]=true,
@@ -97,7 +98,7 @@ end
 
 local function Exclude(group, reason, member, err)
   if excluded[group] then return end
-  if group.regionType == "dynamicgroup" and group.parent and group.grow == "GRID" then
+  if group.regionType == "dynamicgroup" and group.grow == "GRID" then
     local detail = PublicError(err)
     if detail then reason = reason .. " / " .. detail end
     if type(member) == "string" then reason = reason .. " (" .. member .. ")" end
@@ -168,7 +169,8 @@ local function RefreshRankFilter(owner)
     owner.rankIDs = filters.includeSpellIDs
   end
   if not next(owner.pendingNames) then owner.pendingNames, owner.rankIDs, owner.groupKey = nil, nil, nil end
-  if not row.complete then Commit(row) end
+  if row.late and row.parked then QueueLate(row.late)
+  elseif not row.complete then Commit(row) end
 end
 
 local function RunRankUpdate()
@@ -343,7 +345,7 @@ Stop = function(row, skip, reason, member, err)
   end
   row.host = nil
   rows[row.id] = nil
-  if row.plan.target then
+  if row.slots then
     local stage = row.complete and "shared reader stopped: " or "shared reader setup stopped: "
     if row.failureReason then reason = reason .. " / " .. row.failureReason end
     Exclude(row.group, stage .. reason, row.failureMember or member, err)
@@ -636,7 +638,7 @@ end
 
 -- A Dynamic Group owns the public control points. The shared host follows
 -- the group, while every button follows its own member at its original size.
-local function GridParent(host, region, data, inherited)
+local function GridParent(host, region, data, inherited, checkLayout)
   local points = host.controlledChildren[data.id]
   local cp = points and points[""]
   local entry = cp and cp.regionData
@@ -646,7 +648,11 @@ local function GridParent(host, region, data, inherited)
     or region:GetParent() ~= cp or cp:GetParent() ~= host then error("grid control point owner changed") end
   if cp:GetScale() ~= 1 or region:GetScale() ~= 1 then error("grid cell scale differs from one") end
   if cp:GetAlpha() ~= 1 or region:GetAlpha() ~= 1 then error("grid cell alpha differs from one") end
-  if not region.toShow or not ExplicitlyShown(cp) or not ExplicitlyShown(region) then error("grid cell is not shown") end
+  local shown = ExplicitlyShown(cp)
+  if not region.toShow or not ExplicitlyShown(region) then error("grid cell is not shown") end
+  -- Only an explicit false from our own control point is repairable.
+  if not shown and not (checkLayout and shown == false) then error("grid cell is not shown") end
+  return shown
 end
 
 -- A child can be removed while its whole parent is invisible without a
@@ -787,14 +793,15 @@ local function InstallSlot(row, owner, index)
   if Display.UsesRankSpellIDs(trigger) then WatchPendingNames(owner, key, filters.includeSpellIDs) end
 end
 
-local function CheckSlots(row, host, resume)
+local function CheckSlots(row, host, resume, checkLayout)
   local plan, reason, member = Display.SharedGridPlan(row.group)
   if not plan then
     row.failureReason, row.failureMember = reason, member
     error("grid membership changed")
   end
   assert(#plan.members == row.count and plan.target == row.plan.target and row.viewport:GetParent() == host, "grid changed")
-  if row.plan.target then
+  local misplaced
+  if row.plan.target and not resume then
     local stable, moved = TargetPlacementMatches(row, host)
     if not stable then row.failureMember = moved; error("target cells moved") end
   end
@@ -807,16 +814,44 @@ local function CheckSlots(row, host, resume)
     else
       ownershipOK = owners[region] == owner and not HasOrdinary(region)
     end
-    if owner.data ~= data or not ownershipOK or not IsLive(owner)
-      or (resume and not owner.resumed) or region:GetFrameStrata() ~= owner.strata
-      or region:GetFrameLevel() ~= owner.level then
+    if owner.data ~= data or not ownershipOK or not IsLive(owner) or (resume and not row.late and not owner.resumed) then
       row.failureMember = data.id
       error("grid owner changed")
     end
-    if row.plan.target then row.failureMember = data.id end
-    GridParent(host, region, data)
+    if row.plan.target or resume then row.failureMember = data.id end
+    if resume then
+      local shown = GridParent(host, region, data, false, checkLayout)
+      local strata, level = region:GetFrameStrata(), region:GetFrameLevel()
+      if issecretvalue(strata) or issecretvalue(level) or not strata or not level then error("grid layer unavailable") end
+      if not shown then
+        misplaced = true
+      elseif strata ~= owner.strata then
+        if not checkLayout then error("grid frame strata changed") end
+        misplaced = true
+      elseif level ~= owner.level then
+        if not checkLayout then error("grid frame level changed") end
+        misplaced = true
+      end
+    else
+      if region:GetFrameStrata() ~= owner.strata or region:GetFrameLevel() ~= owner.level then
+        row.failureMember = data.id
+        error("grid owner changed")
+      end
+      GridParent(host, region, data)
+    end
     row.failureMember = nil
     if pendingRankUpdates[owner] then return false end
+  end
+  if misplaced then return false, true end
+  if resume and row.plan.target then
+    for _, owner in ipairs(row.indices) do
+      local x, y = TargetOffset(row, host, owner.data)
+      if x ~= owner.offsetX or y ~= owner.offsetY then
+        if checkLayout then return false, true end
+        row.failureMember = owner.data.id
+        error("target cells moved")
+      end
+    end
   end
   return true
 end
@@ -899,7 +934,7 @@ local function PositionFlow(row, group, first, parent)
   row.container:SetPoint(row.centred and "TOP" or row.corner, origin, point, x, y)
 end
 
-Commit = function(row, resume)
+Commit = function(row, resume, positioned)
   if row.dead or row.complete and not resume or row.count < #row.plan.members then return end
   if row.late and Restricted() then QueueLate(row.late); return end
   assert(not Restricted(), "row commit restricted")
@@ -915,7 +950,16 @@ Commit = function(row, resume)
     assert(not hosts[parent.region], "group frame already owned")
   end
   if row.slots then
-    if not CheckSlots(row, parent.region, resume) then return end
+    local ready, reposition = CheckSlots(row, parent.region, resume, resume and not positioned and row.parked)
+    if reposition then
+      -- Only a parked, eligible, non-animated grid can get here. Ask its
+      -- own layout to publish the live positions once, before enabling
+      -- anything. Repeat every check, including membership and restrictions.
+      parent.region:PositionChildren()
+      if row.dead or not row.parked or editorOpen then return end
+      return Commit(row, true, true)
+    end
+    if not ready then return end
   elseif not CheckFlow(row, group, resume) then return end
   if not row.slots then PositionFlow(row, group, first, parent) end
   if row.plan.target then
@@ -1091,7 +1135,7 @@ local function TryLate(late)
     FailLate(late, "target setup was superseded")
     return
   end
-  if not row then
+  if not row or row.parked then
     if not late.plan or late.player then
       -- Target layout requires every configured member. A personal grid
       -- uses the current loaded, shown subset, which may change while waiting.
@@ -1145,6 +1189,12 @@ local function TryLate(late)
       local reason, member
       plan, reason, member = Display.SharedGridPlan(group)
       if not plan then FailLate(late, reason or "incompatible target grid", member); return end
+    end
+    if row then
+      -- A complete target grid can return from an instance change. The
+      -- original lists stay live until the parked grid passes every check.
+      Commit(row, true)
+      return
     end
     row = StartRow(group, plan)
     late.row, row.late, row.promotion = row, late, true
@@ -1345,6 +1395,7 @@ function Display.SharedRowFallback(region, data, keepCommitted, reason)
   return HoldWhileRetiring(region, data)
 end
 
+local ParkUnloadedTarget
 function Display.SharedRowRelease(region)
   local pending = waiting[region]
   if pending then
@@ -1356,6 +1407,11 @@ function Display.SharedRowRelease(region)
   -- Resume unloads every trigger before rescanning. Keep ownership until
   -- that batch finishes. A real edit still retires the whole row below.
   if owner.row.parked and not owner.row.dead then owner.resumed = nil; return true end
+  if owner.taken and owner.row.complete and not owner.row.dead and owner.row.plan.target then
+    local ok, parked = pcall(ParkUnloadedTarget, owner.row)
+    if not ok then Stop(owner.row, region, "parking unloaded target grid", owner.data.id, parked); return true end
+    if parked then return true end
+  end
   Stop(owner.row, region, "member released", owner.data.id)
   return true
 end
@@ -1411,6 +1467,35 @@ local function Park(row)
   row.host.faSharedAuraRowMembers = nil
 end
 
+-- A load scan publishes the entire batch before releasing the first
+-- display. Only keep a promoted target grid when every member is now
+-- inactive and has its original ordinary reader. No new pool on reentry.
+ParkUnloadedTarget = function(row)
+  if editorOpen or suspended or Restricted() or row.late or WeakAuras.InstanceType() ~= "none" then return false end
+  for region, owner in pairs(row.members) do
+    local load = owner.data.load
+    if not load or load.use_size == nil then return false end
+    for key, value in pairs(load) do
+      if type(key) == "string" and key:sub(1, 4) == "use_" and key ~= "use_size"
+        and not (key == "use_never" and value == false) then return false end
+    end
+    if Private.loaded[owner.data.id] ~= false or not owner.taken or owners[region] ~= owner
+      or not (region.blizzardAuraDisplay and region.blizzardAuraDisplay.parkedTargetInstances) then return false end
+  end
+  Park(row)
+  local late = {group=row.group, player=false, row=row, plan=row.plan, bound={}}
+  late.advance = function() AdvanceLate(late) end
+  late.wake = function() QueueLate(late) end
+  row.late, lateTargets[row.id] = late, late
+  for region, owner in pairs(row.members) do
+    Display.RestoreTargetOrdinary(region, owner.data, false)
+    owners[region], owner.taken = nil, nil
+    BindLate(late, region)
+  end
+  UpdateEvents()
+  return true
+end
+
 function Display.SharedRowSuspend(forEditor)
   if forEditor then combatLogin = nil end
   suspendReason = suspendReason or (forEditor and "new readers suspended after opening options" or "new readers suspended by combat at login")
@@ -1438,7 +1523,8 @@ function Display.SharedRowResumeEditor()
   for _, row in pairs(rows) do
     if row.parked then
       local ok, err = pcall(Commit, row, true)
-      if not ok or row.parked then Stop(row, nil, "resuming after options", nil, err) end
+      if not ok or (row.parked and not editorOpen) then Stop(row, nil, "resuming after options", nil, err) end
+      if editorOpen then break end
     end
   end
   if not next(rows) then watchWorld, worldReadyAt = false, nil end
@@ -1456,21 +1542,23 @@ function Private.SharedPlayerGridCounts()
   return counts
 end
 
-function WeakAuras.GetSharedTargetStatus(id)
+local function GridStatus(id, targetOnly)
   local group = WeakAuras.GetData(id)
   if not group then return 0, "group not found" end
-  if group.regionType ~= "dynamicgroup" or not group.parent or group.grow ~= "GRID" then
-    return 0, "group is not a nested Dynamic Group grid"
+  if group.regionType ~= "dynamicgroup" or (targetOnly and not group.parent) or group.grow ~= "GRID" then
+    return 0, targetOnly and "group is not a nested Dynamic Group grid" or "group is not a Dynamic Group grid"
   end
   local row = rows[id]
   if row then
+    if row.parked and row.late then return 0, "waiting for unloaded target cells to return" end
     if row.parked then return 0, "shared reader parked for options" end
     if row.complete then return row.count, "shared reader active" end
     return 0, "building shared reader (" .. row.count .. "/" .. #row.plan.members .. " members)"
   end
   local late = lateTargets[id]
   if late then
-    return 0, afterCombat[late] and "waiting for restrictions to end" or "waiting for loaded, positioned target cells"
+    return 0, afterCombat[late] and "waiting for restrictions to end"
+      or (late.player and "waiting for loaded, positioned player cells" or "waiting for loaded, positioned target cells")
   end
   local reason = excluded[group]
   if type(reason) == "string" then return 0, reason end
@@ -1488,6 +1576,14 @@ function WeakAuras.GetSharedTargetStatus(id)
   if first then return 0, first.reason .. " (" .. firstMember .. ")" end
   if suspended then return 0, suspendReason end
   return 0, "no shared setup recorded; " .. ordinary .. " members currently have ordinary readers"
+end
+
+function WeakAuras.GetSharedTargetStatus(id)
+  return GridStatus(id, true)
+end
+
+function WeakAuras.GetSharedGridStatus(id)
+  return GridStatus(id, false)
 end
 
 function Display.SharedRowLogin(inCombat)

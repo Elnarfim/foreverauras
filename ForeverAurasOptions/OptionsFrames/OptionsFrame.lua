@@ -202,6 +202,9 @@ function OptionsPrivate.CreateFrame()
 
     local suspended = OptionsPrivate.Private.PauseAllDynamicGroups()
 
+    -- Release just the first-open preview job's pause inside our own.
+    -- The live grid must have its final positions when Resume checks it.
+    if frame.ReleasePreviewLayout then frame.ReleasePreviewLayout() end
     OptionsPrivate.Private.ClearFakeStates()
 
     for id, data in pairs(OptionsPrivate.Private.regions) do
