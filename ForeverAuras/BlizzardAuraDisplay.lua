@@ -1997,6 +1997,7 @@ function Display.Release(region)
   retryAfterRestrictions[region] = nil
   chainDeferredRetry[region] = nil
   chainOrderWaits[region] = nil
+  region.faTrackerSettleUntil = nil
   -- ForeverAuras (cell chain, dev.41 review): the cancelled job's latch goes
   -- with it (a later request may queue again); the epoch's count and a stop
   -- stay, so an unload does not hand out new attempts.
@@ -2752,7 +2753,9 @@ local function Layout(native, region, data)
   if native.fallbackClipMargin then height = height + 1 + 2 * native.fallbackClipMargin end
   -- Empty native containers are one pixel wide/high. Reserve that pixel after
   -- occupied content too, then subtract it in the anchor chain, without reading sizes.
+  local shared = region.faFrameReader
   container:SetAuraGroupLayout("Auras", {
+    layoutIndex = shared and not shared.dead and shared.lead.region == region and shared.lead.layout.layoutIndex or nil,
     elementWidth = width + (compact and not vertical and spacing + 1 or 0),
     elementHeight = height + (compact and vertical and spacing + 1 or 0),
     elementSpacing = compact and -1 or spacing,
@@ -2760,7 +2763,7 @@ local function Layout(native, region, data)
   container:SetAuraGroupMaxFrameCount("Auras", Display.MaxAuras(data))
 end
 
-local function BuildButton(container, button, withBox, carrierFlow, inFlow, memberMark)
+local function BuildButton(container, button, withBox, carrierFlow, inFlow, memberMark, groupClone)
   local native = {container = container}
   native.button = button
   button:EnableMouse(false)
@@ -2808,7 +2811,11 @@ local function BuildButton(container, button, withBox, carrierFlow, inFlow, memb
   end
   -- SharedCloneLayout accepts only box-relative text and a square border.
   -- An edit needing other anchors uses the ordinary buttons instead.
-  if not memberMark then
+  -- Ordinary group clones create only the anchor frames their artwork
+  -- actually references, in StyleAppearance. A native batch has ten buttons.
+  if groupClone then
+    native.groupClone = true
+  elseif not memberMark then
     for _, area in ipairs({"inner", "outer"}) do
       native[area] = CreateFrame("Frame", nil, button)
       native[area]:SetPoint("CENTER", box, "CENTER")
@@ -2831,12 +2838,14 @@ local function BuildButton(container, button, withBox, carrierFlow, inFlow, memb
   -- Placed like the icons of other displays (not rounded to whole pixels), so rows line up.
   native.icon:SetSnapToPixelGrid(false)
   native.icon:SetTexelSnappingBias(0)
-  button:SetIcon(native.icon)
+  if not memberMark then button:SetIcon(native.icon) end
   native.cooldown = CreateFrame("Cooldown", nil, base, "CooldownFrameTemplate")
   native.cooldown:SetAllPoints(native.icon)
   native.cooldown:SetDrawBling(false)
   native.cooldown:SetHideCountdownNumbers(true)
-  local numbers = native.cooldown:GetCountdownFontString()
+  -- SharedCloneLayout requires custom %p and disables default digits.
+  -- Keep Blizzard's hidden numbers on the cooldown in this layout only.
+  local numbers = not memberMark and native.cooldown:GetCountdownFontString()
   if numbers then
     -- Keep the digits independent of the swipe's frame level. The font string
     -- changes parent before Blizzard adopts the cooldown; it stays on this
@@ -2849,9 +2858,16 @@ local function BuildButton(container, button, withBox, carrierFlow, inFlow, memb
     numbers:SetParent(holder)
     numbers:SetDrawLayer("OVERLAY", 0)
   end
-  button:SetDurationCooldown(native.cooldown)
-  -- Prepare the artwork holder inside native construction, including during combat reloads.
-  Display.ElementHolder(native)
+  if memberMark then
+    -- Shared tracker buttons are styled in this same initializer. StyleAppearance
+    -- registers the icon and swipe. Without an animation the text and border
+    -- frames can be direct children of the same unclipped parent as the icon.
+    native.elements = native.gateClip
+  else
+    button:SetDurationCooldown(native.cooldown)
+    -- Prepare the artwork holder inside native construction, including during combat reloads.
+    Display.ElementHolder(native)
+  end
   return native
 end
 Display.BuildNativeButton = BuildButton
@@ -3392,6 +3408,7 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
   -- Never lose a content retry if a later update fails before visiting
   -- the first protected member (or if an earlier placement is still owed).
   if lockedUnits[region] == "placement" and (unitChanged or changedUnit or removedUnit or not unitFramesByToken) then
+    if Private.HitchCounting and Private.HitchCounting() then native.faUnitRetryNote = "binding after placement" end
     lockedUnits[region] = true
   end
   if native.groupResultOwned then return end -- The aggregate has its own roster subscriptions.
@@ -3481,7 +3498,9 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
     -- Record protection separately from denied access. Probe accessibility
     -- once and only on the complete placement pass in combat.
     local inaccessible = placementOnly and not instance.recipientRetry and Display.Locked(container)
-    if changedUnit and not (tokenSet and unit ~= nil and tokenSet[unit] or unit == changedUnit) then
+    if instance.frameAbandoned then
+      -- A failed group retirement is awaiting a fresh ordinary pool.
+    elseif changedUnit and not (tokenSet and unit ~= nil and tokenSet[unit] or unit == changedUnit) then
       -- not selected: nothing is asked of this instance
     elseif instance.recipientRetry and Restricted() then
       -- A member label was refused. Do not re-enable this same host in
@@ -3504,8 +3523,14 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
         and not instance.retainedMuted and not instance.previewMuted then
         -- Discovery and resize ask for placement only. Retry that same pass after
         -- lockdown. A roster change or a failed content update still wins.
+        if counting and not lockedUnits[region] then native.faUnitRetryNote = "main frame placement" end
         lockedUnits[region] = lockedUnits[region] or "placement"
       else
+        if counting and lockedUnits[region] ~= true then
+          native.faUnitRetryNote = inaccessible and "main frame inaccessible"
+            or unitChanged and "binding while locked" or not instance.visible and "hidden frame locked"
+            or not placementOnly and "full pass while locked" or "main binding unsettled"
+        end
         lockedUnits[region] = true
       end
       if counting then Private.HitchCount("units refresh: locked instance") end
@@ -3873,13 +3898,30 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       -- changed: left alone, it kept the previous target's state (the Missing
       -- look stayed closed after de-targeting, and flickered on re-targeting).
       Private.StartProfileSystem("aura (modern) - units: single")
-      local singleReady = Display.RefreshSingle(instance, unit, shown and not muted, unitChanged or not unchanged)
+      local singleReady, singleRetry = Display.RefreshSingle(instance, unit, shown and not muted, unitChanged or not unchanged)
       Private.StopProfileSystem("aura (modern) - units: single")
       -- So does a centred Modern Aura Group's half-size shadow.
       Private.StartProfileSystem("aura (modern) - units: shadow")
       local flowReady = Display.RefreshFlowShadow(instance, unit, shown and not muted, unitChanged or not unchanged)
       Private.StopProfileSystem("aura (modern) - units: shadow")
-      if singleReady == false or flowReady == false then lockedUnits[region] = true end
+      if singleReady == false or flowReady == false then
+        -- Same contract as a protected main frame above. A layout retry
+        -- cannot clear a previous content request or override a later one.
+        if singleRetry == "placement" and placementOnly and flowReady ~= false
+          and shown and unchanged and not reanchor and not movedLive and not unitChanged
+          and container.faPending == nil and not instance.retainedMuted
+          and not instance.previewMuted and not instance.recipientRetry then
+          if counting and not lockedUnits[region] then native.faUnitRetryNote = "shared reminder placement" end
+          lockedUnits[region] = lockedUnits[region] or "placement"
+        else
+          if counting and lockedUnits[region] ~= true then
+            native.faUnitRetryNote = flowReady == false and "flow shadow" or unitChanged and "changed unit"
+              or not shown and "hidden reminder" or not unchanged and "binding changed"
+              or singleRetry == "placement" and "placement with other work" or "reminder pending"
+          end
+          lockedUnits[region] = true
+        end
+      end
       Private.StartProfileSystem("aura (modern) - units: glow")
       if instance.unitGlow then
         local glowContainer = instance.unitGlow.container
@@ -3974,7 +4016,12 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
     local gone = removedUnit and plateIndex and native.instances[plateIndex]
     if not (gone and frameMode == "NAMEPLATE" and gone.visible == false and gone.container.faEnabled == false
       and children and children[1] == data.id and not children[2]) then
-      Display.RelinkFlowUnits(group, changedUnit, unitFramesByToken)
+      if unitFramesByToken and unitFramesByToken.deferUnitRows and frameMode == "UNITFRAME"
+        and not changedUnit and not removedUnit and children and children[2] then
+        unitFramesByToken.deferUnitRows[group] = (unitFramesByToken.deferUnitRows[group] or 0) + 1
+      else
+        Display.RelinkFlowUnits(group, changedUnit, unitFramesByToken)
+      end
     end
   end
   Private.StopProfileSystem("aura (modern) - units: relink")
@@ -4081,6 +4128,71 @@ end
 if CompactUnitFrame_SetUnit then hooksecurefunc("CompactUnitFrame_SetUnit", function(_, unit) QueueUnitFrameRescan(unit) end) end
 if UnitFrame_SetUnit then hooksecurefunc("UnitFrame_SetUnit", function(_, unit) QueueUnitFrameRescan(unit) end) end
 
+-- Every live unit in a row used to be laid out again after each sibling.
+-- Keep this set on the current pass so a nested callback owns its own work.
+-- Re-evaluate the final frame binding at combat exit as the provider can
+-- replace a frame while another display is being attached.
+function Display.RefreshFramePlacement(region, force, frames)
+  local data = region.blizzardAuraDisplay.data
+  local group = Display.FlowGroup(data)
+  local lookup
+  if group and group.blizzardFlowFrames == "UNITFRAME" then
+    if not frames then
+      local finder = LibStub and LibStub("LibGetFrame-1.0", true)
+      if finder and finder.NewLiveRosterLookup and WeakAuras.GetUnitFrame == finder.GetUnitFrame and IsInRaid() then
+        frames = finder.NewLiveRosterLookup()
+      end
+    end
+    if group.controlledChildren and group.controlledChildren[2] then
+      frames = frames or {recheckBindings = true}
+      frames.deferUnitRows = frames.deferUnitRows or {}
+    end
+    lookup = frames
+  elseif frames and not frames.recheckBindings then
+    lookup = frames
+  end
+  -- Once a row is waiting, even an unrelated display must not abort its
+  -- placement. Return failed work only after the lock drain has finished.
+  if frames and frames.deferUnitRows then
+    if not xpcall(RefreshUnits, geterrorhandler(), region, nil, nil, force, nil, lookup) then
+      frames.failedRegions = frames.failedRegions or {}
+      frames.failedRegions[region] = true
+    end
+  else
+    RefreshUnits(region, nil, nil, force, nil, lookup)
+  end
+  return frames
+end
+
+function Display.FinishFramePlacement(frames)
+  local groups = frames and frames.deferUnitRows
+  if not groups then return end
+  for group, count in pairs(groups) do
+    -- A later sibling used to give a refused point another attempt.
+    -- Retry only on failure, never beyond the original number of passes.
+    local reported
+    for attempt = 1, count do
+      if WeakAuras.GetData(group.id) ~= group or group.blizzardFlowFrames ~= "UNITFRAME" then break end
+      frames.retryUnitRow = nil
+      -- A provider can fail during a frame swap. Use only the passes the
+      -- siblings already requested. Report the first hard error once.
+      local ok
+      if reported then
+        ok = pcall(Display.RelinkFlowUnits, group, nil, frames)
+      else
+        ok = xpcall(Display.RelinkFlowUnits, geterrorhandler(), group, nil, frames)
+        if not ok then reported = true end
+      end
+      if ok and not frames.retryUnitRow then break end
+    end
+  end
+  frames.deferUnitRows, frames.retryUnitRow = nil, nil
+  if frames.failedRegions then
+    for region in pairs(frames.failedRegions) do lockedUnits[region] = true end
+    frames.failedRegions = nil
+  end
+end
+
 local unitFrameRefreshPending
 function Display.UnitFramesChanged()
   if unitFrameRefreshPending then return end
@@ -4098,9 +4210,10 @@ function Display.UnitFramesChanged()
     for region in pairs(activeRegions) do
       local data = region.blizzardAuraDisplay.data
       if region:IsShown() and (data.anchorFrameType == "UNITFRAME" or Display.FlowFrameMode(data) == "UNITFRAME") then
-        RefreshUnits(region, nil, nil, nil, nil, unitFramesByToken)
+        Display.RefreshFramePlacement(region, nil, unitFramesByToken)
       end
     end
+    Display.FinishFramePlacement(unitFramesByToken)
   end)
 end
 
@@ -4219,6 +4332,7 @@ local function ApplyInstance(region, data, index, instance)
   Private.StartProfileSystem("aura (modern) - build: single")
   Display.ConfigureSingle(instance, region, data, index)
   Private.StopProfileSystem("aura (modern) - build: single")
+  if region.faFrameReader then Display.FrameReaderReserve(region,instance) end
   -- From here on, buttons the client adds are styled as they are made (Create).
   instance.applied = true
   -- A >= duration gate lives on the buttons, outside appliedConfig.
@@ -4276,6 +4390,8 @@ end
 local function FrameBudgetSpend(ms)
   frameUsed = frameUsed + ms
 end
+-- Fresh tracker entries on roster changes use this same frame budget.
+Display.FrameBudgetLeft,Display.FrameBudgetSpend=FrameBudgetLeft,FrameBudgetSpend
 local instanceQueues = {}
 -- ForeverAuras (combat-reload probe): a probe build that failed is undone
 -- (its containers retired, as a re-created display's are) and the display
@@ -5180,7 +5296,12 @@ function ApplyDisplay(region, data)
   -- instead of being built inside the scan's own frame. Seen in game: with
   -- 48 extra displays the combat-start frame carried the load scan plus
   -- 12 ms of Modern builds. The display appears a frame or two later.
-  if Restricted() and not (existing and #existing.instances > 0) and not drainingNow then
+  -- A tracker can load directly from a zone change before the raid
+  -- settles. Charge its first construction to the normal display queue.
+  local queueTracker = not drainingNow and aggregate == "clones" and not IsPreview()
+    and data.parent and IsInRaid and IsInRaid() and not (region.faGroupClones and region.faGroupClones.data)
+    and Display.SharedCloneLayout and Display.SharedCloneLayout(Display.FlowGroup(data))
+  if (Restricted() or queueTracker) and not (existing and #existing.instances > 0) and not drainingNow then
     pending[region] = data
     if MarkRequest then MarkRequest(region) end
     if buildTrace.Idle() then
@@ -5605,6 +5726,7 @@ end
 
 function Display.Activate(region, data)
   if not Display.Enabled(data) then Display.Release(region); return end
+  if region.faFrameReader and region.faFrameReader.asleep then Display.FrameReaderWake(region, data) end
   if WaitingForRetry(region) then retryAfterRestrictions[region] = data; return end
   Install(region)
   local native = region.blizzardAuraDisplay
@@ -5882,6 +6004,7 @@ function Display.RefreshMemberBarChild(parent, id)
 end
 
 function Display.Modify(region, data)
+  if Display.FrameReaderEdit then Display.FrameReaderEdit(data) end
   if Display.CheckMemberReaders then Display.CheckMemberReaders(data) end
   if Display.InvalidateGroupMatchOptions then Display.InvalidateGroupMatchOptions(data) end
   if data.regionType == "dynamicgroup" and WeakAuras.IsLoginFinished() then
@@ -6356,6 +6479,23 @@ DrainPending = function()
   -- waited for too long (a build that never completes) is built anyway and
   -- takes the ordinary refusal path.
   local function ChainOrderWaits(region, data)
+    -- Use the existing drain for a brief out-of-combat transition. Never
+    -- keep a fresh row waiting for the end of a fight or block other work.
+    if data.parent and data.regionType=="icon" and not (region.faGroupClones and region.faGroupClones.data)
+      and InCombatLockdown and not InCombatLockdown()
+      and (restricted or WeakAuras.InLoadingScreen and WeakAuras.InLoadingScreen()) then
+      local untilTime=region.faTrackerSettleUntil
+      if untilTime==nil and Display.SharedCloneLayout then
+        local trigger=Display.GetSavedTrigger(data)
+        if trigger and trigger.showClones and trigger.unit=="group" and trigger.debuffType=="HELPFUL"
+          and Display.SharedCloneLayout(Display.FlowGroup(data)) then
+          untilTime=GetTime()+0.25
+          region.faTrackerSettleUntil=untilTime
+        end
+      end
+      if untilTime and GetTime()<untilTime then return true end
+    end
+    region.faTrackerSettleUntil=nil
     if not (restricted and Display.ChainOrderBlocker) then return false end
     -- (dev.72, Astra's dev.70 review) counted off the display's native state: a
     -- fresh combat load has none yet, and the order must hold there most of all;
@@ -7283,17 +7423,25 @@ events:SetScript("OnEvent", function(_, event, unit)
       if not xpcall(DrainHidden, geterrorhandler(), region) then lockedHide[region] = true end
     end
   end
+  local exitFrames
   for region, reason in pairs(lockedUnits) do
     lockedUnits[region] = nil
+    local retryNote = region.blizzardAuraDisplay and region.blizzardAuraDisplay.faUnitRetryNote
+    if retryNote then region.blizzardAuraDisplay.faUnitRetryNote = nil end
     -- (1.3.6-dev.12) a full pass covers the region's owed tokens too (RefreshUnits drops them)
     if region.blizzardAuraDisplay and region.blizzardAuraDisplay.active then
       local placement = reason == "placement" and not pendingTokens[region] and not pending[region] and not lockedHide[region]
         and not region.blizzardAuraDisplay.applying and not region.blizzardAuraDisplay.instanceQueue
       Private.HitchOp(placement and "owed unit placement attempted" or "owed full unit refresh attempted",
-        region.blizzardAuraDisplay.data and region.blizzardAuraDisplay.data.id)
-      RefreshUnits(region, nil, nil, not placement)
+        region.blizzardAuraDisplay.data and region.blizzardAuraDisplay.data.id,
+        placement and (retryNote or "placement")
+          or reason == "placement" and "other work pending"
+          or (retryNote == "main frame placement" or retryNote == "shared reminder placement") and "full after placement"
+          or retryNote or "other pending work")
+      exitFrames = Display.RefreshFramePlacement(region, not placement, exitFrames)
     else pendingTokens[region] = nil end
   end
+  Display.FinishFramePlacement(exitFrames)
   -- ForeverAuras (1.3.6-dev.10/12, Astra's reviews): the tokens a region still
   -- owes are refreshed in ONE targeted pass per region (the set is handed to
   -- RefreshUnits), so the display-wide finishing work runs once however many

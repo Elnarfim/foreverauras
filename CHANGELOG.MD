@@ -1,5 +1,15 @@
 # Changelog
 ## VERSIONS
+## 1.4.71
+Aura (Modern) (3):
+- Improve shared buff tracking after reloading inside an instance
+- Restore shared Buff Tracker scans when the group reforms
+- Share buff scans between compatible Smart Group icons and raid-frame reminders
+
+Performance (2):
+- Spread Smart Group setup across frames when entering a raid
+- Skip unnecessary buff refreshes when repositioning raid-frame reminders after combat
+
 ## 1.4.69
 Aura (Modern) (2):
 - Restore buff sharing for eligible rows with outdated group class settings

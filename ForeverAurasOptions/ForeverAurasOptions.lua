@@ -667,6 +667,9 @@ Chillhowl: 3491
         fn()
       end
       OptionsPrivate.Private.callbacks:RegisterCallback("AuraWarningsUpdated", function(event, uid)
+        if Private.HitchCounting and Private.HitchCounting() and not WeakAuras.IsOptionsOpen() then
+          Private.HitchCount("ops: closed editor warning refresh")
+        end
         local id = OptionsPrivate.Private.UIDtoID(uid)
         if displayButtons[id] then
           -- The button does not yet exists if a new aura is created

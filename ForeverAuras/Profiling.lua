@@ -542,8 +542,29 @@ end
 -- "unassigned": a remainder, not a measurement of any one activity.
 -- Each interval is kept as a bounded snapshot of numbers; the text is
 -- built only for a slow interval and the one before it.
+local function RecordCounts(list, counts)
+  local n = 0
+  for name, count in pairs(counts) do
+    n = n + 1
+    local row = list[n]
+    if not row then row = {}; list[n] = row end
+    row.name, row.count = name, count
+  end
+  for i = #list, n + 1, -1 do list[i] = nil end
+end
+
 local function SnapshotInterval(frameMs, memDelta)
-  local snap = {frameMs = frameMs, memDelta = memDelta, systems = {}, auras = {}, events = {}, counts = {}, addons = {}}
+  -- A slow frame keeps both itself and the preceding interval. Only two
+  -- consecutive fast intervals can use the same scratch space.
+  local snap = hitch.previous
+  if snap and snap.frameMs < hitch.threshold and frameMs < hitch.threshold then
+    local systems, auras, events, counts, addons = snap.systems, snap.auras, snap.events, snap.counts, snap.addons
+    wipe(snap)
+    snap.systems, snap.auras, snap.events, snap.counts, snap.addons = systems, auras, events, counts, addons
+  else
+    snap = {systems = {}, auras = {}, events = {}, counts = {}, addons = {}}
+  end
+  snap.frameMs, snap.memDelta = frameMs, memDelta
   local sweepMs
   if C_AddOnProfiler and C_AddOnProfiler.GetAddOnMetric and Enum.AddOnProfilerMetric then
     local metric = Enum.AddOnProfilerMetric.LastTime
@@ -573,14 +594,26 @@ local function SnapshotInterval(frameMs, memDelta)
   end
   local waEntry = profileData.systems.wa
   snap.tracked = waEntry and waEntry.frame or 0
+  local systems, auras = 0, 0
   for _, t in ipairs(hitch.touched) do
     if t.name ~= "wa" then
-      local list = t.aura and snap.auras or snap.systems
-      list[#list + 1] = {name = t.name, ms = t.entry.frame, kb = t.entry.frameMem or 0}
+      local list, index
+      if t.aura then
+        auras = auras + 1
+        list, index = snap.auras, auras
+      else
+        systems = systems + 1
+        list, index = snap.systems, systems
+      end
+      local row = list[index]
+      if not row then row = {}; list[index] = row end
+      row.name, row.ms, row.kb = t.name, t.entry.frame, t.entry.frameMem or 0
     end
   end
-  for event, count in pairs(hitch.events) do snap.events[#snap.events + 1] = {name = event, count = count} end
-  for name, count in pairs(hitch.counts) do snap.counts[#snap.counts + 1] = {name = name, count = count} end
+  for i = #snap.systems, systems + 1, -1 do snap.systems[i] = nil end
+  for i = #snap.auras, auras + 1, -1 do snap.auras[i] = nil end
+  RecordCounts(snap.events, hitch.events)
+  RecordCounts(snap.counts, hitch.counts)
   if hitch.firstStart and hitch.stamp then
     snap.codeFrom, snap.codeTo = hitch.firstStart - hitch.stamp, hitch.lastStop - hitch.stamp
   end
@@ -881,6 +914,7 @@ local function FinishHitchCapture()
   RunHitchStopHooks()
   PrintKeptHitches()
   PrintFollowingSamples()
+  hitch.previous = nil
   prettyPrint(("Specialization change events during this capture | your character %d, confirmed other unit %d, unknown unit %d")
     :format(counts.player, counts.other, counts.unknown))
 end

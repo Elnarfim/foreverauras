@@ -133,7 +133,7 @@ local function boundedText(element)
   return true
 end
 
-local function simpleAppearance(data, grid, reference)
+local function simpleAppearance(data, grid, reference, frame)
   -- In a first-child row a common offset moves the origin once. Different
   -- offsets still need the ordinary per-member anchors.
   local x, y = tonumber(data.xOffset or 0), tonumber(data.yOffset or 0)
@@ -145,9 +145,9 @@ local function simpleAppearance(data, grid, reference)
   if type(settings) ~= "table" or settings.glow or settings.unitGlow
     or (not settings.actionSounds and settings.soundMode and settings.soundMode ~= "none")
     or Display.AuraAnimation(data, "start") ~= "none" or Display.AuraAnimation(data, "main") ~= "none"
-    or (data.alpha ~= nil and data.alpha ~= 1) or (data.frameStrata ~= nil and data.frameStrata ~= 1 and not (grid and data.frameStrata == 3))
+    or (data.alpha ~= nil and data.alpha ~= 1) or (data.frameStrata ~= nil and data.frameStrata ~= 1 and not (grid and data.frameStrata == 3) and not frame)
     or data.frameLevel ~= nil or (data.scale ~= nil and data.scale ~= 1) or data.useTooltip
-    or (data.anchorFrameType and data.anchorFrameType ~= "SCREEN") or data.anchorFrameParent then return false end
+    or (data.anchorFrameType and data.anchorFrameType ~= "SCREEN") or (not frame and data.anchorFrameParent) then return false end
   local elements = data.subRegions
   if elements == nil then return true end
   local count = denseLength(elements)
@@ -566,8 +566,74 @@ do
       if not artwork(d) then return nil, "icon artwork", i end
       if not selector(d, i == 9) then return nil, "selector", i end
     end
-    -- Keep the ordinary per-spell layout. The shared prefix anchors are
-    -- implicated in a client freeze when a tracker first loads in an instance.
-    return nil, "shared tracker layout suspended"
+    return true
+  end
+end
+
+-- A frame row can follow one ordinary unit binding only when every child
+-- selects the same roster. Preserve per-spell native matches and order.
+do
+  local function same(a, b, depth)
+    if a == b then return true end
+    if depth == 0 or type(a) ~= "table" or type(b) ~= "table" then return false end
+    for k, v in pairs(a) do if not same(v, b[k], depth-1) then return false end end
+    for k in pairs(b) do if a[k] == nil then return false end end
+    return true
+  end
+
+  function Display.FrameReaderPlan(group)
+    if masque or group.regionType ~= "group" or group.blizzardFlowFrames ~= "UNITFRAME"
+      or not group.blizzardFlow or Display.FlowGrid(group) or group.blizzardFlowUseLimit
+      or Display.FlowSortMode(group) ~= "none" or effects(group) then return end
+    local growth = Display.FlowGrowthKey(group)
+    local horizontal = growth == "LEFT" or growth == "RIGHT"
+    if not (horizontal or growth == "UP" or growth == "DOWN") then return end
+    local count = denseLength(group.controlledChildren)
+    if not count or count < 2 or count > 8 then return end
+    local plan = {group=group, list={}, members={}}
+    local first, unit, kind
+    for i, id in ipairs(group.controlledChildren) do
+      local d = WeakAuras.GetData(id)
+      local r = Private.regions[id] and Private.regions[id].region
+      if not d or not r or not Private.loaded[id] or d.id ~= id or plan.members[r] or d.parent ~= group.id
+        or Display.FlowGroup(d) ~= group or d.regionType ~= "icon" or not Display.Enabled(d)
+        or effects(d) or not simpleAppearance(d, nil, nil, true) or d.anchorFrameParent == false
+        or (d.blizzardAuraDisplay and d.blizzardAuraDisplay.tooltip)
+        or (first and (first.frameStrata ~= d.frameStrata or not same(first.load,d.load,6)))
+        or not d.triggers or not d.triggers[1] or #d.triggers ~= 1 then return end
+      for k in pairs(d.triggers) do if type(k) == "number" and k ~= 1 then return end end
+      local t = d.triggers[1].trigger
+      if not t or t.type ~= "secretAura" or Display.GetSavedTrigger(d) ~= t
+        or (t.unit ~= "group" and t.unit ~= "raid" and t.unit ~= "party")
+        or (t.debuffType ~= "HELPFUL" and t.debuffType ~= "HARMFUL")
+        or (first and (unit ~= t.unit or kind ~= t.debuffType))
+        or (t.auraTracking and t.auraTracking ~= "native") or Display.UsesSpellList(t)
+        or t.useGroup_count or t.useUnitNames or t.useUnitRoles or t.useUnitClass or t.useHostility
+        or t.unitExists or t.ignoreDead or t.ignoreDisconnected or t.ignoreInvisible or t.ignoreSelf
+        or Display.IncludesPets(t) or t.secretUseTotal or t.secretUseRem or t.secretUseStacks
+        or t.secretGained or t.secretTracking or Display.UsesApproximate(t) or Display.HasAdditionalFilters(t)
+        or Display.ShowOn(t) ~= "showOnActive" or Display.IsSingle(t,d) or Display.GroupMatchMode(d,t)
+        or Display.UsesGate(d) or Display.Validate(d) then return end
+      local ids = numberIDs(Display.UsesSpellIDs(t),t.auraspellids)
+      local ranks = numberIDs(Display.UsesRankSpellIDs(t),t.auraRankSpellIDs)
+      if not ids or not ranks or ids+ranks < 1 then return end
+      local filters = Display.RawCandidateFilters(d)
+      if not filters.includeSpellIDs or not next(filters.includeSpellIDs)
+        or (ranks > 0 and Private.PendingAuraSpellNames and Private.PendingAuraSpellNames(filters.includeSpellIDs)) then return end
+      local w,h = Display.Dimensions(d)
+      local _,space = Display.FlowGrowth(d)
+      if not finite(w) or not finite(h) or not finite(space) or space < 0 or w <= 0 or h <= 0
+        or (first and (w ~= plan.w or h ~= plan.h or space ~= plan.space)) then return end
+      first,unit,kind = first or d,t.unit,t.debuffType
+      plan.w,plan.h,plan.space = w,h,space
+      local cap = Display.MaxAuras(d)
+      if not finite(cap) or cap < 1 or cap > 20 then return end
+      local method, direction = Display.SortOrder(d,t)
+      local m = {data=d,region=r,key="FrameAura"..i,filters=filters,filter=Display.FilterString(t),
+        method=method,direction=direction,cap=cap,layout={layoutIndex=i,groupSpacing=0,elementSpacing=-1,
+        elementWidth=w+(horizontal and space+1 or 0),elementHeight=h+(horizontal and 0 or space+1)}}
+      plan.list[i],plan.members[r]=m,m
+    end
+    return plan
   end
 end

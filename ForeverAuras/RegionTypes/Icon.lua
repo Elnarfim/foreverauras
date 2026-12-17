@@ -638,6 +638,13 @@ local function modify(parent, region, data)
   function region:SetHideCountdownNumbers(cooldownTextDisabled)
     self.cdmConfiguredHideNumbers = cooldownTextDisabled
     Private.CDMAuraProgress.Style(self)
+    -- Once the native digits are explicitly disabled, there is no visible
+    -- countdown to fade. Apply the current alpha afresh when enabled again.
+    -- Leave other countdown owners and the skinning path unchanged.
+    if cooldownTextDisabled == true and cooldown.faHideNumbers == true and not OmniCC and not ElvUI and not MSQ then
+      cooldown.faCountdownAlpha = nil
+      return
+    end
     local state = self.cdmProgressState or self.state
     -- Native/third-party countdowns obey the same explicit policy as %p/%t.
     cooldownTextDisabled = cooldownTextDisabled or Private.ShouldHideDurationText(state) or false
