@@ -335,7 +335,7 @@ local function NativeCastColor(name, class, code)
   if issecretvalue(class) then
     if C_ClassColor and C_ClassColor.GetClassColor and C_ColorUtil.WrapTextInColor then
       local color = C_ClassColor.GetClassColor(class)
-      return C_ColorUtil.WrapTextInColor(name, color)
+      if issecretvalue(color) or color then return C_ColorUtil.WrapTextInColor(name, color) end
     end
   elseif C_ColorUtil.WrapTextInColorCode then
     return C_ColorUtil.WrapTextInColorCode(name, code)
@@ -354,23 +354,60 @@ local function CastNameText(first, last, part)
   return first .. " " .. last
 end
 
--- A Cast stores the caster's target token and its public name separately.
--- A name (even "Target") must never be treated as a unit token.
-local function CastTargetText(state, part, classColor, shorten)
-  local unit = state.destUnit
+-- Only a trigger with a known unit/name pairing can supply a name snapshot.
+-- In particular, spell names, chat participants and arbitrary TSU strings do
+-- not become player names merely because they share a field name.
+local unitNameEvents = {["Unit Characteristics"] = true, Health = true, Power = true, ["Threat Situation"] = true}
+local function NameSource(trigger, field, unitFormat)
+  if not trigger then return end
+  if trigger.type == "aura2" and trigger.unit ~= "multi" then
+    if field == "unitName" then return "unit" end
+    if field == "casterName" then return "unitCaster" end
+  elseif trigger.type == "unit" then
+    if trigger.event == "Cast" then
+      if field == "sourceName" then return "sourceUnit" end
+      if field == "destName" then return "destUnit" end
+    elseif (field == "name" or field == "n") and unitNameEvents[trigger.event] then
+      return "unit"
+    elseif field == "unitname" and trigger.event == "Alternate Power" then
+      return "unit"
+    end
+  end
+  -- Unit format on a custom state is an explicit declaration by its author.
+  -- Recheck on each active trigger so a sibling cannot confer that meaning.
+  if unitFormat and (trigger.type == "custom"
+      or trigger.type == "aura2" and (field == "unit" or field == "unitCaster")
+      or trigger.type == "unit" and trigger.event == "Cast" and (field == "sourceUnit" or field == "destUnit")
+      or field == "unit" and (trigger.type == "unit" or trigger.type == "spell" and trigger.event == "Spell in Range"
+        or trigger.type == "event" and trigger.event == "Spell Cast Succeeded")) then return true end
+end
+
+function Private.SupportsNameFormat(data, symbol, unitFormat)
+  local triggers = data and data.triggers
+  if not triggers then return false end
+  local index, field = symbol:match("^(%d+)%.(.+)$")
+  field = field or symbol
+  local selected = tonumber(index) or tonumber(triggers.activeTriggerMode)
+  for i, entry in ipairs(triggers) do
+    if (not selected or selected < 0 or selected == i) and NameSource(entry.trigger, field, unitFormat) then return true end
+  end
+  return false
+end
+
+-- Snapshot names must still belong to the unit used for class colour.
+-- Plain Unit tokens have no saved name and refer to the current unit.
+local function UnitDisplayText(unit, name, part, classColor, shorten, alias)
   if issecretvalue(unit) or type(unit) ~= "string" or unit == "" then return "" end
   local ok, first, last = pcall(UnitName, unit)
   if not ok or not issecretvalue(first) and (type(first) ~= "string" or first == "") then return "" end
-  local name = state.destName
   local protected = hasanysecretvalues(first, last)
-  if protected then
-    -- ExecEnv.UnitName records an empty label for a hidden identity. A
-    -- previously public label still belongs to the previous snapshot.
-    if issecretvalue(name) or name ~= "" then return "" end
-  else
+  if issecretvalue(name) or (alias and protected) then return "" end
+  if not protected then
     if type(last) ~= "string" or last == "" then last = nil end
-    -- Match ExecEnv.UnitName. A plate can switch targets before a redraw.
-    if issecretvalue(name) or name ~= (last and first .. " " .. last or first) then return "" end
+    if name ~= nil and name ~= (last and first .. " " .. last or first) then return "" end
+  elseif name ~= nil and name ~= "" then
+    -- ExecEnv records an empty label for a hidden identity.
+    return ""
   end
   local player = false
   if classColor or part then
@@ -383,6 +420,8 @@ local function CastTargetText(state, part, classColor, shorten)
     name = text
   elseif player and part then
     name = Private.ForeverNamePart(first, last, part)
+  elseif not name then
+    name = last and first .. " " .. last or first
   end
   if not issecretvalue(name) then
     if type(name) ~= "string" or name == "" then return "" end
@@ -391,6 +430,7 @@ local function CastTargetText(state, part, classColor, shorten)
   if classColor and player then
     local success, _, class = pcall(UnitClass, unit)
     if not success or not issecretvalue(class) and (type(class) ~= "string" or class == "") then return name end
+    if alias and issecretvalue(class) then return name end
     local code
     if not issecretvalue(class) then
       local color = (CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS)[class]
@@ -402,6 +442,48 @@ local function CastTargetText(state, part, classColor, shorten)
     if wrapped and (issecretvalue(text) or type(text) == "string") then return text end
   end
   return name
+end
+
+-- Single-letter placeholders and custom text have a different output path
+-- from direct state fields. Keep their results safe for plain Lua consumers.
+local function PlainNameAlias(field)
+  return #field == 1 or field:match("^c%d+$") ~= nil
+end
+
+local function NameFormatter(symbol, get, withoutColor, data, ordinary, shorten, unitFormat)
+  if withoutColor then return ordinary end
+  if not symbol then return ordinary end
+  local field = symbol:match("^%d+%.(.+)$") or symbol
+  if not unitFormat and field ~= "destName" and field ~= "sourceName" and field ~= "unitName"
+      and field ~= "casterName" and field ~= "unitname" and field ~= "n" and field ~= "name" then return ordinary end
+  local part = get(symbol .. "_name_part")
+  if part ~= "first" and part ~= "last" and part ~= "full" then part = nil end
+  local color = get(symbol .. (unitFormat and "_color" or "_name_color")) == "class"
+  if not unitFormat and not (part or color) then return ordinary end
+  if not RegionalUniqueNamesEnabled or not RegionalUniqueNamesEnabled()
+      -- Plain unit tokens only need this wrapper for an explicit name part.
+      or not Private.SupportsNameFormat(data, symbol, unitFormat and part ~= nil) then return ordinary end
+  local alias = PlainNameAlias(field)
+  return function(value, state)
+    local trigger = state and state.trigger
+    local source = NameSource(trigger, field, unitFormat)
+    if source == true then
+      -- Preserve CustomNames and the ordinary unit path by default.
+      if not part then return ordinary(value) end
+      if trigger.type == "unit" and trigger.event == "Cast" then
+        if field == "destUnit" then return UnitDisplayText(value, state.destName, part, color, shorten) end
+        if field == "sourceUnit" then return UnitDisplayText(value, state.sourceName, part, color, shorten) end
+      end
+      return UnitDisplayText(value, nil, part, color, shorten, alias)
+    elseif source then
+      -- The %n alias can fall back to the display ID and accepts public values only.
+      if field == "n" and not issecretvalue(state.name) and not state.name then return value end
+      return UnitDisplayText(state[source], value, part, color, shorten, alias)
+    end
+    -- First Active may switch to a spell or chat trigger with the same field.
+    if shorten and not issecretvalue(value) and type(value) == "string" then return shorten(value) end
+    return value
+  end
 end
 
 ---@alias optionAdder fun(name: string, option: table)
@@ -418,7 +500,9 @@ Private.format_types = {
   none = {
     display = L["None"],
     AddOptions = function() end,
-    CreateFormatter = function() return nil end
+    CreateFormatter = function(symbol, get, withoutColor, data)
+      return NameFormatter(symbol, get, withoutColor, data)
+    end
   },
   string = {
     display = L["String"],
@@ -466,26 +550,27 @@ Private.format_types = {
         step = 1,
       })
     end,
-    CreateFormatter = function(symbol, get)
+    CreateFormatter = function(symbol, get, withoutColor, data)
       local abbreviate = get(symbol .. "_abbreviate", false)
       local abbreviateMax = get(symbol .. "_abbreviate_max", 8)
       local pad = get(symbol .. "_pad", false)
       local padMode = get(symbol .. "_pad_mode", "left")
       local padLength = get(symbol .. "_pad_max", 8)
+      local shorten
       if abbreviate and pad then
-        return function(input)
+        shorten = function(input)
           return WeakAuras.PadString(WeakAuras.WA_Utf8Sub(input, abbreviateMax), padMode, padLength)
         end
       elseif pad then
-        return function(input)
+        shorten = function(input)
           return WeakAuras.PadString(input, padMode, padLength)
         end
       elseif abbreviate then
-        return function(input)
+        shorten = function(input)
           return WeakAuras.WA_Utf8Sub(input, abbreviateMax)
         end
       end
-      return nil
+      return NameFormatter(symbol, get, withoutColor, data, shorten, shorten)
     end
   },
   timed = {
@@ -936,7 +1021,7 @@ Private.format_types = {
         step = 1,
       })
     end,
-    CreateFormatter = function(symbol, get, withoutColor)
+    CreateFormatter = function(symbol, get, withoutColor, data)
       local color = not withoutColor and get(symbol .. "_color", true)
       local realm = get(symbol .. "_realm_name", "never")
       local abbreviate = get(symbol .. "_abbreviate", false)
@@ -1036,23 +1121,7 @@ Private.format_types = {
         ordinary = nameFunc
       end
 
-      local field = symbol:match("^%d+%.(.+)$") or symbol
-      if not withoutColor and (field == "destName" or field == "destUnit") and RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled() then
-        local part = get(symbol .. "_name_part")
-        if part ~= "first" and part ~= "last" and part ~= "full" then part = nil end
-        -- Keep the ordinary token path (including CustomNames) for existing
-        -- destUnit displays unless a player name part is explicitly selected.
-        if field == "destName" or part then
-          return function(value, state)
-            local trigger = state and state.trigger
-            if trigger and trigger.type == "unit" and trigger.event == "Cast" then
-              return CastTargetText(state, part, color == "class", abbreviateFunc)
-            end
-            return ordinary(value)
-          end
-        end
-      end
-      return ordinary
+      return NameFormatter(symbol, get, withoutColor, data, ordinary, abbreviateFunc, true)
     end
   },
   guid = {
@@ -1182,41 +1251,38 @@ Private.format_types = {
         end
       end
 
-      -- Do the checks on what is necessary here instead of inside the returned
-      -- formatter
-      if colorFunc then
-        if abbreviateFunc then
-          return function(guid)
-            local ok, _, class, _, _, _, name, realm = pcall(GetPlayerInfoByGUID, guid)
-            if ok and name then
-              local name = abbreviateFunc(nameFunc(name, realm))
-              return colorFunc(class, name)
-            end
-          end
-        else
-          return function(guid)
-            local ok, _, class, _, _, _, name, realm = pcall(GetPlayerInfoByGUID, guid)
-            if ok and name then
-              return colorFunc(class, nameFunc(name, realm))
-            end
-          end
-        end
-      else
-        if abbreviateFunc then
-          return function(guid)
-            local ok, _, class, _, _, _, name, realm = pcall(GetPlayerInfoByGUID, guid)
-            if ok and name then
-              return abbreviateFunc(nameFunc(name, realm))
-            end
-          end
-        else
-          return function(guid)
-            local ok, _, class, _, _, _, name, realm = pcall(GetPlayerInfoByGUID, guid)
-            if ok and name then
-              return nameFunc(name, realm)
+      -- The GUID API's realm field is not a surname. Prefer a current player
+      -- token for explicit parts. Away from the unit we only have the name.
+      local part = not withoutColor and RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled()
+        and get(symbol .. "_name_part")
+      if part ~= "first" and part ~= "last" and part ~= "full" then part = nil end
+      local alias = part and PlainNameAlias(symbol:match("^%d+%.(.+)$") or symbol)
+      return function(guid)
+        if part then
+          if issecretvalue(guid) or type(guid) ~= "string" or guid == "" then return "" end
+          if not C_PlayerInfo or not C_PlayerInfo.GUIDIsPlayer then return "" end
+          local valid, player = pcall(C_PlayerInfo.GUIDIsPlayer, guid)
+          if not valid or issecretvalue(player) or not player then return "" end
+          if UnitTokenFromGUID then
+            local ok, token = pcall(UnitTokenFromGUID, guid)
+            if ok and not issecretvalue(token) and type(token) == "string" and token ~= "" then
+              return UnitDisplayText(token, nil, part, color == "class", abbreviateFunc, alias)
             end
           end
         end
+        local ok, _, class, _, _, _, name, realm = pcall(GetPlayerInfoByGUID, guid)
+        if not ok or issecretvalue(name) or type(name) ~= "string" or name == "" then return "" end
+        if part then
+          name = Private.ForeverNamePart(name, nil, part)
+          if name == "" then return "" end
+        elseif not issecretvalue(realm) then
+          name = nameFunc(name, realm or "")
+        else
+          name = WeakAuras.GetName(name)
+        end
+        if abbreviateFunc then name = abbreviateFunc(name) end
+        if colorFunc and not issecretvalue(class) then return colorFunc(class, name) end
+        return name
       end
     end
   },

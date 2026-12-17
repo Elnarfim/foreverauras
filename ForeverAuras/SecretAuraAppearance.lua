@@ -1147,8 +1147,8 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
     end
   end
   native.rowIconWidth, native.rowIconHeight = rowOwner and width or nil, rowOwner and height or nil
-  native.inner:SetSize(width * 0.8, height * 0.8)
-  native.outer:SetSize(width * 1.1, height * 1.1)
+  if native.inner then native.inner:SetSize(width * 0.8, height * 0.8) end
+  if native.outer then native.outer:SetSize(width * 1.1, height * 1.1) end
   button:ClearDurationText()
   button:ClearApplicationCount()
   button:ClearSpellName()
@@ -1296,7 +1296,42 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
     BindText(button, native.mainText, data.displayText, data, "displayText_format_", data, data.color, "color", nil, native.preview)
   end
   for index, element in ipairs(data.subRegions or {}) do
-    if not Display.IsDetachedElement(data, element) then
+    -- Match Icon's lazy inner/outer anchors. Use only the configured
+    -- dimensions, during native initialization or an explicit restyle.
+    if native.groupClone and type(element.anchor_point) == "string" then
+      local prefix = element.anchor_point:sub(1, 6)
+      local area = prefix == "INNER_" and "inner" or prefix == "OUTER_" and "outer"
+      if area and not native[area] then
+        local scale = area == "inner" and 0.8 or 1.1
+        local anchor = CreateFrame("Frame", nil, button)
+        anchor:SetPoint("CENTER", box, "CENTER")
+        anchor:EnableMouse(false)
+        anchor:SetSize(width * scale, height * scale)
+        native[area] = anchor
+      end
+    end
+    -- A named bar already owns both draw surfaces. Its background and
+    -- foreground markers only set their levels. An index previously used for
+    -- real artwork still takes the normal path to retire that artwork.
+    if (element.type == "subbackground" or element.type == "subforeground")
+      and data.regionType == "aurabar" and native.bar and not native.sharedElements[index]
+      and native.region and native.region.blizzardAuraDisplay and native.region.blizzardAuraDisplay.memberBarDirection
+      and not Display.IsDetachedElement(data, element) then
+      local level = button:GetFrameLevel() + index * 3 + 3
+      if element.type == "subbackground" then
+        base:SetFrameLevel(level)
+        native.bar:SetFrameLevel(base:GetFrameLevel() + 1)
+        native.cooldown:SetFrameLevel(base:GetFrameLevel() + 1)
+      else
+        native.bar:SetFrameLevel(level)
+      end
+    elseif element.type == "subbackground" and (native.memberMarkHolder or (data.regionType == "icon"
+      and (native.groupClone or trigger and trigger.unit == "nameplate") and not native.bar and not native.sharedElements[index])) then
+      -- The icon already has a base frame. Keep the draw order without
+      -- another empty frame. A reused artwork index still needs cleanup.
+      base:SetFrameLevel(button:GetFrameLevel() + index * 3 + 3)
+      native.cooldown:SetFrameLevel(base:GetFrameLevel() + 1)
+    elseif not Display.IsDetachedElement(data, element) then
       local frame = ElementFrame(native, "shared" .. index)
       frame:SetFrameLevel(button:GetFrameLevel() + index * 3 + 3); frame:SetAlpha(1); frame:Show()
       local entry = native.sharedElements[index]
@@ -1345,9 +1380,23 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
         end
       elseif element.type == "subborder" then
         -- Every Border element is drawn (one frame per element), not only the first.
-        if element.border_visible ~= false then
+        local visible = element.border_visible ~= false
+        local prepare = visible
+        if not prepare and data.conditions then
+          -- A hidden border can be enabled by a condition. Prepare its own
+          -- geometry and colours before the live button becomes restricted.
+          local property = "sub." .. index .. ".border_visible"
+          for _, rule in ipairs(data.conditions) do
+            for _, change in ipairs(rule.changes or {}) do
+              if change.property == property and change.value == true then prepare = true; break end
+            end
+            if prepare then break end
+          end
+        end
+        if prepare then
           local target, borderWidth, borderHeight = Area(native, data, element.anchor_area)
           StyleBorder(entry, frame, target, borderWidth, borderHeight, element, Display.FlowGroup(data) ~= nil)
+          if not visible then entry.border:Hide() end
         end
       elseif element.type == "subglow" then
         entry.glowAnchor, entry.glowWidth, entry.glowHeight = Area(native, data, element.anchor_area)

@@ -60,11 +60,22 @@ function Private.AuraWarnings.UpdateWarning(uid, key, severity, message, printOn
 
   warnings[uid] = warnings[uid] or {}
   if severity and message then
-    warnings[uid][key] = {
-      severity = severity,
-      message = message
-    }
+    -- A repeat can rebuild the entire chain of parent badges. Keep the
+    -- first delivery, console handling above, edits and all real transitions.
+    local current = warnings[uid][key]
+    local generation = Private.dataGeneration
+    if current and generation and current.generation == generation
+      and not WeakAuras.IsOptionsOpen() and hasanysecretvalues
+      and not hasanysecretvalues(current.severity, current.message, severity, message)
+      and type(severity) == "string" and type(message) == "string"
+      and current.severity == severity and current.message == message then
+      return
+    end
+    local warning = { severity = severity, message = message }
+    warnings[uid][key] = warning
     Private.callbacks:Fire("AuraWarningsUpdated", uid)
+    -- A failed delivery can be retried. Never stamp a newer nested write.
+    warning.generation = generation
   else
     if warnings[uid][key] then
       warnings[uid][key] = nil

@@ -227,32 +227,52 @@ function Editor.AddOptions(options, data, triggernum)
       options.use_matchesShowOn.dialogControl = hoverControl.toggle
       local showOn = options.matchesShowOn
       showOn.disabled, showOn.dialogControl, showOn.values = true, hoverControl.select, showOnValues
-      if display.ZeroBarRule(trigger) then showOn.get = function() return "showOnMissing" end end
+      -- This selector is always hidden on group icons. Only a zero bar
+      -- exposes it locked, and the merged getter uses the first child.
+      showOn.get = function() return "showOnMissing" end
       local perUnit = options.useMatchPerUnit_count
       perUnit.disabled, perUnit.dialogControl = perUnit.hidden, hoverControl.toggle
       return
-    elseif data.regionType == "icon" and trigger.useGroup_count and trigger.group_countOperator == "=="
-      and tonumber(trigger.group_count) == 0
+    elseif data.regionType == "icon" and (trigger.useGroup_count or trigger.useMatch_count or trigger.useMatchPerUnit_count)
       and (trigger.unit == "group" or trigger.unit == "party" or trigger.unit == "raid") then
-      -- A later placement or filter edit can make a saved group rule unavailable.
-      -- Keep the fallback icon's normal controls and a way to remove the rule.
-      local shared = {}
-      OptionsPrivate.AddAuraShowOptions(shared, data, triggernum, true)
-      local reason = display.GetSavedTrigger(data) ~= trigger and L["Set Dynamic Information to this trigger."]
-        or trigger.secretShowOn == "showAlways" and L["Always ignores Unit Count. Untick Unit Count to remove the saved rule."]
-        or display.GroupResultProblem(data, trigger) or L["Untick Unit Count to remove the saved group rule."]
-      local toggle = shared.useGroup_count
-      toggle.dialogControl, toggle.desc = "ForeverAurasHoverCheckBox", reason
-      toggle.set = function(_, value)
-        if not value then
-          trigger.useGroup_count = nil
-          Save()
+      -- Keep the original zero-rule escape. For other rules mirror
+      -- UnsupportedGroupCount, leaving inactive and migrated defaults alone.
+      local selected = display.GetSavedTrigger(data) == trigger
+      local always = trigger.secretShowOn == "showAlways"
+      local active = selected and not always and not trigger.secretGained
+      local value = tonumber(trigger.group_count)
+      local zero = trigger.group_countOperator == "==" and value == 0
+      local default = not trigger.showClones and trigger.secretShowOn ~= "showOnMissing"
+        and trigger.group_countOperator == ">=" and value == 1
+      local units = trigger.useGroup_count and (zero or (active and not default))
+      local matches = active and trigger.useMatch_count and trigger.match_countOperator and tonumber(trigger.match_count)
+      local perUnit = active and trigger.showClones and trigger.combinePerUnit and trigger.perUnitMode ~= "unaffected"
+        and trigger.useMatchPerUnit_count and trigger.matchPerUnit_countOperator and tonumber(trigger.matchPerUnit_count)
+      if units or matches or perUnit then
+        local shared = {}
+        OptionsPrivate.AddAuraShowOptions(shared, data, triggernum, true)
+        local reason = not selected and L["Set Dynamic Information to this trigger."]
+          or always and L["Always ignores Unit Count. Untick Unit Count to remove the saved rule."]
+          or display.GroupResultProblem(data, trigger) or L["Untick Unit Count to remove the saved group rule."]
+        local function AllowRemoval(key, count)
+          local toggle = shared[key]
+          toggle.dialogControl, toggle.desc = hoverControl.toggle, reason
+          toggle.set = function(_, checked)
+            if not checked then
+              trigger[key] = nil
+              Save()
+            end
+          end
+          options[key] = toggle
+          local operator = count .. "Operator"
+          options[operator] = Lock(shared[operator], reason)
+          options[count] = Lock(shared[count], reason)
+          options[count].get = function() return tostring(trigger[count] or "") end
         end
+        if units then AllowRemoval("useGroup_count", "group_count") end
+        if matches then AllowRemoval("useMatch_count", "match_count") end
+        if perUnit then AllowRemoval("useMatchPerUnit_count", "matchPerUnit_count") end
       end
-      options.useGroup_count = toggle
-      options.group_countOperator = Lock(shared.group_countOperator, reason)
-      options.group_count = Lock(shared.group_count, reason)
-      options.group_count.get = function() return tostring(trigger.group_count) end
     end
     options.show_settings_header = {type = "header", name = L["Show and Clone Settings"], order = 69.91}
     -- Same label/selector pair and values as Aura (Legacy). Aura(s) Found keeps

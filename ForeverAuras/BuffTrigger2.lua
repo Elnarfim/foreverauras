@@ -899,7 +899,9 @@ local function UpdateStateWithMatch(time, bestMatch, triggerStates, cloneId, mat
       changed = true
     end
 
-    if hasanysecretvalues(state.unitCaster, bestMatch.unitCaster) or state.unitCaster ~= bestMatch.unitCaster then
+    -- A caster can resolve, change or disappear without its unit token changing.
+    if hasanysecretvalues(state.unitCaster, bestMatch.unitCaster, state.casterName, bestMatch.casterName)
+      or state.unitCaster ~= bestMatch.unitCaster or state.casterName ~= bestMatch.casterName then
       state.unitCaster = bestMatch.unitCaster
       state.casterName = bestMatch.casterName
       changed = true

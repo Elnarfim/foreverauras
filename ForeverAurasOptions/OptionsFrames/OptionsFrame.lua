@@ -202,6 +202,9 @@ function OptionsPrivate.CreateFrame()
 
     local suspended = OptionsPrivate.Private.PauseAllDynamicGroups()
 
+    -- Release just the first-open preview job's pause inside our own.
+    -- The live grid must have its final positions when Resume checks it.
+    if frame.ReleasePreviewLayout then frame.ReleasePreviewLayout() end
     OptionsPrivate.Private.ClearFakeStates()
 
     for id, data in pairs(OptionsPrivate.Private.regions) do
@@ -241,6 +244,18 @@ function OptionsPrivate.CreateFrame()
     local updateFrame = OptionsPrivate.UpdateFrame(frame, true)
     if updateFrame and updateFrame.callbackFunc and not OptionsPrivate.hidingForCombat then
       updateFrame:Close(false)
+    end
+
+    -- The selected pane stays registered with Ace and can reopen without
+    -- a refill. Other displays build their tabs lazily on the next visit.
+    -- Leave the cache alone on a temporary hide or a combat interruption.
+    if not frame:IsShown() and not OptionsPrivate.hidingForCombat and not InCombatLockdown() then
+      local picked = frame.pickedDisplay
+      local id = type(picked) == "table" and tempGroup.id or picked
+      local active = id and aceOptions[id]
+      aceOptions = {}
+      if active then aceOptions[id] = active end
+      OptionsPrivate.commonOptionsCache:Clear()
     end
   end)
 

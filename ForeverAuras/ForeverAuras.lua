@@ -7039,7 +7039,11 @@ function Private.SetDefaultFormatters(data, input, keyPrefix, metaData)
       local formatter, args = Private.DefaultFormatterFor(metaData, trigger, sym)
       data[keyPrefix .. symbol .. "_format"] = formatter
       for arg, value in pairs(args or {}) do
-        data[keyPrefix .. symbol .. "_" .. arg] = value
+        local key = keyPrefix .. symbol .. "_" .. arg
+        -- Preserve partial imports that already supplied a colour.
+        if trigger or formatter ~= "Unit" or arg ~= "color" or data[key] == nil then
+          data[key] = value
+        end
       end
     end
     seenSymbols[symbol] = true
@@ -7066,8 +7070,15 @@ function Private.DefaultFormatterFor(stateMetaData, trigger, sym)
       end
     end
   else
+    -- For a newly typed unnumbered Unit use the same class-colour default as
+    -- its numbered form, but only if all providers agree. No saved overrides.
+    local allClass = true
     for index, perTriggerData in pairs(stateMetaData) do
       if perTriggerData[sym] then
+        local metadata = perTriggerData[sym]
+        if metadata.formatter ~= "Unit" or not metadata.formatterArgs or metadata.formatterArgs.color ~= "class" then
+          allClass = false
+        end
         if not formatter then
           formatter = perTriggerData[sym].formatter
         else
@@ -7077,6 +7088,7 @@ function Private.DefaultFormatterFor(stateMetaData, trigger, sym)
         end
       end
     end
+    if formatter == "Unit" and allClass then args.color = "class" end
   end
 
   return formatter or "none", args

@@ -700,7 +700,20 @@ function Display.ChainOrderBlocker(region, data, pendingTable)
         elseif Display.MeasuresEnd and Display.MeasuresEnd(d) then
           -- (dev.78) a member whose end is a measurement chain is whole when that chain is
           local mc = native and native.flow and native.flow.measureChain
-          if not (mc and #mc.buttons >= (Display.CHAIN_RECORDS or 10)) then return id end
+          -- A finished ordinary display can use its container edge when
+          -- the detached ruler failed before it could build a chain. A new
+          -- queued build, a partial chain or an unbound end still blocks.
+          local fallback = mc and mc.unmeasured and mc.region == r and mc.data == d
+            and not mc.applying and not mc.base
+            and #mc.buttons == 0 and native.flow.endFrame and native.active
+            and not native.applying and not native.instanceQueue and native.data == d
+            and native.instances[1] and not native.instances[1].flowMeasure
+            and native.flow.carrierPinned and native.flow.carrierEnd
+            and native.flow.endFrame == native.flow.carrierEnd.out
+            and not native.flow.carrierProblem and not native.flow.carrierBoxProblem
+            and not native.flow.carrierPinError and not native.flow.tooltipDirect
+            and Display.MeasuresEnd(data) and Display.FlowIndependent(data) and Display.FlowIndependent(d)
+          if not fallback and not (mc and #mc.buttons >= (Display.CHAIN_RECORDS or 10)) then return id end
         end
       end
     elseif id == data.id then after = true end
@@ -3111,14 +3124,22 @@ local function RemoveOtherUnitPoints(frame, wanted)
   return complete
 end
 
-local function RetryUnitGroup(group)
+local function RetryUnitGroup(group, frames)
   if RestrictedNow() then afterCombat[group] = true end
+  if frames and frames.deferUnitRows then frames.retryUnitRow = true end
 end
 
-local function PlaceFlowUnitPoint(group, frame, point, rel, relPoint, x, y)
-  if group.blizzardFlowFrames == "NAMEPLATE" then return Place(frame, point, rel, relPoint, x, y) end
+local function PlaceFlowUnitPoint(group, frames, frame, point, rel, relPoint, x, y)
+  if group.blizzardFlowFrames == "NAMEPLATE" then
+    -- These callers clear their plate anchors first. A previous point
+    -- cannot stand in for the write, even on a recycled plate token.
+    frame.faPlace = nil
+    local ok = not Busy(frame) and pcall(frame.SetPoint, frame, point, rel, relPoint, x, y)
+    if not ok then RetryUnitGroup(group, frames) end
+    return ok
+  end
   if not rel then
-    if not pcall(frame.ClearAllPoints, frame) then RetryUnitGroup(group) end
+    if not pcall(frame.ClearAllPoints, frame) then RetryUnitGroup(group, frames) end
     return false
   end
   local readable, same, extra = pcall(InspectUnitPoint, frame, point, rel, relPoint, x, y)
@@ -3126,12 +3147,12 @@ local function PlaceFlowUnitPoint(group, frame, point, rel, relPoint, x, y)
   -- SetPoint replaces a point of the same name. If the client refuses a new
   -- anchor, keep the old one. Remove any other corners only after success.
   if not pcall(frame.SetPoint, frame, point, rel, relPoint, x, y) then
-    RetryUnitGroup(group)
+    RetryUnitGroup(group, frames)
     return false
   end
   if not readable or extra then
     local ok, complete = pcall(RemoveOtherUnitPoints, frame, point)
-    if not ok or not complete then RetryUnitGroup(group) end
+    if not ok or not complete then RetryUnitGroup(group, frames) end
   end
   return true
 end
@@ -3177,10 +3198,10 @@ function Display.RelinkFlowUnits(group, onlyUnits, frames)
           local shadow = unit and instance.flowShadowActive and instance.flowShadow
           if shadow and not Busy(shadow) then
             if not unitFrames then shadow:ClearAllPoints() end
-            local linked = lastShadow[unit] and PlaceFlowUnitPoint(group, shadow, shStart, lastShadow[unit], shEnd, sh.pixel[1], sh.pixel[2])
+            local linked = lastShadow[unit] and PlaceFlowUnitPoint(group, frames, shadow, shStart, lastShadow[unit], shEnd, sh.pixel[1], sh.pixel[2])
             if not linked then
               local frame = UnitAnchor(mode, unit, frames)
-              if unitFrames then PlaceFlowUnitPoint(group, shadow, shStart, frame, point, frameX, frameY)
+              if unitFrames or (frame and lastShadow[unit]) then PlaceFlowUnitPoint(group, frames, shadow, shStart, frame, point, frameX, frameY)
               elseif frame then shadow:SetPoint(shStart, frame, point, frameX, frameY) end
             end
             lastShadow[unit] = shadow
@@ -3216,6 +3237,7 @@ function Display.RelinkFlowUnits(group, onlyUnits, frames)
       -- and centred placements mix a container's one-pixel edge correction
       -- (g.pixel, sh.pixel) into their offsets, which is not in display units.
       local regionPx = PixelsPerUnit(entry.region)
+      local centeredBack
       local function ContainerUnits(container, frame, x, y)
         local to = PixelsPerUnit(container)
         if not to then to = (mode == "UNITFRAME" and native.data.anchorFrameParent ~= false and PixelsPerUnit(frame)) or regionPx end
@@ -3228,10 +3250,10 @@ function Display.RelinkFlowUnits(group, onlyUnits, frames)
           local container = instance.container
           if not unitFrames then container:ClearAllPoints() end
           local previous = last[unit]
-          local linked = previous and PlaceFlowUnitPoint(group, container, start, previous[1], previous[2], previous[3] + ox, previous[4] + oy)
+          local linked = previous and PlaceFlowUnitPoint(group, frames, container, start, previous[1], previous[2], previous[3] + ox, previous[4] + oy)
           if not linked and lastShadow[unit] then
             -- Centred: start where the shadows end, half a spacing on.
-            linked = PlaceFlowUnitPoint(group, container, start, lastShadow[unit], shEnd,
+            linked = PlaceFlowUnitPoint(group, frames, container, start, lastShadow[unit], shEnd,
               sh.pixel[1] + g.sign[1] * halfSpacing + ox, sh.pixel[2] + g.sign[2] * halfSpacing + oy)
           end
           if not linked then
@@ -3246,17 +3268,23 @@ function Display.RelinkFlowUnits(group, onlyUnits, frames)
               -- the live row lands on the preview's pixel.
               local back = 0
               if sh then
-                back = Display.FlowHalf(entry.region, (along and width or height) + spacing)
-                  - Display.FlowHalf(entry.region, Display.FlowSpacing(group, entry.region, 0))
+                -- The leading half-step uses the display's scale, common to
+                -- its entire row. Keep the per-frame scale conversion below.
+                if not centeredBack or not regionPx then
+                  centeredBack = Display.FlowHalf(entry.region, (along and width or height) + spacing)
+                    - Display.FlowHalf(entry.region, Display.FlowSpacing(group, entry.region, 0))
+                end
+                back = centeredBack
               end
               local x, y = ContainerUnits(container, frame, frameX - g.sign[1] * back + ox, frameY - g.sign[2] * back + oy)
-              if unitFrames then PlaceFlowUnitPoint(group, container, start, frame, point, x, y)
+              if unitFrames or previous or lastShadow[unit] then
+                -- A failed plate link may also have its fallback refused.
+                PlaceFlowUnitPoint(group, frames, container, start, frame, point, x, y)
               else
-                container:ClearAllPoints()
                 container:SetPoint(start, frame, point, x, y)
               end
             elseif unitFrames then
-              PlaceFlowUnitPoint(group, container)
+              PlaceFlowUnitPoint(group, frames, container)
             end
           end
           local tail, endPoint = container, listEnd
@@ -3270,7 +3298,7 @@ function Display.RelinkFlowUnits(group, onlyUnits, frames)
             local presence = missingOnly and missing.presenceActive and missing.presence
             if presence and (not unitFrames or not Busy(presence)) then
               if not unitFrames then presence:ClearAllPoints() end
-              if PlaceFlowUnitPoint(group, presence, far, slot, start, g.sign[1] * (size + 1), g.sign[2] * (size + 1)) then
+              if PlaceFlowUnitPoint(group, frames, presence, far, slot, start, g.sign[1] * (size + 1), g.sign[2] * (size + 1)) then
                 tail, endPoint, dx, dy = presence, start, -ox, -oy
               end
             end
@@ -4470,7 +4498,7 @@ combatWatcher:SetScript("OnEvent", function(_, event)
     local current = WeakAuras.GetData(group.id)
     if current and current.regionType == "group" and current.blizzardFlow and not attempted[current] then
       attempted[current] = true
-      if not exitFrames and event == "PLAYER_REGEN_ENABLED" and current.blizzardFlowFrames == "UNITFRAME"
+      if not exitFrames and current.blizzardFlowFrames == "UNITFRAME"
           and frameFinder and frameFinder.NewLiveRosterLookup then
         exitFrames = frameFinder.NewLiveRosterLookup()
       end

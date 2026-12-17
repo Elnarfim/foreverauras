@@ -470,6 +470,11 @@ function ConstructFunction(prototype, trigger)
     table.insert(ret, "  state.changed = true\n")
   end
 
+  -- Resolve the built-in through the trigger environment once per match.
+  -- Each value still gets its own secret check before comparison.
+  if #store > 1 then
+    table.insert(ret, "  local hasanysecretvalues = hasanysecretvalues\n")
+  end
   for _, v in ipairs(store) do
     table.insert(ret, "    if hasanysecretvalues(" .. v .. ", state." .. v .. ") or (state." .. v .. " ~= " .. v .. ") then\n")
     table.insert(ret, "      state." .. v .. " = " .. v .. "\n")

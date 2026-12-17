@@ -667,6 +667,9 @@ Chillhowl: 3491
         fn()
       end
       OptionsPrivate.Private.callbacks:RegisterCallback("AuraWarningsUpdated", function(event, uid)
+        if Private.HitchCounting and Private.HitchCounting() and not WeakAuras.IsOptionsOpen() then
+          Private.HitchCount("ops: closed editor warning refresh")
+        end
         local id = OptionsPrivate.Private.UIDtoID(uid)
         if displayButtons[id] then
           -- The button does not yet exists if a new aura is created
@@ -782,7 +785,16 @@ local function LayoutDisplayButtons(msg)
   frame.buttonsScroll:AddChild(frame.loadedButton);
   frame.buttonsScroll:AddChild(frame.unloadedButton);
 
+  -- Only the first editor open builds the list. Its preview can still be
+  -- between yields when the editor closes and restores live displays.
   local layoutSuspended
+  local function ReleasePreviewLayout()
+    if not layoutSuspended then return end
+    local suspended = layoutSuspended
+    layoutSuspended = nil
+    frame.ReleasePreviewLayout = nil
+    OptionsPrivate.Private.ResumeAllDynamicGroups(suspended)
+  end
   local func2 = function()
     local num = frame.loadProgressNum or 0;
     for _, id in pairs(unloadedSorted) do
@@ -810,23 +822,23 @@ local function LayoutDisplayButtons(msg)
     frame.buttonsScroll:PerformLayout()
     OptionsPrivate.SortDisplayButtons(msg);
 
-    -- ForeverAuras: held in layoutSuspended so the job's Finally can release
-    -- the groups if the job dies between these yields.
-    layoutSuspended = OptionsPrivate.Private.PauseAllDynamicGroups()
     if (WeakAuras.IsOptionsOpen()) then
+      -- Acquire only when a preview is about to run, including a fast reopen.
       for id, button in pairs(displayButtons) do
         if OptionsPrivate.Private.loaded[id] then
           coroutine.yield();
+          if not layoutSuspended and WeakAuras.IsOptionsOpen() then
+            layoutSuspended = OptionsPrivate.Private.PauseAllDynamicGroups()
+            frame.ReleasePreviewLayout = ReleasePreviewLayout
+          end
           button:PriorityShow(1);
           coroutine.yield()
         end
       end
       OptionsPrivate.Private.OptionsFrame().loadedButton:RecheckVisibility()
       coroutine.yield()
+      ReleasePreviewLayout()
     end
-    local suspended = layoutSuspended
-    layoutSuspended = nil
-    OptionsPrivate.Private.ResumeAllDynamicGroups(suspended)
 
     frame:SetLoadProgressVisible(false)
   end
@@ -861,13 +873,7 @@ local function LayoutDisplayButtons(msg)
 
    -- ForeverAuras: a job that errors out between its pause and its resume
    -- (the thread dies and is removed) still releases the groups it paused.
-   OptionsPrivate.Private:Async({name = "LayoutDisplayButtons2"}, func2):Finally(function()
-     if layoutSuspended then
-       local suspended = layoutSuspended
-       layoutSuspended = nil
-       OptionsPrivate.Private.ResumeAllDynamicGroups(suspended)
-     end
-   end)
+   OptionsPrivate.Private:Async({name = "LayoutDisplayButtons2"}, func2):Finally(ReleasePreviewLayout)
   end
 
   OptionsPrivate.Private:Async({name = "LayoutDisplayButtons1"}, func1)
@@ -2386,8 +2392,11 @@ function OptionsPrivate.DuplicateCollapseData(id, namespace, path)
   end
 end
 
+OptionsPrivate.nameParts = {default = L["Default"], first = L["First Name"], last = L["Surname"], full = L["Full Name"]}
+OptionsPrivate.namePartOrder = {"default", "first", "last", "full"}
+
 function OptionsPrivate.AddTextFormatOption(input, withHeader, get, addOption, hidden, setHidden,
-                                            withoutColor, index, total, addNativeOptions)
+                                            withoutColor, index, total, addNativeOptions, display, element, prefix)
   local headerOption
   if withHeader and (not index or index == 1) then
     headerOption =  {
@@ -2443,8 +2452,49 @@ function OptionsPrivate.AddTextFormatOption(input, withHeader, get, addOption, h
         })
 
         local selectedFormat = get(symbol .. "_format")
+        local add = addOption
+        -- Only display text. Outgoing messages keep their existing controls.
+        if display and not withoutColor and RegionalUniqueNamesEnabled and RegionalUniqueNamesEnabled() then
+          local private = OptionsPrivate.Private
+          local unit = selectedFormat == "Unit"
+          local raw = not selectedFormat or selectedFormat == "none" or selectedFormat == "string"
+          if selectedFormat == "guid" or (unit or raw) and private.SupportsNameFormat(display, symbol, unit) then
+            local function choice(suffix, title, values, order, default)
+              local key = symbol .. suffix
+              addOption(key, {
+                type = "select", name = title, values = values, sorting = order, hidden = hidden,
+                width = WeakAuras.normalWidth,
+                get = function() return get(key) or default end,
+                set = function(_, value)
+                  if not values[value] then return end
+                  if value == default then value = nil end
+                  element[prefix .. key] = value
+                  WeakAuras.Add(display)
+                end,
+              })
+            end
+            local function parts()
+              choice("_name_part", L["Name Format"], OptionsPrivate.nameParts, OptionsPrivate.namePartOrder, "default")
+            end
+            if raw then
+              choice("_name_color", L["Color"], private.unit_color_types, nil, "none")
+              parts()
+            else
+              add = function(key, option)
+                if key == symbol .. "_realm_name" then
+                  parts()
+                  -- Keep a previously saved realm choice accessible until cleared.
+                  local saved = get(key)
+                  if saved and saved ~= "never" then addOption(key, option) end
+                else
+                  addOption(key, option)
+                end
+              end
+            end
+          end
+        end
         if (OptionsPrivate.Private.format_types[selectedFormat]) then
-          OptionsPrivate.Private.format_types[selectedFormat].AddOptions(symbol, hidden, addOption, get, withoutColor)
+          OptionsPrivate.Private.format_types[selectedFormat].AddOptions(symbol, hidden, add, get, withoutColor)
         end
         seenSymbols[symbol] = true
       end

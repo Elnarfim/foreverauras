@@ -234,6 +234,9 @@ function OptionsPrivate.GetTriggerOptions(data)
   }
 
   if data.controlledChildren then
+    -- Reserve this key before replaceNameDescFuncs walks the table. Adding
+    -- it during pairs() can skip args and lose the merged hover reasons.
+    triggerOptions.desc = ""
     removeFuncs(triggerOptions, true);
     replaceNameDescFuncs(triggerOptions, data, "trigger");
     replaceImageFuncs(triggerOptions, data, "trigger");

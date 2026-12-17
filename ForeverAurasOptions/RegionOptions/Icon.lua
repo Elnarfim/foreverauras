@@ -77,6 +77,15 @@ local function createOptions(id, data)
       hidden = function() return not OptionsPrivate.Private.CanHaveTooltip(data) end,
       order = 6
     },
+    allowCooldownPing = {
+      type = "toggle",
+      width = WeakAuras.normalWidth,
+      name = L["Allow Cooldown Pings"],
+      descStyle = "none",
+      get = function() return OptionsPrivate.Private.CooldownPingEnabled(data) end,
+      hidden = function() return not OptionsPrivate.Private.CooldownPingTrigger(data) end,
+      order = 6.5,
+    },
     iconExtraDescription = {
       type = "execute",
       control = "WeakAurasExpandSmall",

@@ -525,9 +525,9 @@ local function Refresh(region, data, units, shown, publicInfo, force)
   return true
 end
 
-function Display.RefreshGroupResult(region, data, units, shown, publicInfo, force)
+function Display.RefreshGroupResult(region, data, units, shown, publicInfo, force, worldReads, ids)
   if Display.GroupMatchMode(data,Display.GetTrigger(data)) ~= "aggregate" then
-    local ok,accepted=pcall(Display.RefreshGroupClones,region,data,units,shown,publicInfo,force)
+    local ok,accepted=pcall(Display.RefreshGroupClones,region,data,units,shown,publicInfo,force,worldReads,ids)
     if not ok or not accepted then Display.HideGroupResult(region); return false end
     return true
   end
