@@ -1,4 +1,4 @@
--- Modified for ForeverAuras, 2026-12-14.
+-- Modified for ForeverAuras, 2026-12-17.
 -- Credit: Elnarfim
 if not WeakAuras.IsLibsOK() then return end
 
@@ -884,6 +884,7 @@ ForeverAuras 버전을 업그레이드하거나 이 위크오라를 설치하지
 	L["Toggle the visibility of all non-loaded displays"] = "불러오지 않은 모든 디스플레이를 표시하거나 숨깁니다"
 	L["Toggle the visibility of this display"] = "이 디스플레이를 표시하거나 숨깁니다"
 	L["Tooltip Content"] = "툴팁 내용"
+	L["Allow Cooldown Pings"] = "쿨기에 핑 허용"
 	L["Tooltip on Mouseover"] = "마우스 커서를 올리면 툴팁 표시"
 	L["Tooltip Pattern Match"] = "툴팁 패턴 일치"
 	L["Tooltip Text"] = "툴팁 텍스트"
