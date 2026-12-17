@@ -39,13 +39,16 @@ end
 
 -- Prefer the fresh filtered timer; the event-scoped flag may be stale.
 function Private.IsSpellCooldownGCD(spellID, freshGeneration)
-  -- The built-in spell trigger may have read both answers in this invocation.
+  -- The built-in spell trigger may have read a fresh duration in this invocation.
   -- Discard its generation if another cooldown event or frame intervened.
   local duration, info
   if freshGeneration and freshGeneration == cacheGeneration and cooldownCacheFrame == GetTime() then
     local base = baseCache[spellID]
     if base and base.generation == freshGeneration then
-      duration, info = base.cooldown, base.info
+      duration = base.cooldown
+      -- A sweep can predate the first swipe. Reuse only a numeric clock
+      -- fetched directly with this timer.
+      if not base.infoFromSweep then info = base.info end
     end
   end
   duration = duration or C_Spell.GetSpellCooldownDuration(spellID, true)
@@ -231,8 +234,11 @@ function ReadSpellBase(spellID, wantFreshGCD)
   base.zero = zero
   Private.HitchCount("cooldown spell read")
   Private.HitchCount("cooldown base query", charges and 3 or 2)
-  -- An earlier GCD sweep may predate the first swipe, even in this frame.
-  if wantFreshGCD and not rawAvailable and info and base.cooldown then
+  -- The filtered timer is always fresh here. Record where the raw answer
+  -- came from before returning its generation. Shoot (5019) also stamps
+  -- rawGeneration on a direct read, so that stamp cannot tell us later.
+  if wantFreshGCD and info and base.cooldown then
+    base.infoFromSweep = rawAvailable
     return base, cacheGeneration
   end
   return base

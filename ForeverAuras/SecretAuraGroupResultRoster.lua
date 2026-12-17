@@ -296,10 +296,81 @@ local function GroupOwners(selection)
   return owners
 end
 
+-- In a tracker row each new member allocates a full native
+-- batch per spell. A roster that fills in after login must use the same
+-- frame budget as the display loader, not do it all in a roster event.
+local warming, posted, DrainMembers = {}
+local function ScheduleMembers()
+  if not posted then
+    posted = true
+    C_Timer.After(0, DrainMembers)
+  end
+end
+
+local function StageMembers(region, state, clones, units, publishing)
+  local prior = warming[region]
+  if prior then
+    warming[region] = nil
+    if prior.clones ~= clones or prior.state ~= state or prior.generation ~= clones.generation then prior = nil end
+  end
+  if not clones or not clones.memberCandidate or clones.waitingOn or not units[1]
+    or clones.centered or state.hasFilters or state.pets then return end
+  local shared = clones.shared
+  if not shared and not prior and #units > 8 and not next(clones.entries) and Display.BeginCloneBatch then
+    shared = Display.BeginCloneBatch(clones,units)
+  end
+  local suspended
+  if shared then
+    if shared.collecting or shared.cancelled or shared.busy then return end
+    suspended = not InCombatLockdown or InCombatLockdown()
+      or not C_Secrets or not C_Secrets.ShouldAurasBeSecret or C_Secrets.ShouldAurasBeSecret()
+  elseif not next(clones.entries) then
+    -- Do not claim a new row that can still choose the shared renderer.
+    local parent = WeakAuras.GetRegion(state.data.parent)
+    if not parent then return end
+    local readers = parent.faMemberReaders
+    if readers and not readers.blocked then return end
+    -- An empty row already queued for ordinary preparation keeps its
+    -- reservation if restrictions lift before the first batch runs.
+    if not readers and not prior and C_Secrets and C_Secrets.ShouldAurasBeSecret
+      and not C_Secrets.ShouldAurasBeSecret() then return end
+  end
+  local fresh = 0
+  for _, unit in ipairs(units) do
+    local entry = clones.entries[unit]
+    if not entry or not shared and entry.generation ~= clones.generation then
+      fresh = fresh + 1
+      if fresh > 1 then break end
+    end
+  end
+  -- Preserve the reservation through repeated restriction events even if
+  -- this spell was the first to finish. No partial row is published.
+  local hold = clones.batchHeld and (suspended or not publishing)
+  if fresh <= 1 and not prior and not hold then
+    clones.batchHeld = nil
+    return
+  end
+  -- Keep only previously active slots until all spells finish. Existing
+  -- removals and occupant changes still go through the normal dispatcher.
+  local keep = {}
+  for _, unit in ipairs(units) do
+    local entry = clones.entries[unit]
+    if entry and entry.active and entry.generation == clones.generation then keep[#keep+1] = unit end
+  end
+  if #keep == #units then clones.batchHeld = nil; return end
+  clones.batchHeld = shared and true or nil
+  if suspended then return keep end
+  warming[region] = {state=state, epoch=state.epoch, clones=clones, generation=clones.generation, units=units, shared=shared}
+  ScheduleMembers()
+  return keep
+end
+
 -- Lend only discarded work to a new roster dispatch. Remove it from the
 -- pool while in use so a nested event cannot overwrite the outer check.
 local spareRosterWork
-local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken, flagStatus, worldReads)
+-- Nested notifications invalidate any sample from an earlier pass.
+local rosterDispatch = 0
+local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken, flagStatus, worldReads, pass, previous)
   local data = state.data
   if leaving or not region:IsShown() or (WeakAuras.IsOptionsOpen() and not InCombatLockdown()) then
     state.epoch = state.epoch + 1
@@ -347,7 +418,14 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
   -- temporary tables to the next comparable row in this dispatch. A row
   -- that installs them as live state never hands them on.
   local units, statuses, ids, seenIds, previousIDs, unavailable
-  local shareUnavailable = shareRoster and (refresh == "combatExit" or refresh == "restrictions")
+  local shareUnavailable = shareRoster and (refresh == "combatExit" or refresh == "restrictions"
+    or refresh == "roster" and clones and clones.shared ~= nil)
+  -- Consecutive spell filters on a shared member reader have identical
+  -- eligibility rules. Borrow only an eligible slot from this notification.
+  -- Each filter still confirms the public occupant before using it.
+  local tracker = pass and (refresh == "world" or refresh == "roster" or refresh == "status")
+    and clones and clones.memberCandidate and OrdinaryStatus(state, trigger, filters)
+  local sharedIDs = tracker and previous and previous.data.parent == data.parent and previous.ids
   local borrowed = shareRoster and not rosterWork and spareRosterWork
   if borrowed then
     rosterWork, spareRosterWork = spareRosterWork, nil
@@ -370,6 +448,17 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
     -- can also be reused on combat exit or a restriction change. Retry refused answers.
     local priorID = previousIDs and previousIDs[token]
     local status = priorID and "eligible" or token == flagToken and flagStatus
+    local checked, currentID
+    if not status and sharedIDs and sharedIDs[token] and sharedIDs[token] ~= "" and pass == rosterDispatch then
+      checked = true
+      local ok, value = pcall(UnitGUID, token)
+      if ok and not issecretvalue(value) and type(value) == "string" then
+        currentID = value
+        if pass == rosterDispatch and value == sharedIDs[token] then
+          priorID, status = value, "eligible"
+        end
+      end
+    end
     if not status and shareUnavailable and unavailable and unavailable[token] then status = "unknown" end
     if not status then
       local confirmed
@@ -385,8 +474,8 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
     elseif status == "unknown" then complete = false end
     if status == "eligible" then
       units[#units + 1] = token
-      local id = priorID
-      if not id then
+      local id = priorID or currentID
+      if not id and not checked then
         local ok, value = pcall(UnitGUID, token)
         if ok and not issecretvalue(value) and type(value) == "string" then id = value end
       end
@@ -429,6 +518,12 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
   end
   state.epoch = state.epoch + 1
   local epoch = state.epoch
+  local kept
+  if pass or refresh == "retry" or refresh == "prepared" or warming[region]
+    or clones and (clones.batchHeld or #units > 8 and clones.memberCandidate) then
+    kept = StageMembers(region, state, clones, units, refresh == "prepared")
+    if kept then units, complete = kept, false end
+  end
   local allowsZero = Display.GroupResultZeroAllowed(trigger,#units)
   local missing = allowsZero or (trigger.showClones and trigger.combinePerUnit and (trigger.perUnitMode=="all" or trigger.perUnitMode=="unaffected"))
   local show = #units > 0 or (complete and allowsZero)
@@ -437,7 +532,7 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
   local settling = missing and complete and show and (changed or force or not state.ready)
   local ok = Display.RefreshGroupResult(region,data,units,show and not settling,info,force,worldReads,worldReads and ids)
   if ok then stopped[region] = nil end
-  state.ready = ok and not settling
+  state.ready = ok and not kept and not settling and not (clones and clones.memberPending)
   if ok and settling then
     -- Native UpdateAllAuras queues parsing and assignment. Leave slots visible
     -- to the native OnUpdate; only the painted reminder is muted. This is a
@@ -464,7 +559,103 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
     end
     C_Timer.After(0.25,function() probe(false) end)
   end
+  if tracker and state.ready and not state.configure and clones.shared and state.epoch == epoch then
+    return ok, nil, state
+  end
   return ok
+end
+
+-- A single refused registration can retire the shared host even when
+-- no further restriction event is due. Re-enter the paced fallback once,
+-- only for the exact displays still waiting for that failed handover.
+function Display.RetrySeparateRoster(rows)
+  local retry = {}
+  for _, row in pairs(rows) do
+    local state = live[row.region]
+    if state and state.data == row.data then
+      retry[row.region] = {state=state, epoch=state.epoch, row=row}
+    end
+  end
+  C_Timer.After(0,function()
+    if leaving then return end
+    for region, item in pairs(retry) do
+      local state = live[region]
+      if state == item.state and state.epoch == item.epoch and not state.info and not state.ready
+        and region.faGroupClones == item.row and not item.row.shared and region:IsShown() then
+        Rebind(region,state,"retry")
+      end
+    end
+  end)
+end
+
+local function Current(region, job)
+  return live[region] == job.state and job.epoch == job.state.epoch and region.faGroupClones == job.clones
+    and job.generation == job.clones.generation and job.clones.shared == job.shared and not job.clones.waitingOn
+    and not leaving and region:IsShown() and not (WeakAuras.IsOptionsOpen() and not InCombatLockdown())
+end
+
+DrainMembers = function()
+  posted = nil
+  if not next(warming) then return end
+  if not next(live) or leaving then wipe(warming); return end
+  local left = Display.FrameBudgetLeft()
+  if left <= 0 then ScheduleMembers(); return end
+  local start, count = debugprofilestop(), 0
+  for region, job in pairs(warming) do
+    if not Current(region,job) then
+      warming[region] = nil
+    elseif job.shared and (InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()) then
+      -- A restriction may start before the roster receives its event.
+      -- Leave every selector reserved for the existing unlock retry.
+      warming[region] = nil
+      job.state.ready, job.state.info = false, nil
+    else
+      for _, unit in ipairs(job.units) do
+        local entry = job.clones.entries[unit]
+        if not entry or not job.shared and entry.generation ~= job.generation then
+          local prepare = job.shared and Display.StageSharedClone or Display.PrepareGroupCloneEntry
+          local ok, warmed = pcall(prepare,job.clones,unit)
+          count = count + 1
+          if warming[region] ~= job or not Current(region,job) then
+            -- A nested event installed newer work. Continue on a fresh pass.
+            Display.FrameBudgetSpend(debugprofilestop()-start)
+            ScheduleMembers()
+            return
+          end
+          if not ok or not warmed then
+            warming[region] = nil
+            job.state.ready, job.state.info = false, nil
+            break
+          end
+          if count >= 8 or debugprofilestop()-start >= left then
+            Display.FrameBudgetSpend(debugprofilestop()-start)
+            ScheduleMembers()
+            return
+          end
+        end
+      end
+    end
+  end
+  -- Recheck current membership and labels before enabling prepared hosts.
+  if count > 0 then
+    Display.FrameBudgetSpend(debugprofilestop()-start)
+    ScheduleMembers()
+    return
+  end
+  local prepared, pass = warming, rosterDispatch
+  warming = {}
+  for region, job in pairs(prepared) do
+    if Current(region,job) then
+      if pass == rosterDispatch then
+        Rebind(region,job.state,"prepared")
+      elseif not warming[region] then
+        -- Another roster dispatch interrupted this publication.
+        warming[region] = job
+        ScheduleMembers()
+      end
+    end
+  end
+  Display.FrameBudgetSpend(debugprofilestop()-start)
 end
 
 local rosterEvents = {"PLAYER_ENTERING_WORLD","PLAYER_LEAVING_WORLD","GROUP_ROSTER_UPDATE","UNIT_CONNECTION",
@@ -543,6 +734,8 @@ local function OnRosterEvent(_, event, unit)
   if event == "PLAYER_REGEN_ENABLED" or event == "ADDON_RESTRICTION_STATE_CHANGED" then
     for region in pairs(stopped) do Park(region) end
   end
+  rosterDispatch = rosterDispatch + 1
+  local pass, previous = rosterDispatch, nil
   local checkedUnit, checkedStatus, raidToken, rosterWork, labelReads, worldReads
   for region,state in pairs(live) do
     local mode, token, changedPet, rebindToken, rebindStatus = nil, unit
@@ -635,7 +828,8 @@ local function OnRosterEvent(_, event, unit)
           if not worldReads.worldPass.interrupted then resume = worldReads end
         end
       end
-      local ok, nextWork = Rebind(region,state,mode,changedPet,rosterWork,rebindToken,rebindStatus,resume)
+      local ok, nextWork, source = Rebind(region,state,mode,changedPet,rosterWork,rebindToken,rebindStatus,resume,pass,previous)
+      previous = source
       if worldReads and (not resume or not ok) then worldReads.generation = worldReads.generation + 1 end
       rosterWork = nextWork
       if labelReads and not nextWork then labelReads.generation=labelReads.generation+1 end
@@ -652,7 +846,8 @@ local function OnRosterEvent(_, event, unit)
       elseif event=="PLAYER_ROLES_ASSIGNED" and labels.role then Display.RefreshGroupCloneLabels(region,nil,"role")
       elseif event=="RAID_TARGET_UPDATE" and labels.mark then Display.RefreshGroupCloneLabels(region,nil,"mark")
       elseif (event=="PLAYER_REGEN_DISABLED" or event=="PLAYER_REGEN_ENABLED" or event=="ADDON_RESTRICTION_STATE_CHANGED")
-        and (labels.name or labels.role or labels.mark) then
+        and (labels.name or labels.role or labels.mark or event~="PLAYER_REGEN_DISABLED"
+          and region.faGroupClones and region.faGroupClones.memberCandidate) then
         if shareLabelNames and labels.name and not labelReads then labelReads=Display.AcquireGroupLabelReads() end
         local generation = labelReads and labelReads.generation
         Display.RefreshGroupCloneLabels(region,nil,nil,labelReads)

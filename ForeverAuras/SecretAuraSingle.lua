@@ -1262,6 +1262,7 @@ function Display.SyncUnitGroupPresence(region, group)
   for _, instance in ipairs(native.instances) do
     local missing = instance.single and instance.single.missing
     if missing and missing.perUnit and missing.active and missing.presence
+      and missing.mainClip ~= missing.presence
       and (missing.presenceChangePending or missing.presenceActive == solo) then
       local ok, accepted = pcall(ChangeUnitPresence, missing, solo)
       if ok and accepted then
@@ -1328,6 +1329,287 @@ function Display.StyleEraser(native, data)
   eraser:Show()
 end
 
+-- A horizontal raid-frame reminder can reuse the helper which already
+-- advances the next icon. Its width still controls only the row. Its height
+-- closes a leaf clip by pinning the clip's top to the helper's bottom and
+-- vice versa. The clip never feeds back into the position of any sibling.
+local function UnitPresenceClip(missing, region, data, filter, candidates, group, width, height, margin)
+  local growth = Display.FlowGrowthKey(group)
+  if growth ~= "RIGHT" and growth ~= "CENTER_HORIZONTAL" and growth ~= "LEFT" then return end
+  local layout = Display.FlowPresenceSize(data)
+  if layout.elementWidth < 1 then return end
+  local y = math.ceil(height + margin) + 2
+  layout.elementHeight = 2 * y
+  EnsurePresence(missing, region, data, filter, candidates, true, nil, layout)
+  local helper = missing.presence
+  if not helper or not missing.presenceActive or Locked(helper) then return true end
+  -- Establish the very same anchor as RelinkFlowUnits before using it as
+  -- the clip's source. A refused write keeps the independent reader.
+  local left = growth == "LEFT"
+  local start = Display.FlowUnitStart(group)
+  local far = left and start:gsub("RIGHT", "LEFT") or start:gsub("LEFT", "RIGHT")
+  if pcall(helper.ClearAllPoints, helper)
+    and pcall(helper.SetPoint, helper, far, missing.slot, start, left and -layout.elementWidth or layout.elementWidth, 0) then
+    return true, math.ceil(margin + layout.elementWidth + width) + 2, y
+  end
+  return true
+end
+
+-- One existing raid-frame Missing icon can use an independent native
+-- slot on a group clone reader. The tracker keeps its eight separate
+-- priorities. Neither side ever needs the other to load or stay loaded.
+do
+  local key = "FARaidReminder"
+  local _, _, _, timer = Private.TimedAPI("Modern reminder sharing")
+  local function Weak() return setmetatable({}, {__mode="v"}) end
+  local offered, wanted, queued, retry = Weak(), Weak(), {}, setmetatable({}, {__mode="k"})
+  local prepared, pending, revision
+  local posted
+  local pendingPark = setmetatable({}, {__mode="k"})
+
+  local function SetEdge(m, marker)
+    if marker then
+      -- Move both corners together. The artwork stays on its raid frame.
+      m.clip:SetPoint("BOTTOMRIGHT", marker, "TOPLEFT", m.moveX, m.moveY)
+      m.clip:SetPoint("TOPLEFT", marker, "TOPLEFT", m.edgeX, m.edgeY)
+    else
+      m.clip:SetPoint("TOPLEFT", m.container, "TOPRIGHT", m.edgeX, m.edgeY)
+      m.clip:SetPoint("BOTTOMRIGHT", m.slot, "BOTTOMRIGHT", m.rightX, m.rightY)
+    end
+  end
+
+  local function Park(b)
+    local gate = b.reminderGate
+    if not gate then return end
+    -- Setup may have stopped before the native slot was registered.
+    -- Do not keep retrying a disable for a key that does not exist.
+    local ok, exists = pcall(b.host.HasAuraSlot, b.host, key)
+    local absent = ok and not issecretvalue(exists) and exists == false
+    local off = absent or pcall(b.host.SetAuraSlotEnabled, b.host, key, false)
+    local free = pcall(gate.origin.ClearAllPoints, gate.origin)
+    if off and free then
+      pendingPark[b] = nil
+    else
+      pendingPark[b] = true
+    end
+  end
+
+  -- If a write is denied the pending clip is hidden. Never retain an
+  -- obsolete consumer via the tracker or present its last answer.
+  local function Restore(m)
+    if not m.active then return true end
+    if m.restoreReader and m.boundUnit and (m.container.faEnabled ~= true or m.container.faPending ~= nil) then
+      if not pcall(m.container.SetEnabled, m.container, true) or not m.container.faEnabled or m.container.faPending ~= nil then return false end
+    end
+    if not pcall(SetEdge, m) then return false end
+    if m.restoreReader and m.boundUnit and not pcall(m.clip.Show, m.clip) then return false end
+    return true
+  end
+
+  local function Release(m, restore)
+    local b = m.sharedReminder
+    if not b and not retry[m] then return true end
+    m.restoreReader = restore and true or false
+    if b then
+      m.sharedReminder, b.reminder = nil, nil
+      Park(b)
+    end
+    if Restore(m) then
+      m.restoreReader, retry[m] = nil, nil
+      return true
+    end
+    retry[m] = true
+    pcall(m.clip.Hide, m.clip)
+    Display.NotePendingRelayout(m.reminderRegion)
+    return false
+  end
+
+  function Display.UnbindFrameReminder(m, restore)
+    if not m then return true end
+    if m.boundUnit and wanted[m.boundUnit] == m then wanted[m.boundUnit] = nil end
+    if pending == m then revision = nil end
+    return Release(m, restore)
+  end
+
+  function Display.FrameReminderLive(m)
+    local b = m.sharedReminder
+    return b and b.reminder == m and b.unit == m.boundUnit and b.n > 0
+      and b.host.faEnabled and b.host.faPending == nil and not b.owner.cancelled
+  end
+
+  -- As in SharedGridButton, a native assignment supplies a wide string
+  -- even at zero stacks. Clearing the assignment empties it. Only its
+  -- right edge moves. The addon never reads the text or its position.
+  local function MakeGate(button, gate)
+    button:EnableMouse(false)
+    button:SetSize(1, 1)
+    button:SetPoint("TOPLEFT", gate.origin, "TOPLEFT")
+    local text = button:CreateFontString(nil, "BACKGROUND")
+    local size, fill = Display.GateFill(384, 384)
+    assert(text:SetFont(STANDARD_TEXT_FONT, size, ""))
+    text:SetWordWrap(false)
+    text:SetWidth(0)
+    text:SetJustifyH("LEFT")
+    text:SetPoint("LEFT", button, "TOPLEFT", -3, 0)
+    text:SetAlpha(0)
+    text:Show()
+    gate.tip:SetPoint("TOPLEFT", text, "RIGHT")
+    button:SetApplicationCount(text, {formatter=assert(Display.GateFormatter(0, nil, fill))})
+    gate.ready = true
+  end
+
+  local function MarkFrame(parent)
+    local frame = CreateFrame("Frame", nil, parent, "DisableUntrustedLayoutScriptsTemplate")
+    frame:EnableMouse(false)
+    frame:SetSize(1, 1)
+    return frame
+  end
+
+  local function Attach(b, m, commit)
+    local host = b.host
+    if Locked(host) or Locked(m.container) or Locked(m.clip) or Locked(m.slot) then return end
+    local visible, scale, other = host:IsVisible(), host:GetEffectiveScale(), m.slot:GetEffectiveScale()
+    if issecretvalue(visible) or not visible or issecretvalue(scale) or issecretvalue(other)
+      or not scale or not other or scale <= 0 or other > scale * 2 or scale > other * 2 then return end
+    local gate = b.reminderGate
+    if commit then
+      assert(gate and gate.ready)
+    elseif not gate then
+      if not b.owner.reminderWatch then
+        -- This is our own child of the tracker's start frame. It has no
+        -- anchors to a native button, and never watches aura visibility.
+        local watch = CreateFrame("Frame", nil, b.owner.start)
+        watch:SetSize(1, 1)
+        watch:EnableMouse(false)
+        local owner = b.owner
+        local function Changed(on)
+          for _, bucket in pairs(owner.buckets) do
+            Display.FrameReminderReader(bucket, on and not owner.cancelled)
+          end
+        end
+        watch:SetScript("OnHide", function() Changed(false) end)
+        watch:SetScript("OnShow", function() Changed(true) end)
+        b.owner.reminderWatch = watch
+      end
+      gate = {origin=MarkFrame(host), tip=MarkFrame(host)}
+      b.reminderGate = gate
+      host:AddAuraSlot(key, "HELPFUL", {
+        candidateFilters=m.reminderCandidates,
+        initializeFrame=function(button) pcall(MakeGate, button, gate) end,
+      })
+      assert(gate.ready)
+    else
+      host:SetAuraSlotCandidateFilters(key, m.reminderCandidates)
+      host:SetAuraSlotEnabled(key, true)
+    end
+    local enabled = host:IsAuraSlotEnabled(key)
+    assert(not issecretvalue(enabled) and enabled == true)
+    if not commit then
+      gate.origin:SetPoint("TOPLEFT", m.slot, "TOPLEFT")
+      return true
+    end
+    assert(not b.owner.cancelled and m.boundUnit == b.unit and m.active and b.host.faEnabled)
+    b.reminder, m.sharedReminder = m, b
+    m.container:SetEnabled(false)
+    assert(m.container.faEnabled == false and m.container.faPending == nil)
+    SetEdge(m, gate.tip)
+    return true
+  end
+
+  -- One new slot per turn, outside combat and aura restrictions. Adding
+  -- a slot refreshes its host. Do not build a raid of slots in one pass.
+  local function Eligible(b, m)
+    return b and m and b.n == 8 and not b.reminder and not b.reminderFailed and not pendingPark[b]
+      and not m.sharedReminder and not retry[m] and not b.owner.busy and not b.owner.cancelled
+      and not b.owner.collecting and b.host.faEnabled and b.host.faPending == nil
+      and m.active and m.reminderCandidates and m.boundUnit == b.unit
+      and m.container.faEnabled and m.container.faPending == nil
+  end
+
+  local function Pump()
+    local paused = RestrictionsActive() or WeakAuras.IsOptionsOpen()
+    -- Allow a native update before moving the clip. A stale unit,
+    -- configuration or owner keeps the original reader.
+    if prepared then
+      local b, m = prepared, pending
+      local current = offered[b.unit] == b and wanted[b.unit] == m and revision == m.clipRevision
+      prepared, pending, revision = nil, nil, nil
+      local ok, done = true, false
+      if not paused and current and Eligible(b, m) then ok, done = pcall(Attach, b, m, true) end
+      if not done then
+        if not ok then b.reminderFailed = true end
+        if m.sharedReminder == b then Release(m, true) else Park(b) end
+        if current and paused then queued[b.unit] = true end
+      end
+    end
+    if paused then posted = nil; return end
+    local unit = next(queued)
+    if unit then
+      queued[unit] = nil
+      local b, m = offered[unit], wanted[unit]
+      if Eligible(b, m) then
+        local ok, ready = pcall(Attach, b, m)
+        if ok and ready then
+          prepared, pending, revision = b, m, m.clipRevision
+        elseif not ok then
+          b.reminderFailed = true
+          Park(b)
+        end
+      end
+    end
+    if prepared or next(queued) then timer.After(0, Pump) else posted = nil end
+  end
+
+  local function Queue(unit)
+    if wanted[unit] and offered[unit] and not offered[unit].reminder and not offered[unit].reminderFailed then
+      queued[unit] = true
+      if not posted then posted = true; timer.After(0, Pump) end
+    end
+  end
+
+  function Display.ResumeFrameReminders()
+    if not next(queued) and not next(retry) and not next(pendingPark) then return end
+    if RestrictionsActive() or WeakAuras.IsOptionsOpen() then return end
+    for b in pairs(pendingPark) do
+      Park(b)
+      if not pendingPark[b] then Queue(b.unit) end
+    end
+    for m in pairs(retry) do Release(m, m.restoreReader) end
+    if next(queued) and not posted then posted = true; timer.After(0, Pump) end
+  end
+
+  function Display.FrameReminderReader(b, on)
+    local unit = b.unit
+    if not unit then return end
+    if not on then
+      if offered[unit] == b then offered[unit] = nil end
+      if prepared == b then revision = nil end
+      if b.reminder then Release(b.reminder, true) end
+    elseif not b.reminderFailed and b.n == 8 and not b.reminder
+      and (not offered[unit] or offered[unit] == b) and (prepared ~= b or not revision) then
+      offered[unit] = b
+      Queue(unit)
+    end
+  end
+
+  function Display.BindFrameReminder(m, unit)
+    if m.reminderCandidates and unit and not m.sharedReminder and not m.mainClip
+      and not m.erased and not m.presenceActive and not m.flowShadowActive and m.edgeX then
+      wanted[unit] = m
+      Queue(unit)
+    end
+  end
+
+  function WeakAuras.GetSharedReminderStatus()
+    local count = 0
+    for unit,b in pairs(offered) do
+      if b.reminder and Display.FrameReminderLive(b.reminder) then count = count + 1 end
+    end
+    return count
+  end
+end
+
+
 -- The Missing part: its own container, so its width depends only on presence.
 local function EnsureMissing(single, region, data, trigger, instance)
   local width, height = Display.Dimensions(data)
@@ -1347,6 +1629,13 @@ local function EnsureMissing(single, region, data, trigger, instance)
     end
   end
   local missing = single.missing
+  if missing then
+    if not Display.UnbindFrameReminder(missing, true) then
+      Display.NotePendingRelayout(region)
+      return
+    end
+    missing.reminderCandidates, missing.reminderRegion, missing.edgeX = nil, nil, nil
+  end
   local perUnit = instance ~= nil
   local instances = region.blizzardAuraDisplay.instances
   local mainList = not perUnit and instances and instances[1]
@@ -1483,6 +1772,16 @@ local function EnsureMissing(single, region, data, trigger, instance)
     local px = PixelsPerUnit(anchor)
     local clipMargin = mainList and mainList.fallbackClipMargin or (px and math.ceil(margin * px) / px or margin)
     local clipCorner, clipOffset = "BOTTOMLEFT", 0
+    local frameX, frameY
+    if perUnit and trigger.unit == "group" and trigger.debuffType == "HELPFUL"
+      and data.regionType == "icon" and Display.ShowOn(trigger) == "showOnMissing"
+      and not RestrictionsActive() and not Locked(clip) then
+      local group = Display.FlowGroup(data)
+      if group and group.blizzardFlowFrames == "UNITFRAME" and group.controlledChildren and group.controlledChildren[2] then
+        presencePrepared, frameX, frameY = UnitPresenceClip(missing, region, data, filter, candidates, group, width, height, clipMargin)
+        if frameX then mainClip = missing.presence end
+      end
+    end
     local flow = region.blizzardAuraDisplay.flow
     -- The missing frame can fall back to the region on a refused anchor.
     -- Only reuse the row list when both anchors still share the same origin.
@@ -1531,13 +1830,20 @@ local function EnsureMissing(single, region, data, trigger, instance)
         if mainClip or missing.mainClip then Display.NotePendingRelayout(region) end
         return
       end
+      if attempt > 0 and missing.sharedReminder then return end
       clip:ClearAllPoints()
       local oldMain = missing.mainClip
       if mainClip then
         -- Empty lists are one unit tall. Every occupied list is exactly the
         -- same height here, so one or ten matches both close the clip.
-        local anchored = pcall(clip.SetPoint, clip, "TOPLEFT", mainClip, clipCorner, clipOffset - clipMargin + snapX, 1 + clipMargin + snapY)
-          and pcall(clip.SetPoint, clip, "BOTTOMRIGHT", anchor, "TOPRIGHT", clipMargin + snapX, -height - clipMargin + snapY)
+        local anchored
+        if frameX then
+          anchored = pcall(clip.SetPoint, clip, "TOPLEFT", mainClip, "BOTTOM", -frameX, frameY)
+            and pcall(clip.SetPoint, clip, "BOTTOMRIGHT", mainClip, "TOP", frameX, -frameY)
+        else
+          anchored = pcall(clip.SetPoint, clip, "TOPLEFT", mainClip, clipCorner, clipOffset - clipMargin + snapX, 1 + clipMargin + snapY)
+            and pcall(clip.SetPoint, clip, "BOTTOMRIGHT", anchor, "TOPRIGHT", clipMargin + snapX, -height - clipMargin + snapY)
+        end
         if not anchored then
           clip:ClearAllPoints()
           mainClip = nil
@@ -1545,11 +1851,17 @@ local function EnsureMissing(single, region, data, trigger, instance)
       end
       if not mainClip then
         clip:SetPoint("TOPLEFT", missing.container, "TOPRIGHT", -1 - clipMargin + snapX, clipMargin + snapY)
+        if perUnit then
+          missing.edgeX, missing.edgeY = -1 - clipMargin + snapX, clipMargin + snapY
+          missing.rightX, missing.rightY = clipMargin + snapX, -clipMargin + snapY
+          missing.moveX, missing.moveY = width + 8 + clipMargin + snapX, -height - clipMargin + snapY
+        end
         clip:SetPoint("BOTTOMRIGHT", anchor, "BOTTOMRIGHT", clipMargin + snapX, -clipMargin + snapY)
       end
       missing.mainClip = mainClip
       if attempt > 0 and oldMain and not mainClip then
-        Display.RefreshSingle(mainList, mainList.boundUnit, mainList.visible, true)
+        local source = mainList or instance
+        Display.RefreshSingle(source, source.boundUnit, source.visible, true)
       end
       if not placed and attempt < 5 then C_Timer.After(0, function() AnchorClip(attempt + 1) end) end
     end
@@ -1573,6 +1885,16 @@ local function EnsureMissing(single, region, data, trigger, instance)
   if missing.native then missing.native.faInverseSource = nil end
   StyleMissing(missing, region, data)
   missing.active = true
+  if perUnit and data.regionType == "icon" and trigger.unit == "group" and filter == "HELPFUL"
+    and Display.ShowOn(trigger) == "showOnMissing" and not missing.erased and not missing.mainClip
+    and candidates and candidates.includeSpellIDs and next(candidates.includeSpellIDs)
+    and width > 0 and height > 0 and width + margin * 2 <= 360 then
+    local parent = Display.FlowGroup(data)
+    if parent and parent.blizzardFlowFrames == "UNITFRAME" and parent.controlledChildren
+      and parent.controlledChildren[1] == data.id and not parent.controlledChildren[2] then
+      missing.reminderCandidates, missing.reminderRegion = candidates, region
+    end
+  end
   -- A plain list timer runs the look's countdown; otherwise it has none.
   ApplyListTimer(missing, data, region, single)
   if missing.following then ClearFollowBars(missing.native) end
@@ -1603,6 +1925,7 @@ end
 local function DisableMissing(single)
   local missing = single.missing
   if not missing or not missing.active or Locked(missing.container) then return end
+  Display.UnbindFrameReminder(missing)
   missing.active = false
   -- (1.2.9) a disabled look's countdown is cancelled: inert at once, detached when the client lets it
   CancelListTimer(missing, nil, nil, single)
@@ -4447,6 +4770,7 @@ settleEvents:RegisterEvent("PLAYER_ENTERING_WORLD")
 settleEvents:RegisterEvent("PLAYER_REGEN_ENABLED")
 settleEvents:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")   -- (1.2.9) the suspended list timers
 settleEvents:SetScript("OnEvent", function(_, event)
+  if event ~= "LOADING_SCREEN_ENABLED" then Display.ResumeFrameReminders() end
   if event == "ADDON_RESTRICTION_STATE_CHANGED" then
     Display.ResumeListTimers()
     return
@@ -4487,7 +4811,8 @@ function Display.RefreshSingleContent(instance, unit, shown, force)
   if not missing or not missing.active then return 0, 0 end
   local accepted, refused = 0, 0
   if not missing.erased and not missing.mainClip then
-    accepted, refused = Display.RequestBoundAuraRefresh(missing.container, missing.boundUnit, unit, shown, force)
+    local reader = missing.sharedReminder
+    accepted, refused = Display.RequestBoundAuraRefresh(reader and reader.host or missing.container, missing.boundUnit, unit, shown, force)
   end
   for _, key in ipairs(missingFollowerKeys) do
     if missing[key] and missing[key .. "Active"] then
@@ -4521,8 +4846,22 @@ function Display.RefreshSingle(instance, unit, shown, force)
   local missing = instance.single and instance.single.missing
   if not missing or not missing.active then return end
   local container = missing.container
+  if missing.restoreReader ~= nil or missing.reminderCandidates and (not shown or not unit or unit ~= missing.boundUnit
+    or missing.sharedReminder and not Display.FrameReminderLive(missing)) then
+    if not Display.UnbindFrameReminder(missing, shown and unit and unit == missing.boundUnit) then return false end
+  end
   if Locked(container) or Locked(missing.clip) then
     Display.RefreshSingleContent(instance, unit, shown, force)
+    -- A protected but accessible shared reminder can keep tracking its
+    -- current member. Only the frame-discovery caller may defer placement
+    -- alone. A hidden, pending, changed or inaccessible instance still owes
+    -- the full content retry, including on an earlier refused write.
+    if shown and not force and missing.sharedReminder and missing.boundUnit == unit
+      and Display.FrameReminderLive(missing) and container.faEnabled == false
+      and container.faPending == nil and missing.restoreReader == nil
+      and not Display.Locked(container) and not Display.Locked(missing.clip) then
+      return false, "placement"
+    end
     return false -- keep the full unit refresh pending until layout is writable
   end
   -- Hiding keeps the bound unit, like the aura list container, so showing the
@@ -4541,7 +4880,7 @@ function Display.RefreshSingle(instance, unit, shown, force)
   -- A unit change (force) on a container that stays enabled refreshes it in
   -- place: enabling it again makes the client clear and lay it out again.
   -- Erased: the presence container is never enabled; only the clip follows.
-  local independentReader = not missing.erased and not missing.mainClip
+  local independentReader = not missing.erased and not missing.mainClip and not missing.sharedReminder
   local enable = independentReader and container.faEnabled ~= shown
   local refresh = enable or (shown and force and independentReader)
   -- ForeverAuras (1.4.6-dev.5): also after a refused write (faPending), whose state is unknown.
@@ -4593,6 +4932,16 @@ function Display.RefreshSingle(instance, unit, shown, force)
   -- The child alpha has its own recovery if this write is refused.
   Display.RefreshSingleStatus(instance)
   if shown and refresh then Private.HitchOp("list refresh asked", container.faOwnerId, container.faRole); container:UpdateAllAuras(); Private.HitchCount("UpdateAllAuras"); Private.HitchOp("list refresh returned", container.faOwnerId, container.faRole) end
+  if shown and missing.reminderCandidates then
+    if missing.sharedReminder then
+      if force then
+        local _, refused = Display.RequestBoundAuraRefresh(missing.sharedReminder.host, missing.boundUnit, unit, true, true)
+        if refused > 0 then deferred = true end
+      end
+    else
+      Display.BindFrameReminder(missing, unit)
+    end
+  end
   if deferred then return false end
 end
 

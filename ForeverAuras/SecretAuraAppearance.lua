@@ -1147,10 +1147,8 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
     end
   end
   native.rowIconWidth, native.rowIconHeight = rowOwner and width or nil, rowOwner and height or nil
-  if not native.memberMarkHolder then
-    native.inner:SetSize(width * 0.8, height * 0.8)
-    native.outer:SetSize(width * 1.1, height * 1.1)
-  end
+  if native.inner then native.inner:SetSize(width * 0.8, height * 0.8) end
+  if native.outer then native.outer:SetSize(width * 1.1, height * 1.1) end
   button:ClearDurationText()
   button:ClearApplicationCount()
   button:ClearSpellName()
@@ -1298,6 +1296,20 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
     BindText(button, native.mainText, data.displayText, data, "displayText_format_", data, data.color, "color", nil, native.preview)
   end
   for index, element in ipairs(data.subRegions or {}) do
+    -- Match Icon's lazy inner/outer anchors. Use only the configured
+    -- dimensions, during native initialization or an explicit restyle.
+    if native.groupClone and type(element.anchor_point) == "string" then
+      local prefix = element.anchor_point:sub(1, 6)
+      local area = prefix == "INNER_" and "inner" or prefix == "OUTER_" and "outer"
+      if area and not native[area] then
+        local scale = area == "inner" and 0.8 or 1.1
+        local anchor = CreateFrame("Frame", nil, button)
+        anchor:SetPoint("CENTER", box, "CENTER")
+        anchor:EnableMouse(false)
+        anchor:SetSize(width * scale, height * scale)
+        native[area] = anchor
+      end
+    end
     -- A named bar already owns both draw surfaces. Its background and
     -- foreground markers only set their levels. An index previously used for
     -- real artwork still takes the normal path to retire that artwork.
@@ -1313,7 +1325,8 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
       else
         native.bar:SetFrameLevel(level)
       end
-    elseif element.type == "subbackground" and (native.memberMarkHolder or (data.regionType == "icon" and trigger and trigger.unit == "nameplate" and not native.bar and not native.sharedElements[index])) then
+    elseif element.type == "subbackground" and (native.memberMarkHolder or (data.regionType == "icon"
+      and (native.groupClone or trigger and trigger.unit == "nameplate") and not native.bar and not native.sharedElements[index])) then
       -- The icon already has a base frame. Keep the draw order without
       -- another empty frame. A reused artwork index still needs cleanup.
       base:SetFrameLevel(button:GetFrameLevel() + index * 3 + 3)
