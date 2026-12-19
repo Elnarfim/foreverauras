@@ -2379,128 +2379,16 @@ local function MarkLoadParents(data, parents)
   end
 end
 
-function scanForLoadsImpl(toCheck, event, arg1, ...)
-  if Private.IsOptionsProcessingPaused() or unloadingAllDisplays or sessionUnloaded then
-    return;
-  end
-
-  toCheck = toCheck or loadEvents[event or "SCAN_ALL"]
-
-  -- PET_BATTLE_CLOSE fires twice at the end of a pet battle. IsInBattle evaluates to TRUE during the
-  -- first firing, and FALSE during the second. I am not sure if this check is necessary, but the
-  -- following IF statement limits the impact of the PET_BATTLE_CLOSE event to the second one.
-  if (event == "PET_BATTLE_CLOSE" and C_PetBattles.IsInBattle()) then return end
-
-  if (event == "PLAYER_LEVEL_UP") then
-    playerLevel = arg1;
-  end
-
-  -- encounter id stuff, we are holding the current combat id to further load checks.
-  -- there is three ways to unload: encounter_end / zone changed (hearthstone used) / reload or disconnect
-  -- regen_enabled isn't good due to combat drop abilities such invisibility, vanish, fake death, etc.
-  local encounter_id = WeakAuras.CurrentEncounter and WeakAuras.CurrentEncounter.id or 0
-
-  if (event == "ENCOUNTER_START") then
-    encounter_id = tonumber(arg1)
-    CreateEncounterTable(encounter_id)
-  elseif (event == "ENCOUNTER_END") then
-    encounter_id = 0
-    DestroyEncounterTable()
-  end
-
-  if toCheck == nil or next(toCheck) == nil then
-    return
-  end
-
-  local player, realm, zone = Private.ExecEnv.UnitName("player"), GetRealmName(), GetRealZoneText()
-  local guild = GetGuildInfo("player")
-  --- @type boolean|number|nil, boolean|string|nil, boolean|string|nil, boolean|string
-  local specId, role, position, raidRole = false, false, false, false
-  --- @type boolean, boolean, boolean
-  local inPetBattle, vehicle, vehicleUi = false, false, false
-  --- @type boolean
-  local dragonriding = false
-  local zoneId = C_Map.GetBestMapForUnit("player")
-  local zonegroupId = zoneId and C_Map.GetMapGroupID(zoneId)
-  local minimapText = GetMinimapZoneText()
-  local _, race = UnitRace("player")
-  local faction = UnitFactionGroup("player")
-  local _, class = UnitClass("player")
-  local inCombat = UnitAffectingCombat("player")
-  --- @type boolean
-  local inEncounter = encounter_id ~= 0;
-  local alive = not UnitIsDeadOrGhost('player')
-  local raidMemberType = 0
-
-  if UnitIsGroupLeader("player") then
-    raidMemberType = 1
-  end
-
-  if UnitIsGroupAssistant("player") then
-    raidMemberType = raidMemberType + 2
-  end
-
-  local mounted = IsMounted()
-  
-  do
-    vehicle = UnitInVehicle('player') or UnitOnTaxi('player') or false
-    vehicleUi = UnitHasVehicleUI('player') or HasOverrideActionBar() or HasVehicleActionBar() or false
-  end
-  do
-    specId, role, position = Private.LibSpecWrapper.SpecRolePositionForUnit("player")
-  end
-
-  local size, difficulty, instanceType, instanceId, difficultyIndex = GetInstanceTypeAndSize()
-
-  if (WeakAuras.CurrentEncounter) then
-    if (instanceId ~= WeakAuras.CurrentEncounter.zone_id and not inCombat) then
-      encounter_id = 0
-      DestroyEncounterTable()
-    end
-  end
-
-  local group = Private.ExecEnv.GroupType()
-  local groupSize = GetNumGroupMembers()
-
-  local affixes, warmodeActive, effectiveLevel = 0, false, 0
-  do
-    effectiveLevel = UnitEffectiveLevel("player")
-  end
-
-  local hardcore, runeEngraving = false, false
-  
-  local pvp = false
-  
-  local addonRestrictionsActive = WeakAuras.IsSecretStateActive()
-
-  local changed = 0;
-  local shouldBeLoaded, couldBeLoaded;
-  local assignedRole
-  local parentsToCheck = {}
-  wipe(toLoad);
-  wipe(toUnload);
-  -- ForeverAuras: paced loading (above); loads accepted for this frame. A
-  -- scan that is not paced still carries its event for displays it leaves
-  -- waiting (Owe); none is made for a scan without an event.
-  local pacing, accepted, deferred = Private.pacedLoads.Applies(event, arg1, ...), 0, 0
-  -- ForeverAuras (1.3.6-dev.16): two paced scans in one frame (the secret
-  -- state ending, then combat ending) share one frame budget: the second
-  -- starts where the first stopped instead of loading its own first few.
-  if pacing then
-    local paced = Private.pacedLoads
-    if paced.frameAt == GetTime() then accepted = paced.frameAccepted or 0 else paced.frameAt = GetTime() end
-  end
-  local carried = event and not pacing and not Private.pacedLoads.running and {n = select("#", ...) + 2, event, arg1, ...} or nil
-
-  -- Profiling breakdown of a load scan (no cost unless profiling runs).
-  Private.StartProfileSystem("load: conditions")
-  -- ForeverAuras: Spell Known answers are shared across this scan
-  -- (Prototypes.lua). The pass is protected so the memo is closed however
-  -- it ends; an error is raised again afterwards (rc.40 review: a failing
-  -- condition left the memo open, and a stale answer served until the next
-  -- scan).
-  Private.SpellKnownMemo(true)
-  local conditionsOk, conditionsErr = pcall(function()
+-- The protected scan uses a stable function. Passing the current snapshot
+-- avoids closing over dozens of locals on every event and every paced batch.
+local function CheckLoadConditions(
+    toCheck, parentsToCheck, event, pacing, accepted, carried, inCombat, alive, inEncounter,
+    warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive,
+    specId, player, realm, guild, race, faction, effectiveLevel, role, position, group, groupSize,
+    raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty,
+    difficultyIndex, affixes)
+  local changed, deferred = 0, 0
+  local shouldBeLoaded, couldBeLoaded, assignedRole
   for id in pairs(toCheck) do
     local data = WeakAuras.GetData(id)
     if (data and not data.controlledChildren) then
@@ -2601,10 +2489,136 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
       end
     end
   end
-  end)
+  return changed, deferred
+end
+
+function scanForLoadsImpl(toCheck, event, arg1, ...)
+  if Private.IsOptionsProcessingPaused() or unloadingAllDisplays or sessionUnloaded then
+    return;
+  end
+
+  toCheck = toCheck or loadEvents[event or "SCAN_ALL"]
+
+  -- PET_BATTLE_CLOSE fires twice at the end of a pet battle. IsInBattle evaluates to TRUE during the
+  -- first firing, and FALSE during the second. I am not sure if this check is necessary, but the
+  -- following IF statement limits the impact of the PET_BATTLE_CLOSE event to the second one.
+  if (event == "PET_BATTLE_CLOSE" and C_PetBattles.IsInBattle()) then return end
+
+  if (event == "PLAYER_LEVEL_UP") then
+    playerLevel = arg1;
+  end
+
+  -- encounter id stuff, we are holding the current combat id to further load checks.
+  -- there is three ways to unload: encounter_end / zone changed (hearthstone used) / reload or disconnect
+  -- regen_enabled isn't good due to combat drop abilities such invisibility, vanish, fake death, etc.
+  local encounter_id = WeakAuras.CurrentEncounter and WeakAuras.CurrentEncounter.id or 0
+
+  if (event == "ENCOUNTER_START") then
+    encounter_id = tonumber(arg1)
+    CreateEncounterTable(encounter_id)
+  elseif (event == "ENCOUNTER_END") then
+    encounter_id = 0
+    DestroyEncounterTable()
+  end
+
+  if toCheck == nil or next(toCheck) == nil then
+    return
+  end
+
+  local player, realm, zone = Private.ExecEnv.UnitName("player"), GetRealmName(), GetRealZoneText()
+  local guild = GetGuildInfo("player")
+  --- @type boolean|number|nil, boolean|string|nil, boolean|string|nil, boolean|string
+  local specId, role, position, raidRole = false, false, false, false
+  --- @type boolean, boolean, boolean
+  local inPetBattle, vehicle, vehicleUi = false, false, false
+  --- @type boolean
+  local dragonriding = false
+  local zoneId = C_Map.GetBestMapForUnit("player")
+  local zonegroupId = zoneId and C_Map.GetMapGroupID(zoneId)
+  local minimapText = GetMinimapZoneText()
+  local _, race = UnitRace("player")
+  local faction = UnitFactionGroup("player")
+  local _, class = UnitClass("player")
+  local inCombat = UnitAffectingCombat("player")
+  --- @type boolean
+  local inEncounter = encounter_id ~= 0;
+  local alive = not UnitIsDeadOrGhost('player')
+  local raidMemberType = 0
+
+  if UnitIsGroupLeader("player") then
+    raidMemberType = 1
+  end
+
+  if UnitIsGroupAssistant("player") then
+    raidMemberType = raidMemberType + 2
+  end
+
+  local mounted = IsMounted()
+  
+  do
+    vehicle = UnitInVehicle('player') or UnitOnTaxi('player') or false
+    vehicleUi = UnitHasVehicleUI('player') or HasOverrideActionBar() or HasVehicleActionBar() or false
+  end
+  do
+    specId, role, position = Private.LibSpecWrapper.SpecRolePositionForUnit("player")
+  end
+
+  local size, difficulty, instanceType, instanceId, difficultyIndex = GetInstanceTypeAndSize()
+
+  if (WeakAuras.CurrentEncounter) then
+    if (instanceId ~= WeakAuras.CurrentEncounter.zone_id and not inCombat) then
+      encounter_id = 0
+      DestroyEncounterTable()
+    end
+  end
+
+  local group = Private.ExecEnv.GroupType()
+  local groupSize = GetNumGroupMembers()
+
+  local affixes, warmodeActive, effectiveLevel = 0, false, 0
+  do
+    effectiveLevel = UnitEffectiveLevel("player")
+  end
+
+  local hardcore, runeEngraving = false, false
+  
+  local pvp = false
+  
+  local addonRestrictionsActive = WeakAuras.IsSecretStateActive()
+
+  local parentsToCheck = {}
+  wipe(toLoad);
+  wipe(toUnload);
+  -- ForeverAuras: paced loading (above); loads accepted for this frame. A
+  -- scan that is not paced still carries its event for displays it leaves
+  -- waiting (Owe); none is made for a scan without an event.
+  local pacing, accepted = Private.pacedLoads.Applies(event, arg1, ...), 0
+  -- ForeverAuras (1.3.6-dev.16): two paced scans in one frame (the secret
+  -- state ending, then combat ending) share one frame budget: the second
+  -- starts where the first stopped instead of loading its own first few.
+  if pacing then
+    local paced = Private.pacedLoads
+    if paced.frameAt == GetTime() then accepted = paced.frameAccepted or 0 else paced.frameAt = GetTime() end
+  end
+  local carried = event and not pacing and not Private.pacedLoads.running and {n = select("#", ...) + 2, event, arg1, ...} or nil
+
+  -- Profiling breakdown of a load scan (no cost unless profiling runs).
+  Private.StartProfileSystem("load: conditions")
+  -- ForeverAuras: Spell Known answers are shared across this scan
+  -- (Prototypes.lua). The pass is protected so the memo is closed however
+  -- it ends; an error is raised again afterwards (rc.40 review: a failing
+  -- condition left the memo open, and a stale answer served until the next
+  -- scan).
+  Private.SpellKnownMemo(true)
+  local conditionsOk, changed, deferred = pcall(CheckLoadConditions,
+    toCheck, parentsToCheck, event, pacing, accepted, carried, inCombat, alive, inEncounter,
+    warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive,
+    specId, player, realm, guild, race, faction, effectiveLevel, role, position, group, groupSize,
+    raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty,
+    difficultyIndex, affixes)
   Private.SpellKnownMemo(false)
   Private.StopProfileSystem("load: conditions")
-  if not conditionsOk then error(conditionsErr, 0) end
+  if not conditionsOk then error(changed, 0) end
 
   -- ForeverAuras: the deferred displays are re-checked over the next frames.
   if deferred > 0 then
@@ -4659,7 +4673,7 @@ end
 -- Load edits do not change the display, triggers, actions, or native widget bindings.
 function WeakAuras.UpdateLoadConditions(data)
   local sharedDisplay = Private.BlizzardAuraDisplay
-  if sharedDisplay and sharedDisplay.SharedRowBeforeEdit then sharedDisplay.SharedRowBeforeEdit(data) end
+  if sharedDisplay and sharedDisplay.SharedRowBeforeEdit then sharedDisplay.SharedRowBeforeEdit(data, true) end
   if Private.IsGroupType(data) or not db.displays[data.id] or not loadFuncs[data.id] then
     WeakAuras.Add(data)
     return

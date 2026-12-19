@@ -725,7 +725,7 @@ local function StyleMissing(missing, region, data)
   local native = missing.native
   Display.StyleNative(native, data, region)
   native.button:ClearAllPoints()
-  native.button:SetPoint("TOPLEFT", missing.slot or Display.ContentAnchor(region), "TOPLEFT")
+  native.button:SetPoint("TOPLEFT", missing.slot or missing.centerAnchor or Display.ContentAnchor(region), "TOPLEFT")
   local trigger = Display.GetTrigger(data)
   local id = Display.GetSpellIDs(trigger, false)[1]
   local info = id and C_Spell.GetSpellInfo(id)
@@ -788,6 +788,7 @@ function Display.SharedGridButton(button, row, owner, presenceOnly)
   clip:SetSize(width + 2 * margin + 4, height + 2 * margin + 4)
   local missing = {native=Display.CreateSampleNative(clip), sourceGate=sourceGate}
   StyleMissing(missing, region, data)
+  if not presenceOnly then owner.gridClip = clip end
   -- Only the window moves. Its art stays at the member's own control point.
   clip:SetPoint("LEFT", text, "RIGHT")
   return missing
@@ -1132,7 +1133,7 @@ local function ParkUnitPresence(presence)
   return presence.faEnabled == false or (not Locked(presence) and pcall(presence.SetEnabled, presence, false))
 end
 
-local function RefreshFollower(missing, key, unit, shown, force)
+local function RefreshFollower(missing, key, unit, shown, force, prepareOnly)
   local follower = missing[key]
   if Locked(follower) then
     Display.RequestBoundAuraRefresh(follower, missing[key .. "BoundUnit"], unit, shown, force)
@@ -1144,6 +1145,10 @@ local function RefreshFollower(missing, key, unit, shown, force)
     missing[key .. "BoundUnit"] = unit
   end
   if follower:IsShown() ~= shown then follower:SetShown(shown) end
+  if prepareOnly then
+    missing.centerWait = true
+    return true
+  end
   local enable = follower.faEnabled ~= shown
   if enable then follower:SetEnabled(shown) end
   if shown and (enable or force) then
@@ -1151,6 +1156,18 @@ local function RefreshFollower(missing, key, unit, shown, force)
     follower:UpdateAllAuras()
     Private.HitchOp("list refresh returned", follower.faOwnerId, follower.faRole)
   end
+  return true
+end
+
+function Display.ResumeCenterPresence(missing)
+  if missing.presence.faEnabled then return true end
+  return RefreshFollower(missing, "presence", missing.presenceBoundUnit, true, true)
+end
+
+function Display.ResumeMissingShadow(missing)
+  if missing.centerWait and not Display.ResumeCenterPresence(missing) then return false end
+  if not RefreshFollower(missing, "flowShadow", missing.presenceBoundUnit, true, true) then return false end
+  missing.centerWait = nil
   return true
 end
 
@@ -1720,6 +1737,7 @@ local function EnsureMissing(single, region, data, trigger, instance)
   end
   local clip = missing.clip
   local presencePrepared
+  missing.centerLayout, missing.centerWait = nil, nil
   if missing.erased then
     missing.mainClip = nil
     clip:ClearAllPoints()
@@ -1806,6 +1824,11 @@ local function EnsureMissing(single, region, data, trigger, instance)
       presencePrepared = true
       if missing.presenceActive then
         mainClip, clipCorner, clipOffset = missing.presence, "BOTTOMRIGHT", -layout.elementWidth
+        if flow.growth == Display.GROWTH.CENTER_HORIZONTAL and trigger.unit == "player"
+            and trigger.debuffType == "HELPFUL" and not (data.conditions and data.conditions[1]) then
+          missing.centerLayout = layout
+          missing.centerFilter, missing.centerMargin, missing.centerHeight = filter, clipMargin, height
+        end
       end
     end
     -- A display on its own can sit between pixels (a 49-unit icon centred
@@ -1830,7 +1853,8 @@ local function EnsureMissing(single, region, data, trigger, instance)
         if mainClip or missing.mainClip then Display.NotePendingRelayout(region) end
         return
       end
-      if attempt > 0 and missing.sharedReminder then return end
+      if attempt > 0 and (missing.sharedReminder or missing.centerReader) then return end
+      if missing.centerLayout then missing.centerX, missing.centerY = snapX, snapY end
       clip:ClearAllPoints()
       local oldMain = missing.mainClip
       if mainClip then
@@ -4816,7 +4840,8 @@ function Display.RefreshSingleContent(instance, unit, shown, force)
   end
   for _, key in ipairs(missingFollowerKeys) do
     if missing[key] and missing[key .. "Active"] then
-      local a, r = Display.RequestBoundAuraRefresh(missing[key], missing[key .. "BoundUnit"], unit, shown, force)
+      local reader = key == "presence" and missing.centerReader
+      local a, r = Display.RequestBoundAuraRefresh(reader and reader.host or missing[key], missing[key .. "BoundUnit"], unit, shown, force)
       accepted, refused = accepted + a, refused + r
     end
   end
@@ -4849,6 +4874,10 @@ function Display.RefreshSingle(instance, unit, shown, force)
   if missing.restoreReader ~= nil or missing.reminderCandidates and (not shown or not unit or unit ~= missing.boundUnit
     or missing.sharedReminder and not Display.FrameReminderLive(missing)) then
     if not Display.UnbindFrameReminder(missing, shown and unit and unit == missing.boundUnit) then return false end
+  end
+  if missing.centerReader and (not shown or not unit) then
+    local ok, parked = pcall(Display.ParkCenterReader, missing.centerReader)
+    if not ok or not parked then return false end
   end
   if Locked(container) or Locked(missing.clip) then
     Display.RefreshSingleContent(instance, unit, shown, force)
@@ -4890,8 +4919,28 @@ function Display.RefreshSingle(instance, unit, shown, force)
   -- The Modern Aura Group spacing and centring shadow follow the same unit.
   local deferred = false
   for _, key in ipairs(missingFollowerKeys) do
-    if missing[key] and missing[key .. "Active"] and not RefreshFollower(missing, key, unit, shown, force) then
-      deferred = true
+    if missing[key] and missing[key .. "Active"] then
+      -- A load batch ends with the row layout. Let it choose the pair
+      -- before switching on a second reader that may never be used.
+      if key == "presence" and shown and missing.centerReader and missing.centerReader.live then
+        if force then
+          local _, refused = Display.RequestBoundAuraRefresh(missing.centerReader.host, missing.presenceBoundUnit, unit, true, true)
+          if refused > 0 then deferred = true end
+        end
+      elseif key == "presence" and shown and unit == "player" and missing.centerFilter == "HELPFUL"
+        and missing.centerLayout and missing.mainClip == missing.presence and missing.flowShadowActive
+        and missing.presence.faEnabled == false and missing.presence.faPending == nil
+        and missing.flowShadow.faEnabled == false and missing.flowShadow.faPending == nil and Display.FlowLoadHeld() then
+        if not RefreshFollower(missing, key, unit, true, force, true) then deferred = true end
+      elseif key == "flowShadow" and shown and missing.centerLayout and missing.mainClip == missing.presence
+        and missing.presenceBoundUnit == unit and missing.flowShadow.faEnabled == false
+        and missing.flowShadow.faPending == nil and Display.FlowLoadHeld() then
+        missing.centerWait = true
+      elseif not RefreshFollower(missing, key, unit, shown, force) then
+        deferred = true
+      elseif key == "flowShadow" then
+        missing.centerWait = nil
+      end
     end
   end
   -- A disabled container keeps its last width; the clip must not show then.

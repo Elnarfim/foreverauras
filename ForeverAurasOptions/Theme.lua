@@ -282,8 +282,8 @@ local function RevertButton(button)
   buttonFonts[button] = nil
 end
 
-local function Walk(frame, path, revert)
-  if frame:IsForbidden() or (frame.faKeepFont and not revert) then return end
+local function Walk(frame, path, revert, skip)
+  if frame == skip or frame:IsForbidden() or (frame.faKeepFont and not revert) then return end
   if revert then
     touched[frame] = nil
   else
@@ -303,14 +303,14 @@ local function Walk(frame, path, revert)
   end
   local children = {frame:GetChildren()}
   for i = 1, #children do
-    Walk(children[i], path, revert)
+    Walk(children[i], path, revert, skip)
   end
   if frame.faOnFontChanged then frame.faOnFontChanged() end
 end
 
-function Theme.ApplyFont(frame)
+function Theme.ApplyFont(frame, skip)
   local path = frame and Theme.GetFontPath()
-  if path then Walk(frame, path, false) end
+  if path then Walk(frame, path, false, skip) end
 end
 
 function Theme.RevertFont(frame)

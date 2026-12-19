@@ -133,6 +133,12 @@ end
 -- object that became garbage at once.
 local snapshotFrame = {}
 
+-- Readiness can omit an idle timer only when a copy would neither be
+-- recorded nor removed. Unknown equipment and active holds take the full path.
+function Private.WandSnapshotsIdle()
+  return wandEquipped == false and not next(snapshots) and not Holding()
+end
+
 local function StoreSnapshot(key, duration)
   local snapshot = snapshots[key]
   -- A display may still hold a returned timer. Only refill private copies.

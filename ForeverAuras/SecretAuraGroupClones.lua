@@ -210,6 +210,7 @@ local function RefreshEntryLabels(result, entry, kind, changed, reads)
     end
   end
   if not changed and not entry.labelPending then return end
+  if result.preparing and not result.shared then result.preparing=result.preparing+1 end
   -- The cached string can outlive a refused write. Only mark it painted
   -- once every button has received its label, including after a fallback.
   entry.labelPending=true
@@ -252,7 +253,8 @@ local function RefreshLabels(region,unit,kind,reads)
 end
 
 function D.RefreshGroupCloneLabels(region,unit,kind,reads)
-  local shared=region.faGroupClones and region.faGroupClones.shared
+  local row=region.faGroupClones
+  local shared=row and row.shared
   if shared then
     if not pcall(RefreshLabels,region,unit,kind,reads) then Readers.Abort(shared,nil,"updating labels",true) end
   elseif region.faGroupClones and region.faGroupClones.memberCandidate then
@@ -573,8 +575,7 @@ do
     end
   end
 
-  local function Append(s, entry, previous, edge, shift, lane)
-    Point(entry.base, "TOPRIGHT", previous, edge, shift, 0)
+  local function WireSpans(s, entry, lane)
     local n, side, dx = 1, "TOPLEFT", s.blank / s.scale
     while n < s.block do
       local prior = math.floor((lane - 1) / n)
@@ -585,6 +586,19 @@ do
       end
       Average(s, entry.spans[n*2], entry.spans[n], side, dx, b, otherSide)
       n, side, dx = n * 2, "TOP", 0
+    end
+  end
+
+  -- New cells can prepare their private spans within the existing frame
+  -- budget. The slot is only a hint. Place checks the actual lane again,
+  -- and Average reuses only the same endpoints at the same layout revision.
+  -- Leave the live chain, the lane totals and all row ends untouched here.
+  function Layout.Prime(s, row, entry, slot)
+    if not slot or not s.raw or s.cancelled or row.shared ~= s or s.rows[row.selector] ~= row
+      or entry.enabled or entry.active or entry.layout ~= s.layout then return end
+    local chunks = s.block / 8
+    if slot >= 1 and slot <= chunks * 5 then
+      WireSpans(s, entry, (row.selector - 1) * chunks + math.floor((slot - 1) / 5) + 1)
     end
   end
 
@@ -609,7 +623,8 @@ do
           end
           count = count + 1
           Point(entry.origin, "TOPRIGHT", last, edge, 0, 0)
-          Append(s, entry, prev, side, dx, lane)
+          Point(entry.base, "TOPRIGHT", prev, side, dx, 0)
+          WireSpans(s, entry, lane)
           last, edge = entry.finish, "TOP"
           prev, side, dx = entry.spans[1], "TOPLEFT", s.blank / s.scale
         end
@@ -625,7 +640,7 @@ end
 -- independent filter group per selector. The unit still owns its native
 -- buttons and the normal roster path still supplies member names.
 do
-  local active = {}
+  local active,pending = {},{}
   local party = {player=true,party1=true,party2=true,party3=true,party4=true}
   local function Restricted()
     return not InCombatLockdown or InCombatLockdown() or not C_Secrets
@@ -671,7 +686,11 @@ do
     end
     if WeakAuras.IsOptionsOpen() then return "Editor open - check again after closing" end
     if not IsInRaid then return "Using separate readers - party check unavailable" end
+    if parent and parent.faMemberStopped then return "Using separate readers - staged recovery declined" end
     if not s then
+      if pending[id] and parent and parent.faMemberPool and parent.faMemberPool.s then
+        return "Using separate readers - shared replacement pending"
+      end
       local ok,eligible,why,i=pcall(D.SharedCloneLayout,group)
       if not ok then return "Layout check unavailable" end
       if not eligible then
@@ -691,8 +710,17 @@ do
       if loaded==0 then return "Tracker inactive - no spell filters loaded (check Load settings)" end
       return ("Waiting for readers - %d of 8 spell filters loaded"):format(loaded)
     end
+    for i=1,8 do
+      if not s.rows[i] and WeakAuras.IsAuraLoaded(s.members[i]) then
+        local region=WeakAuras.GetRegion(s.members[i])
+        if region and region.faGroupClones and region.faGroupClones.memberPending then
+          return "Sharing active - new member filter waiting for access"
+        end
+      end
+    end
     if not next(s.rows) then return "Shared readers parked" end
     if s.collecting then return "Preparing shared readers" end
+    if s.retiringOrdinary then return "Shared - retiring ordinary readers" end
     for _,r in pairs(s.rows) do
       if r.batchHeld then return "Preparing new group members" end
       if r.memberPending then return "Sharing active - new member filter waiting for access" end
@@ -765,7 +793,7 @@ do
   -- Never position a shared suffix after an ordinary selector. If a write
   -- fails, stop the entire lane and rebuild live siblings from their public
   -- rosters. The failing caller performs its own normal refresh or hide.
-  function Readers.Abort(s, caller, reason, newRoster)
+  function Readers.Abort(s, caller, reason, newRoster, recovering)
     if s.blocked then Retire(s); return end
     s.reason=s.reason or reason or "reader setup or refresh"
     s.blocked,s.cancelled=true,true
@@ -782,7 +810,19 @@ do
       if r~=caller and (newRoster or s.waiting) then
         -- Discard the old selection on raid conversion or while there is
         -- no way to mask the old artwork. Existing roster events rebind.
-        pcall(D.HideGroupClones,r.region)
+        if recovering then
+          -- Ordinary hosts can still be enabled on a partial retirement.
+          -- Mask each root. The roster will reconcile those hosts one
+          -- selector at a time instead of disabling and reloading a raid.
+          if not pcall(r.root.Hide,r.root) then pcall(Alpha,r.root,0) end
+          r.shown,r.units=false,nil
+          if r.origin then pcall(Point,r.edge,"TOPLEFT",r.origin,"TOPLEFT",0,0) end
+          for _,entry in pairs(r.entries) do
+            if entry.active then entry.labelPending=true end
+          end
+        else
+          pcall(D.HideGroupClones,r.region)
+        end
         local state=r.region.faGroupRosterState
         if state then state.ready=false; state.info=nil end
       elseif r~=caller and r.shown and r.units then
@@ -802,12 +842,21 @@ do
     end
   end
 
-  local function Compatible(s,group)
-    if not group or not D.SharedCloneLayout(group) then return false end
+  local function SameSize(s,width,height,group)
+    return s.width==width and s.height==height and s.spacing==group.blizzardFlowSpacing
+  end
+
+  local function SameMembers(s,group)
     for i=1,8 do
       if s.members[i]~=group.controlledChildren[i] then return false end
     end
     return true
+  end
+
+  local function Compatible(s,group)
+    if not group then return false end
+    local ok,width,height=D.SharedCloneLayout(group)
+    return ok and SameSize(s,width,height,group) and SameMembers(s,group)
   end
 
   -- A live edit can change a sibling to another trigger type entirely.
@@ -828,11 +877,15 @@ do
   end
 
   local function Resize(s,group,r,expand)
-    if s.busy or s.cancelled then return false end
+    if s.busy or s.cancelled or not group then return false end
+    local same=SameSize(s,r.width,r.height,group)
+    -- Refit only a fully parked row. Never combine old and new artwork
+    -- during a staggered edit, even if the rounded pixel step is unchanged.
+    if not same and next(s.rows) then return false end
     local growth,gap=D.FlowGrowth(r.data)
     if growth~="LEFT" or not gap then return false end
     local pitch=r.width+gap
-    if not expand and s.pitch==pitch and D.CarrierPixelScale(r.region)==s.scale then
+    if same and not expand and s.pitch==pitch and D.CarrierPixelScale(r.region)==s.scale then
       return Layout.Origin(s,group,r.region,r.height)
     end
     if Restricted() then return false end
@@ -840,6 +893,7 @@ do
     if not Layout.Calibrate(probe,r.region,pitch,expand or s.block)
       or not Layout.CheckSpan(probe) then return false end
     s.busy=true
+    s.width,s.height,s.spacing=r.width,r.height,group.blizzardFlowSpacing
     s.pitch,s.scale,s.blank,s.formatter,s.factor=probe.pitch,probe.scale,probe.blank,probe.formatter,probe.factor
     if expand then
       s.block,s.raw,s.totals=expand,nil,nil
@@ -864,6 +918,11 @@ do
   end
 
   function D.MemberReaderScaleChanged()
+    -- Restart only hidden preparations. Already published readers finish
+    -- retiring their predecessors, and active rows use the normal resize.
+    for _,job in pairs(pending) do
+      if job.pool and not job.retire then job.index=nil end
+    end
     for id,s in pairs(active) do
       local _,r=next(s.rows)
       local ok,valid=pcall(Resize,s,WeakAuras.GetData(id),r)
@@ -924,18 +983,18 @@ do
     if not ok then Readers.Abort(s,nil,"initial reader enable") end
   end
 
-  local function State(r,units,lanes)
+  local function State(r,units,lanes,pool)
     local group=D.FlowGroup(r.data)
     local parent=group and WeakAuras.GetRegion(group.id)
     if not parent then return end
-    local s=parent.faMemberReaders
+    local s=pool and pool.s or parent.faMemberReaders
     if s and s.blocked then return end
     local locked=Restricted()
     if not s and (not InCombatLockdown or SecretButtons()) then return end
-    local eligible=r.dx==-1 and r.width==42 and r.height==42 and not r.needFacts
+    local eligible=r.dx==-1 and r.width==r.data.width and r.height==r.data.height and not r.needFacts
       and not r.perUnit and not r.centered and r.filter=="HELPFUL"
       and r.candidates and r.candidates.includeSpellIDs and next(r.candidates.includeSpellIDs)
-      and D.SharedCloneLayout(group)
+      and (pool and pool.group==group or D.SharedCloneLayout(group))
     local i
     if eligible then
       for k=1,8 do if group.controlledChildren[k]==r.data.id then i=k; break end end
@@ -944,6 +1003,11 @@ do
       if s and next(s.rows) then Readers.Abort(s,r) end
       return
     end
+    -- Group edits can precede the last child's reconfiguration. Snap the
+    -- current width and gap exactly as the ordinary row does, on attach only.
+    local growth,gap=D.FlowGrowth(r.data)
+    if growth~="LEFT" or not gap then error("missing row spacing") end
+    r.spacing,r.step=gap,math.max(1,r.width+gap)
     -- A parked selector must still have the same style and calibration.
     -- Never rewrite an existing cell's style or layout while restricted.
     if locked and s then
@@ -960,19 +1024,22 @@ do
     end
     -- During a partial import a sibling may already own ordinary lists.
     -- Keep the whole row ordinary until all those entries have parked.
-    for k=1,8 do
-      local peer=WeakAuras.GetRegion(group.controlledChildren[k])
-      local other=peer and peer.faGroupClones
-      if other and not other.shared and (other.shown or other.entries and next(other.entries)) then
-        if s and next(s.rows) then Readers.Abort(s,r,"ordinary readers already present") end
-        return
+    if not pool then
+      for k=1,8 do
+        local peer=WeakAuras.GetRegion(group.controlledChildren[k])
+        local other=peer and peer.faGroupClones
+        if other and not other.shared and (other.shown or not (s and s.converted) and other.entries and next(other.entries)) then
+          if s and next(s.rows) then Readers.Abort(s,r,"ordinary readers already present") end
+          return
+        end
       end
     end
     local clip=D.FlowClipParent(r.data,r.region)
     if not clip then error("missing group clip") end
     if not s then
       s={start=Layer(clip),clip=clip,id=group.id,members={},ends={},rows={},cells={},buckets={}}
-      parent.faMemberReaders=s
+      s.width,s.height,s.spacing=r.width,r.height,group.blizzardFlowSpacing
+      if pool then pool.s,s.collecting=s,true else parent.faMemberReaders=s end
       s.reason="row frame setup"
       s.start:Hide()
       if locked then s.coldStart,s.collecting=true,true end
@@ -992,11 +1059,8 @@ do
       end
     end
     if s.clip~=clip or s.rows[i] or s.blocked or s.busy then error("row changed") end
-    if D.CarrierPixelScale(r.region)~=s.scale then
-      if not Resize(s,group,r) then error("parked scale") end
-    elseif s.layout and s.pitch~=r.step then
-      local growth,gap=D.FlowGrowth(r.data)
-      if growth=="LEFT" and gap then r.spacing,r.step=gap,r.width+gap end
+    if not SameSize(s,r.width,r.height,group) or D.CarrierPixelScale(r.region)~=s.scale then
+      if not Resize(s,group,r) then error("parked geometry") end
     end
     if s.pitch~=r.step then error("pitch changed") end
     -- A cold selector can run before the flow batch attaches its empty
@@ -1009,12 +1073,12 @@ do
     end
     if s.members[i]~=r.data.id then error("member order changed") end
     s.reason=nil
-    active[s.id]=s
+    if not pool then active[s.id]=s end
     r.ordinaryEntries,r.entries=r.entries,s.cells[i]
     r.shared,r.selector=s,i
     r.sharedStyle=r.sharedStyle or {}
     s.rows[i]=r
-    if s.collecting then
+    if s.collecting and not pool then
       s.newSelector=true
       if not s.finish then
         -- A stalled build must never hold the ready filters indefinitely.
@@ -1030,7 +1094,7 @@ do
   -- needs. No button or filter is created by State. Let the usual update
   -- own the fallback if validation fails or the layout is unavailable.
   function D.BeginCloneBatch(r,units)
-    if Restricted() or r.shared or r.shown or next(r.entries) then return end
+    if Restricted() or r.shared or r.shown or next(r.entries) and not r.converted then return end
     local lanes=RosterLanes(units)
     if not lanes or lanes~=64 then return end
     local ok,s=pcall(State,r,units,lanes)
@@ -1151,6 +1215,7 @@ do
       token.entry,token.result=nil,nil
       if not ok or s.cancelled or token.done~=10 or #e.buttons~=10
         or D.Locked(e.buttons[10].gateText) then error("incomplete shared buttons") end
+      if isolated then e.split=true end
       Layout.Finish(s,e)
       e.enabled,e.fresh,e.layout=true,true,s.layout
       b.n=b.n+1
@@ -1168,6 +1233,7 @@ do
         for k,n in ipairs(e.buttons) do Layout.Mark(r,e,n,k) end
       end
     end
+    if e.split then s.split=true end
     e.generation,e.style=r.generation,r.sharedStyle
     return e,primed
   end
@@ -1188,16 +1254,20 @@ do
 
   -- The roster queue builds new filters out of combat, without exposing
   -- them to the live layout. Publication uses the regular ordered update.
-  local function StageCell(r,unit)
+  local function StageCell(r,unit,slot)
+    local s=r.shared
     local e=PrepareCell(r,unit,true)
-    if e then Enable(e,false) end
+    if e then
+      Enable(e,false)
+      Layout.Prime(s,r,e,slot)
+    end
     return e
   end
-  function D.StageSharedClone(r,unit)
+  function D.StageSharedClone(r,unit,slot)
     local s=r.shared
     if not s or s.busy or s.cancelled or s.collecting or Restricted() or r.entries[unit] then return end
     s.busy=true
-    local ok,e=pcall(StageCell,r,unit)
+    local ok,e=pcall(StageCell,r,unit,slot)
     s.busy=nil
     if not ok then
       local rows=s.rows
@@ -1227,6 +1297,356 @@ do
     if not ok or s.cancelled then Readers.Abort(s,r,"parking readers") end
   end
 
+  local function AttachEnd(r,s)
+    -- Return to normal row coordinates for the flow manager.
+    local mid=r.memberMid
+    if not mid or mid.faMemberEnd~=s.ends[r.selector] then
+      mid=Layer(s.start)
+      mid:SetHeight(1)
+      mid:SetPoint("TOPLEFT",s.ends[r.selector],"TOPRIGHT",-20,0)
+      mid:SetPoint("TOPRIGHT",s.start,"TOPRIGHT",20,0)
+      mid.faMemberEnd=s.ends[r.selector]
+      r.memberMid=mid
+    end
+    Point(r.edge,"TOPLEFT",mid,"TOP",0,0)
+  end
+
+  -- A restricted first load leaves the ordinary readers live. Prepare a
+  -- replacement privately under the same roster budget as a late raid join.
+  -- Keep at most one dormant pool per owner across interrupted attempts.
+  local posted,Drain
+  local function Schedule()
+    if not posted and not Restricted() and not WeakAuras.IsOptionsOpen() then
+      posted=true
+      C_Timer.After(0,Drain)
+    end
+  end
+
+  function D.ResumeMemberReaders()
+    if next(pending) then Schedule() end
+  end
+
+  function Readers.Request(r)
+    local id=r.data.parent
+    if not id then return end
+    if not pending[id] then
+      local parent=WeakAuras.GetRegion(id)
+      if not parent or parent.faMemberStopped then return end
+      if not parent.faMemberReaders then
+        local group=D.FlowGroup(r.data)
+        if not group or not D.SharedCloneLayout(group) then return end
+      elseif not parent.faMemberReaders.split then return end
+      pending[id]={parent=parent,id=id}
+    end
+    Schedule()
+  end
+
+  -- Cold recovery is deliberately independent of the active selector
+  -- registry. During a rebuild existing names, timers and spell order
+  -- are still supplied by the ordinary renderer.
+  local function Start(job)
+    local group=WeakAuras.GetData(job.id)
+    local parent=job.parent
+    if parent~=WeakAuras.GetRegion(job.id) or not parent.toShow or not group then return end
+    local s=parent.faMemberReaders
+    if s then
+      if s.cancelled or s.collecting or not s.split or active[job.id]~=s or not Compatible(s,group) then return end
+      job.split,job.index,job.slot=s,1,1
+      return true
+    end
+    local eligible,width,height=D.SharedCloneLayout(group)
+    if not eligible then return end
+    local pool=parent.faMemberPool or {}
+    parent.faMemberPool,pool.group=pool,group
+    local cold=pool.s
+    -- A staged pool has never been shown. Keep its selector identities
+    -- but let it refit after an editor interruption, before publication.
+    if cold and not SameMembers(cold,group) then return end
+    local rows,lanes={}
+    for i=1,8 do
+      local id=group.controlledChildren[i]
+      local region=WeakAuras.GetRegion(id)
+      local r=region and region.faGroupClones
+      if r and r.shown then
+        local state=region.faGroupRosterState
+        if r.width~=width or r.height~=height or not state or not state.ready
+          or not r.units or not r.units[1] or not r.memberCandidate
+          or r.shared or r.batchHeld or r.waitingOn or not region:IsShown() then return end
+        lanes=RosterLanes(r.units)
+        if not lanes then return end
+        rows[i]=r
+      elseif WeakAuras.IsAuraLoaded(id) then return end
+    end
+    if not next(rows) then return end
+    if job.pool and job.rows then
+      for _,r in pairs(job.rows) do r.preparing=nil end
+    end
+    job.pool,job.rows,job.index,job.slot,job.reset=pool,rows,1,1,nil
+    if cold then
+      -- An interrupted pass may have had a different roster. These
+      -- hosts have never been enabled, and are still hidden.
+      local keep={}
+      for i,cells in ipairs(cold.cells) do
+        if rows[i] then
+          for _,unit in ipairs(rows[i].units) do keep[unit]=i end
+        end
+        for unit,e in pairs(cells) do
+          if e.enabled and keep[unit]~=i then
+            local reset=job.reset or {}
+            job.reset=reset
+            reset[#reset+1]=e
+          end
+        end
+      end
+      if cold.raw then
+        for i in pairs(cold.rows) do if not rows[i] then Layout.Place(nil,cold,i) end end
+      end
+      wipe(cold.rows)
+      local _,member=next(rows)
+      local expand=lanes>cold.block and lanes or nil
+      if (expand or not SameSize(cold,width,height,group) or D.CarrierPixelScale(member.region)~=cold.scale)
+        and not Resize(cold,group,member,expand) then
+        error("invalid staged layout")
+      end
+    end
+    for i,r in pairs(rows) do
+      local view={}
+      r.preparing=0
+      for k,v in pairs(r) do view[k]=v end
+      view.entries,view.nameScratch,view.preparing={},nil,nil
+      if not State(view,r.units,lanes,pool) then error("unavailable reader pool") end
+      -- ConfigureGroupClones clears this token on every real edit.
+      -- Reuse it when only the preparation was interrupted.
+      r.sharedStyle=view.sharedStyle
+    end
+    return true
+  end
+
+  local function Current(job,verify)
+    local s=job.pool.s
+    if job.parent.faMemberReaders or job.parent~=WeakAuras.GetRegion(job.id) or not job.parent.toShow then return end
+    for i=1,8 do
+      local r=job.rows[i]
+      local view=s.rows[i]
+      if r then
+        if not r.shown or r.shared or r.region.faGroupClones~=r or r.generation~=view.generation or r.data~=view.data
+          or r.preparing~=0 or r.units~=view.units or r.visit~=view.visit or r.batchHeld or not r.region:IsShown()
+          or not r.region.faGroupRosterState or not r.region.faGroupRosterState.ready then return end
+        if verify and (WeakAuras.GetRegion(s.members[i])~=r.region or D.FlowClipParent(r.data,r.region)~=s.clip
+          or D.CarrierPixelScale(r.region)~=s.scale) then return end
+      elseif WeakAuras.IsAuraLoaded(s.members[i]) then return end
+    end
+    return not verify or Compatible(s,WeakAuras.GetData(job.id))
+  end
+
+  local function Commit(job)
+    local s=job.pool.s
+    if not Current(job,true) or Restricted() then return end
+    -- All selectors have been placed. Do not reveal a partial first
+    -- eight or mix the two sets of endpoints across frames.
+    for _,b in pairs(s.buckets) do BindBucket(b,false) end
+    if not Current(job,true) or Restricted() then error("roster changed while binding") end
+    for i,r in pairs(job.rows) do
+      local v=s.rows[i]
+      r.spacing,r.step=v.spacing,v.step
+      r.shared,r.selector,r.sharedStyle,r.memberPending=s,i,v.sharedStyle,nil
+      r.ordinaryEntries,r.entries,r.placed=r.entries,v.entries,r.units
+      r.converted,r.preparing=true,nil
+      s.rows[i]=r
+    end
+    job.parent.faMemberPool,job.parent.faMemberReaders=nil,s
+    active[job.id]=s
+    s.collecting,s.converted=nil,true
+    -- Park every old chain before connecting any shared endpoint.
+    -- Otherwise the inactive ordinary buttons still depend on the
+    -- preceding shared totals. Repaint restores these links on fallback.
+    for i=1,8 do
+      local region=WeakAuras.GetRegion(s.members[i])
+      local row=region and region.faGroupClones
+      if row then
+        if row.shared==s then row.root:Hide() end
+        for _,e in pairs(row.ordinaryEntries or row.entries) do
+          if e.origin.faAttachTo==row.origin then
+            Point(e.origin,"TOPLEFT",s.start,"TOPRIGHT",0,0)
+          end
+        end
+      end
+    end
+    for _,r in pairs(job.rows) do AttachEnd(r,s) end
+    s.start:Show()
+    -- Ordinary artwork was hidden as one operation per selector. Retire
+    -- the old native registrations separately so a raid handover does
+    -- not also perform 320 SetEnabled calls on the same frame.
+    s.retiringOrdinary=true
+    job.retire,job.index,job.slot=s,1,nil
+    return true
+  end
+
+  local function RetireStep(job,left)
+    local s=job.retire
+    local start,count=debugprofilestop(),0
+    while job.index<=8 do
+      local r=job.rows[job.index]
+      local unit,e
+      if r and r.shared==s and r.ordinaryEntries then unit,e=next(r.ordinaryEntries,job.slot) end
+      if unit then
+        job.slot=unit
+        if e.active then
+          Bind(e.host,false)
+          if e.host.faEnabled or e.host.faPending~=nil then error("ordinary host still enabled") end
+          e.active=false
+          count=count+1
+          if count>=16 or debugprofilestop()-start>=left then return true end
+        end
+      else job.index,job.slot=job.index+1,nil end
+    end
+    s.retiringOrdinary=nil
+  end
+
+  local function ColdStep(job)
+    local reset=job.reset
+    if reset and #reset>0 then
+      Enable(reset[#reset],false)
+      reset[#reset]=nil
+      return true
+    end
+    local s=job.pool.s
+    while job.index<=8 do
+      local r=s.rows[job.index]
+      if r then
+        local unit=r.units[job.slot]
+        if unit then
+          local e,primed=PrepareCell(r,unit,true)
+          if not e then error("unavailable reader") end
+          if not primed then
+            e.labelGeneration,e.labelStyle=r.generation,r.sharedStyle
+            RefreshEntryLabels(r,e,nil,true)
+          end
+          if e.labelPaused or e.labelPending then error("inaccessible label") end
+          e.visit=r.visit
+          Enable(e,true)
+          job.slot=job.slot+1
+          return true
+        end
+        Layout.Place(r,s,job.index)
+        job.index,job.slot=job.index+1,1
+        return true
+      else
+        job.index=job.index+1
+      end
+    end
+    return Commit(job)
+  end
+
+  -- A selector arriving after publication in lockdown uses an isolated
+  -- host. Replace only that cell after unlock. No other group is parked,
+  -- and a refused registration must not cause repeated allocations.
+  local function Join(r,unit,old)
+    local s=r.shared
+    r.entries[unit]=nil
+    local e=PrepareCell(r,unit,true)
+    if not e or e.labelPending then error("isolated registration") end
+    -- PrepareCell has already isolated an incomplete registration. Keep
+    -- the original working host, park the spare and do not repeat it.
+    if e.bucket.unit~=unit then
+      Enable(e,false)
+      r.entries[unit]=old
+      old.split=nil
+      return
+    end
+    e.visit=r.visit
+    Enable(e,true)
+    Enable(old,false)
+    Layout.Place(r,s,r.selector)
+  end
+
+  local function SplitStep(job)
+    local s=job.split
+    if s.cancelled or s.busy or active[job.id]~=s then return end
+    while job.index<=8 do
+      local r=s.rows[job.index]
+      local unit=r and r.shown and r.units and r.units[job.slot]
+      if unit then
+        local e=r.entries[unit]
+        job.slot=job.slot+1
+        if e and e.split and e.active then
+          s.busy=true
+          local ok=pcall(Join,r,unit,e)
+          s.busy=nil
+          if not ok then
+            Readers.Abort(s,nil,"joining delayed selector",true)
+            if not s.waiting then D.RetrySeparateRoster(job.rows) end
+            return
+          end
+          return true
+        end
+      else job.index,job.slot=job.index+1,1 end
+    end
+    s.split=nil
+  end
+
+  local function Step(job,left)
+    if job.retire then
+      if RetireStep(job,left) then return true end
+      if job.retire.split then
+        job.pool,job.rows,job.retire,job.index=nil,nil,nil,nil
+        return true
+      end
+      return
+    end
+    local start=debugprofilestop()
+    if not job.index then
+      if not Start(job) then return end
+      if job.split then job.rows=job.split.rows end
+    elseif job.pool and not Current(job) then
+      job.index=nil
+      return true
+    end
+    for i=1,8 do
+      if debugprofilestop()-start>=left then break end
+      if Restricted() or WeakAuras.IsOptionsOpen() then job.index=nil; return true end
+      if job.pool then
+        if not ColdStep(job) then return end
+        if job.retire then return true end
+      elseif not SplitStep(job) then return end
+    end
+    return true
+  end
+
+  Drain=function()
+    posted=nil
+    local id,job=next(pending)
+    if not id then return end
+    if D.MemberReadersLeaving and D.MemberReadersLeaving() or Restricted() or WeakAuras.IsOptionsOpen() then
+      if not job.retire then job.index=nil end
+      return
+    end
+    local left=D.FrameBudgetLeft()
+    if left>0 then
+      local start=debugprofilestop()
+      local ok,more=pcall(Step,job,left)
+      if not ok then
+        local s=job.pool and job.pool.s
+        if s and job.parent.faMemberReaders==s then
+          local rows=s.rows
+          Readers.Abort(s,nil,"returning from ordinary readers",true,true)
+          if not s.waiting then D.RetrySeparateRoster(rows,true) end
+        elseif s then
+          Retire(s)
+          job.parent.faMemberStopped=true
+        end
+      end
+      if not ok or not more then
+        if job.pool and job.rows then
+          for _,r in pairs(job.rows) do r.preparing=nil end
+        end
+        pending[id]=nil
+      end
+      D.FrameBudgetSpend(debugprofilestop()-start)
+    end
+    if next(pending) then Schedule() end
+  end
+
   local function Update(r,units,shown,info,force,worldReads,ids)
     local lanes=RosterLanes(units)
     if not lanes then
@@ -1234,7 +1654,14 @@ do
       if s then Readers.Abort(s,r,"unsupported roster",true) end
       return false
     end
-    if not r.shared and (#units==0 or next(r.entries)) then return false end
+    if not r.shared then
+      if #units==0 then return false end
+      if next(r.entries) then
+        local parent=WeakAuras.GetRegion(r.data.parent)
+        local s=parent and parent.faMemberReaders
+        if not s or not s.converted then return false end
+      end
+    end
     -- A late selector cannot attach to an already restricted row. Keep
     -- the existing selectors intact until the roster's normal unlock retry.
     if not r.shared and SecretButtons() then
@@ -1304,17 +1731,7 @@ do
     r.units=units
     if change then
       Layout.Place(r,s,r.selector)
-      -- Return to normal row coordinates for the flow manager.
-      local mid=r.memberMid
-      if not mid or mid.faMemberEnd~=s.ends[r.selector] then
-        mid=Layer(s.start)
-        mid:SetHeight(1)
-        mid:SetPoint("TOPLEFT",s.ends[r.selector],"TOPRIGHT",-20,0)
-        mid:SetPoint("TOPRIGHT",s.start,"TOPRIGHT",20,0)
-        mid.faMemberEnd=s.ends[r.selector]
-        r.memberMid=mid
-      end
-      Point(r.edge,"TOPLEFT",mid,"TOP",0,0)
+      AttachEnd(r,s)
       -- Unprepared roster slots must cause placement on their first
       -- successful retry. Never link to the old button chain on refusal.
       if r.memberPending then r.placed=nil else r.placed=units end
@@ -1329,6 +1746,8 @@ do
     end
     s.busy=nil
     if s.cancelled then error("roster changed during setup") end
+    if s.split then Readers.Request(r)
+    elseif s.retiringOrdinary then D.ResumeMemberReaders() end
     return true
   end
 
@@ -1749,7 +2168,8 @@ function Readers.Ordinary(region,data,units,shown,info,force,worldReads,ids)
       elseif newSize and result.rosterDemand.size then RefreshEntryLabels(result,entry,"size",true) end
     end
     entry.active, entry.visit = true,result.visit
-    Bind(entry.host,true,replace)
+    if result.converted and entry.host.faPending~=nil then entry.host:SetEnabled(true)
+    else Bind(entry.host,true,replace) end
   end
   for _,entry in pairs(result.entries) do if entry.active and entry.visit~=result.visit then Park(entry) end end
   result.units=units
@@ -1761,6 +2181,7 @@ function Readers.Ordinary(region,data,units,shown,info,force,worldReads,ids)
   end
   Repaint(region,result.facts)
   Alpha(result.root,shown and 1 or 0)
+  if shown and result.memberCandidate then Readers.Request(result) end
   return true
 end
 

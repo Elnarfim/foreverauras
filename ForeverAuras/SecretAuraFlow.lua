@@ -521,6 +521,15 @@ end
 
 -- Anchors a container to a Modern Aura Group start frame; falls back to the
 -- region when Blizzard refuses the anchor.
+-- Keep a successful leading point through the unit pass. A changed
+-- start replaces TOP in place so a refusal leaves its original anchor.
+function Display.PlaceLeadingPoint(container, region)
+  local anchor, last = Display.ContentAnchor(region), container.faPlace
+  if last and last[1] == "TOP" and last[2] == anchor and last[3] == "TOPLEFT"
+      and last[4] == 0.5 and last[5] == 0 then return true end
+  return Place(container, "TOP", anchor, "TOPLEFT", 0.5, 0)
+end
+
 function Display.AnchorToContent(container, point, region, relativePoint, x, y)
   -- ForeverAuras (independent carriers): the container is pinned to the
   -- group's frame instead; its artwork follows the row through its boxes
@@ -1655,6 +1664,7 @@ end
 -- Called by Apply before anything is laid out.
 function Display.EnsureFlowStart(region, data)
   local native = region.blizzardAuraDisplay
+  if native.flow and native.flow.centerMember then Display.ReleaseCenterMember(native.flow, true) end
   if not Display.FlowGroup(data) then
     ClearMeasureOutputWarning(data)
     if native.flow then
@@ -2263,6 +2273,12 @@ function Display.EnsureFlowShadows(region, data)
     flow.shadowList, flow.shadowChainProblem = nil, nil
     return
   end
+  if native.instances[1] and native.instances[1].centerLead then
+    if flow.shadowChain and Display.ReleaseChainSpine then Display.ReleaseChainSpine(flow.shadowChain) end
+    HideShadow(native.instances[1], "flowShadow")
+    flow.shadowKind, flow.shadowList, flow.half = "fixed", nil, 0
+    return
+  end
   local size = flow.half + 1
   local layout = along and {elementWidth = size, elementHeight = height, elementSpacing = -1}
     or {elementWidth = width, elementHeight = size, elementSpacing = -1}
@@ -2670,6 +2686,7 @@ end
 -- display's shadows start.
 local function ChainShadows(flow)
   local sh = flow.growth.shadow
+  if flow.centerMember then return {flow.shadowStart, sh.start, -flow.half, 0} end
   if flow.shadowKind == "groupClones" then
     local edge, point = Display.GroupCloneShadowEnd(flow.region,flow.shadowStart,sh.start)
     return {edge,point,0,0}
@@ -2701,6 +2718,11 @@ local function ChainShadows(flow)
     return {flow.shadowRemain, sh.far, -sh.sign[1] * back, -sh.sign[2] * back}
   elseif flow.shadowKind == "missing" then
     local single = flow.region.blizzardAuraDisplay.instances[1].single.missing
+    if single.centerWait then
+      local ok, done = pcall(Display.ResumeMissingShadow, single)
+      if not ok and not Busy(single.flowShadow) then ok, done = pcall(Display.ResumeMissingShadow, single) end
+      if not ok or not done then Display.NotePendingRelayout(flow.region) end
+    end
     return {single.flowShadow, sh.start, 0, 0}
   elseif flow.shadowKind == "chain" then
     -- ForeverAuras (dev.74): the shadow chain's end, once every shadow cell
@@ -4879,7 +4901,11 @@ local function PlaceLegacyJoin(flow, previous, ox, oy, px, py, group)
   if not legacyJoinEnabled or not (flow.legacyListEnd and previous.legacyListEnd and previous.legacyListEnd == previous.endFrame)
     or flow.home or previous.home or not flow.start.SetRoundLayoutToNearestPixel or tonumber(group.blizzardFlowSpacing) ~= 0
     or Display.FlowGroupOwned(group) or WeakAuras.IsOptionsOpen() then
-    return OriginalLegacyJoin(flow, previous, ox, oy, px, py)
+    local placed = OriginalLegacyJoin(flow, previous, ox, oy, px, py)
+    if not placed and flow.centerMember and not Busy(flow.start) then
+      placed = OriginalLegacyJoin(flow, previous, ox, oy, px, py)
+    end
+    return placed
   end
 
   local owner = flow.region
@@ -4918,6 +4944,279 @@ end
 
 local committingChains = false -- ForeverAuras (cell chain): a commit's own re-chain does not commit again
 local presenceRetries = setmetatable({}, {__mode = "k"})
+-- Two centered player reminders. The full-width presence list already
+-- clips its own icon by height. Use the width to move its neighbour while
+-- both half-step shadow readers are parked. All decisions below use only
+-- the public layout and our own binding records.
+local function PairMember(flow)
+  if flow.shadowKind ~= "missing" or not flow.shadowStart or flow.home or flow.content or flow.stand or flow.startPrewired then return end
+  local native = flow.region.blizzardAuraDisplay
+  local instance = native and native.instances[1]
+  local m = instance and instance.single and instance.single.missing
+  if m and m.centerLayout and m.active and m.presenceActive and m.mainClip == m.presence
+      and flow.endFrame == m.presence and m.flowShadow and (m.flowShadowActive or m.centerPeer)
+      and not native.instances[2] and not native.screenMemberMode and not native.groupResultOwned
+      and not m.erased and not m.slot and m.native and m.native.button then
+    return m
+  end
+end
+
+-- A separate, reusable list keeps its wide layout out of the row chain.
+-- Both groups use the same player HELPFUL stream. Blizzard applies the
+-- two original candidate sets, each capped at one invisible button.
+local function PairButton(button)
+  button:SetSize(1, 1)
+  button:SetAlpha(0)
+  button:EnableMouse(false)
+end
+
+local function PairMarker(region)
+  local f = CreateFrame("Frame", nil, region, "DisableUntrustedLayoutScriptsTemplate")
+  f:EnableMouse(false)
+  if f.SetRoundLayoutToNearestPixel then f:SetRoundLayoutToNearestPixel(false) end
+  return f
+end
+
+local function BindPairGroup(p, key, filters, width, height)
+  local old = p[key]
+  if not old then
+    p.host:AddAuraGroup(key, "HELPFUL", {
+      maxFrameCount = 1, candidateFilters = filters, initializeFrame = PairButton,
+      layout = {elementWidth = width, elementHeight = height, elementSpacing = 0, groupSpacing = 0},
+    })
+    p[key] = {filters = filters, width = width, height = height}
+  else
+    if not SameMeasureSettings(old.filters, filters) then
+      old.filters = nil
+      p.host:SetAuraGroupCandidateFilters(key, filters)
+      old.filters = filters
+    end
+    if old.width ~= width or old.height ~= height then
+      old.width = nil
+      p.host:SetAuraGroupLayout(key, {elementWidth = width, elementHeight = height, elementSpacing = 0, groupSpacing = 0})
+      old.width, old.height = width, height
+    end
+  end
+end
+
+local function SharePair(left, right, a, b, step, half, px)
+  if a.centerFilter ~= "HELPFUL" or b.centerFilter ~= "HELPFUL"
+    or not a.flowShadowFilters or not b.flowShadowFilters
+    or not (a.presence.faEnabled or a.centerWait) or not (b.presence.faEnabled or b.centerWait)
+    or a.presenceBoundUnit ~= "player" or b.presenceBoundUnit ~= "player" then return end
+  local width, height = left.startSize[1], left.startSize[2]
+  local ma, mb = a.centerMargin, b.centerMargin
+  local span = 32 * half
+  if span <= step - half + width + 2 * mb + 1 / px then return end
+  local region, start = left.region, left.start
+  local p = region.faCenterPool
+  if not p then
+    p = {users = 0, building = true}
+    region.faCenterPool = p
+    local host, supported = Display.CreateAuraContainer(region, region.blizzardAuraDisplay.data, true, "shared reminders")
+    host:SetEnabled(false)
+    if not supported or Busy(host) then return end
+    p.host = host
+    host:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
+    host:SetUnit("player")
+    for i = 1, 5 do p[i] = PairMarker(region) end
+    p.mirror = PairMarker(region)
+    -- The ordinary sample button cannot anchor directly to a grouped
+    -- native container. Only opted-in frames may touch that edge.
+    p.second = PairMarker(region)
+    p.second:SetSize(1, 1)
+  elseif p.building or p.users ~= 0 or Busy(p.host) then return end
+  local host = p.host
+  -- Default horizontal layout, no wrap. A closes its own clip by height
+  -- and shifts B by step-half. B carries itself past its fixed clip.
+  BindPairGroup(p, "FAFirst", a.flowShadowFilters, 1 + step - half, 1 + height + 2 * ma + 2 / px)
+  BindPairGroup(p, "FASecond", b.flowShadowFilters, 1 + span, 1)
+  if p.building then p.second:SetPoint("TOPLEFT", host, "TOPLEFT") end
+  if p.start ~= start or p.step ~= step then
+    p.start = nil
+    host:SetPoint("TOPRIGHT", start, "TOPLEFT", step + 1, 0)
+    -- When A is missing the list's left edge is step or step - 32*half.
+    -- Five midpoints and a reflection put A at zero or half respectively.
+    -- All anchors run from the fixed start to the artwork, never back.
+    local pad = 2 * step
+    for i = 1, 5 do
+      p[i]:SetPoint("TOPLEFT", i == 1 and host or p[i-1], i == 1 and "TOPLEFT" or "CENTER",
+        i == 1 and -pad-step or -pad, i == 1 and 0 or pad)
+      p[i]:SetPoint("BOTTOMRIGHT", start, "TOPLEFT", pad, -2 * pad)
+    end
+    p.mirror:SetPoint("CENTER", start, "TOPLEFT", pad / 2, -pad)
+    p.mirror:SetPoint("BOTTOMRIGHT", p[5], "CENTER", pad, -pad)
+    p.start, p.step = start, step
+  end
+  p.building = nil
+  -- Publish both owners before changing any live anchor. A refused write
+  -- goes through the same two independent restores as a normal separation.
+  left.centerMember, right.centerMember = a, b
+  a.centerReader, b.centerReader, p.users = p, p, 2
+  a.centerAnchor, b.centerAnchor = p.mirror, p.second
+  a.native.button:SetPoint("TOPLEFT", p.mirror, "TOPLEFT")
+  b.native.button:SetPoint("TOPLEFT", p.second, "TOPLEFT")
+  a.clip:SetPoint("TOPLEFT", host, "BOTTOMRIGHT", -1-step-ma, 1+ma)
+  a.clip:SetPoint("BOTTOMRIGHT", host, "BOTTOMRIGHT", -1-step+half+width+ma, 1-height-ma)
+  b.clip:SetPoint("TOPLEFT", start, "TOPLEFT", half-mb, mb)
+  b.clip:SetPoint("BOTTOMRIGHT", start, "TOPLEFT", step+width+mb, -height-mb)
+  if a.flowShadow.faEnabled ~= false then a.flowShadow:SetEnabled(false) end
+  if b.flowShadow.faEnabled ~= false then b.flowShadow:SetEnabled(false) end
+  if a.presence.faEnabled ~= false then a.presence:SetEnabled(false) end
+  if b.presence.faEnabled ~= false then b.presence:SetEnabled(false) end
+  host:SetEnabled(true)
+  host:UpdateAllAuras()
+  a.centerWait, b.centerWait = nil, nil
+  a.flowShadowActive, b.flowShadowActive = false, false
+  a.centerPeer, b.centerPeer, left.centerStep = b.presence, a.presence, step
+  p.live = true
+  left.region.faCenterSeen, right.region.faCenterSeen = true, true
+  return true
+end
+
+
+-- Idle helpers survive a load transition. A refused stop stays owned by
+-- the normal hidden-instance retry, even when the artwork is locked.
+function Display.ParkCenterReader(p)
+  p.live = false
+  local host = p.host
+  if host.faEnabled ~= false then
+    if Busy(host) then return false end
+    host:SetEnabled(false)
+  end
+  return true
+end
+
+function WeakAuras.GetCenteredReminderStatus(id)
+  local region = WeakAuras.GetRegion(id)
+  local native = region and region.blizzardAuraDisplay
+  local member = native and native.flow and native.flow.centerMember
+  local p = member and member.centerReader
+  if p and p.live and p.users == 2 and p.host.faEnabled then return "Shared - 1 reader, 2 filters" end
+  if native and native.active and region:IsShown() then return "Separate readers" end
+  if region and region.faCenterSeen then return "Inactive - shared earlier this session" end
+  return "No sharing recorded"
+end
+
+local function RestoreCenter(flow, retiring)
+  local m = flow.centerMember
+  local button, presence, shadow = m.native.button, m.presence, m.flowShadow
+  if m.centerReader and not Display.ParkCenterReader(m.centerReader) then return false end
+  if Busy(presence) or Busy(shadow) or Busy(flow.start) then return false end
+  local p = m.centerReader
+  if p then
+    if Busy(m.clip) or Busy(button) then return false end
+    local margin = m.centerMargin
+    local x, y = m.centerX, m.centerY
+    m.clip:SetPoint("TOPLEFT", presence, "BOTTOMRIGHT", -m.centerLayout.elementWidth-margin+x, 1+margin+y)
+    m.clip:SetPoint("BOTTOMRIGHT", flow.start, "TOPRIGHT", margin+x, -m.centerHeight-margin+y)
+    if not retiring and flow.region:IsShown() and presence:IsShown() then
+      if not Display.ResumeCenterPresence(m) then return false end
+    end
+  end
+  if m.centerAnchor then
+    if Busy(button) then return false end
+    button:SetPoint("TOPLEFT", flow.start, "TOPLEFT")
+    m.centerAnchor = nil
+  end
+  if not p and m.centerLayout then presence:SetAuraGroupLayout("FAPresence", m.centerLayout) end
+  -- Never wake a shadow just to unload it on the combat-exit frame.
+  if not retiring and presence.faEnabled and m.presenceBoundUnit then
+    if not Display.ResumeMissingShadow(m) then return false end
+  end
+  if m.centerMirror and not Busy(m.centerMirror) then m.centerMirror:ClearAllPoints() end
+  if p then
+    p.users = p.users - 1
+    m.centerReader = nil
+  end
+  m.flowShadowActive, m.centerPeer, flow.centerMember, flow.centerStep = true, nil, nil, nil
+  if m.centerHidden then
+    if not retiring and presence.faEnabled then m.clip:Show() end
+    m.centerHidden = nil
+  end
+  return true
+end
+
+function Display.ReleaseCenterMember(flow, retiring)
+  if not flow or not flow.centerMember then return true end
+  local ok, done = pcall(RestoreCenter, flow, retiring)
+  -- A rejected write can be transient. Never loop on a protected frame.
+  if not ok and flow.centerMember then ok, done = pcall(RestoreCenter, flow, retiring) end
+  if ok and done then return true end
+  local m = flow.centerMember
+  if m and not retiring then
+    if not Busy(m.clip) and pcall(m.clip.Hide, m.clip) then m.centerHidden = true end
+    Display.NotePendingRelayout(flow.region)
+  end
+  return false
+end
+
+local function PairWritable(flow,m)
+  return not Busy(flow.start) and not Busy(flow.shadowStart) and not Busy(m.presence) and not Busy(m.flowShadow)
+    and not Busy(m.native.button) and not Busy(m.clip) and not (m.centerMirror and Busy(m.centerMirror))
+    and not m.presence.faStalePoints and m.presence.faPending == nil and m.flowShadow.faPending == nil
+end
+
+local function StartPair(left, right, a, b, step, half)
+  -- A list's free left edge moves back by its width minus one. Give
+  -- A the complement of the rounded half, so the stock B start is s
+  -- when A is missing and h when A is present. Only a visible A needs
+  -- positioning, and then B starts at s. Reflect B's edge (2s or 2s-h)
+  -- about s. Padding keeps both axes of the unsized helper positive.
+  -- The only cross-member return edge leads to leaf artwork, never to
+  -- a start, a clip or a presence container.
+  if a.centerWait and not Display.ResumeCenterPresence(a) then return false end
+  if b.centerWait and not Display.ResumeCenterPresence(b) then return false end
+  local mirror = a.centerMirror
+  if not mirror then
+    mirror = CreateFrame("Frame", nil, left.region, "DisableUntrustedLayoutScriptsTemplate")
+    mirror:EnableMouse(false)
+    a.centerMirror = mirror
+  end
+  left.centerMember, right.centerMember = a, b
+  mirror:SetPoint("CENTER", right.start, "TOPLEFT", step / 2, -step)
+  mirror:SetPoint("BOTTOMRIGHT", b.presence, "TOPLEFT", step, -2 * step)
+  a.presence:SetAuraGroupLayout("FAPresence", {elementWidth = 1 + step - half, elementHeight = a.centerLayout.elementHeight})
+  b.presence:SetAuraGroupLayout("FAPresence", {elementWidth = 1 + half, elementHeight = b.centerLayout.elementHeight})
+  a.centerAnchor = mirror
+  a.native.button:SetPoint("TOPLEFT", mirror, "TOPLEFT")
+  if a.flowShadow.faEnabled ~= false then a.flowShadow:SetEnabled(false) end
+  if b.flowShadow.faEnabled ~= false then b.flowShadow:SetEnabled(false) end
+  a.centerWait, b.centerWait = nil, nil
+  a.flowShadowActive, b.flowShadowActive = false, false
+  a.centerPeer, b.centerPeer, left.centerStep = b.presence, a.presence, step
+  return true
+end
+
+local function CenterPair(group, flows, rowFlow)
+  local left, right = flows[1], flows[2]
+  if not right or flows[3] or rowFlow ~= left or WeakAuras.IsOptionsOpen()
+    or group.blizzardFlowUseLimit and Limit(group) < 2 or Display.MergesAcross(group) then return end
+  local a, b = PairMember(left), PairMember(right)
+  if not a or not b or a == b then return end
+  local step = a.centerLayout.elementWidth - 1
+  local offsetX, offsetY = RowOffset(right, left)
+  local px = PixelsPerUnit(left.region)
+  if not px or px ~= PixelsPerUnit(right.region) or step <= 1 or step > 64 or left.half <= 0
+    or left.half >= step or offsetX ~= 0 or offsetY ~= 0 or step ~= b.centerLayout.elementWidth - 1
+    or left.half ~= right.half or left.startSize[1] ~= right.startSize[1]
+    or left.startSize[2] ~= right.startSize[2] then return end
+  if left.centerMember == a and right.centerMember == b and left.centerStep == step
+    and a.centerAnchor and a.centerPeer == b.presence and b.centerPeer == a.presence
+    and (not a.centerReader or (a.centerReader.live and a.centerReader == b.centerReader
+      and a.centerReader.host.faEnabled and a.centerReader.start == left.start)) then return true end
+  if not Display.ReleaseCenterMember(left) or not Display.ReleaseCenterMember(right)
+    or not PairWritable(left,a) or not PairWritable(right,b) then return end
+  local ok, shared = pcall(SharePair, left, right, a, b, step, left.half, px)
+  if ok and shared then return true end
+  if left.centerMember or right.centerMember then
+    local restored = Display.ReleaseCenterMember(left)
+    if not Display.ReleaseCenterMember(right) or not restored then return end
+  end
+  local started, done = pcall(StartPair,left,right,a,b,step,left.half)
+  return started and done
+end
+
 function Display.RechainFlow(group, exitFrames)
   if not group then return end
   if loadScan > 0 then queued[group] = true; return end
@@ -5003,6 +5302,9 @@ function Display.RechainFlow(group, exitFrames)
     local native = region.blizzardAuraDisplay
     local normal = region and region.flowNormal
     local flow = native and native.active and native.flow
+    if flow and flow.centerMember and (flow.growth ~= g or not region:IsShown()) then
+      Display.ReleaseCenterMember(flow)
+    end
     if not flow and normal and normal.active and Display.FlowNormal(normal.data) == group then
       SizeFlowNormal(region, normal, g, group)
       flow = normal.flow
@@ -5045,6 +5347,11 @@ function Display.RechainFlow(group, exitFrames)
   end
   for _, flow in ipairs(modernFlows) do flows[#flows + 1] = flow end
   flows.origin = rowFlow
+  if g == GROWTH.CENTER_HORIZONTAL and (owned or not CenterPair(group, flows, rowFlow)) then
+    for _, flow in ipairs(flows) do
+      if flow.centerMember and not Display.ReleaseCenterMember(flow) then afterCombat[group] = true end
+    end
+  end
   -- Centred: the shadows run backwards from the first display's centre point,
   -- and the visible row starts where they end, half a spacing on.
   local previous, shadowEnd
@@ -5092,13 +5399,17 @@ function Display.RechainFlow(group, exitFrames)
       if flow.shadowStart and flow.shadowKind then
         if not combat then FreshFrame(flow, "shadowStart", "shadowSize", flow.region) end
         local start = flow.shadowStart
-        if combat then
+        if combat or flow.centerMember then
           local placed
           if shadowEnd then placed = Repoint(start, g.shadow.start, shadowEnd[1], shadowEnd[2], shadowEnd[3], shadowEnd[4])
           else placed = Repoint(start, g.shadow.start, rowFrame, rowPoint, shadowX, shadowY) end
           -- ForeverAuras (dev.82, Astra's dev.81 review): a refused shadow placement is said (with
           -- "/fa cells debug on") instead of passing in silence; the row comes right when
           -- restrictions end (afterCombat), as every refused placement does
+          if not placed and flow.centerMember and not Busy(start) then
+            if shadowEnd then placed = Repoint(start, g.shadow.start, shadowEnd[1], shadowEnd[2], shadowEnd[3], shadowEnd[4])
+            else placed = Repoint(start, g.shadow.start, rowFrame, rowPoint, shadowX, shadowY) end
+          end
           if not placed and Display.BuildReport then
             Display.BuildReport(("%s's shadow could not be placed on the shadows before it: %s"):format(tostring(FlowData(flow) and FlowData(flow).id), tostring(start.faPlaceError)))
           end

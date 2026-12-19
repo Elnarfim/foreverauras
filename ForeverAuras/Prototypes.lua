@@ -4660,7 +4660,7 @@ Private.event_prototypes = {
         local name, _, icon = Private.ExecEnv.GetSpellInfo(effectiveSpellId)
         local hasCooldownData, freshGeneration, testCooldown, durationObject, isReady, nativeOnCooldown,
           baseCharges, baseMaxCharges, baseCount, nativePaused, gcdOnly, conditionDuration,
-          conditionOnCooldown, wandAppearanceDuration, lockoutGate, textDuration =
+          conditionOnCooldown, wandAppearanceDuration, lockoutGate, textDuration, readyGeneration =
           Private.ExecEnv.GetSpellCooldownTriggerValues(effectiveSpellId, track, showgcd, showlossofcontrol)
         local restricted = not testCooldown and C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId)
         local spellKnown = testCooldown or ignoreSpellKnown or WeakAuras.IsSpellKnownIncludingPet(effectiveSpellId)
@@ -5212,7 +5212,7 @@ Private.event_prototypes = {
         hidden = true,
         name = "isReady_secret",
         display = L["Is Ready (Secret)"],
-        init = 'WeakAuras.IsSpellReadyFromDuration(effectiveSpellId)',
+        init = 'Private.ExecEnv.SpellReadyInTrigger(effectiveSpellId, readyGeneration)',
         store = true,
         test = "true",
         conditionType = "bool",

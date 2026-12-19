@@ -345,7 +345,12 @@ end
 -- Pass separate protected components through as text. Never inspect a hidden
 -- string for the separator or try to abbreviate, pad or cache it.
 local function CastNameText(first, last, part)
-  if part == "first" then return first end
+  if part == "first" then
+    -- A public first return can already include the surname, even when
+    -- the separate surname field is hidden. Never split a protected value.
+    if issecretvalue(first) then return first end
+    return Private.ForeverNamePart(first, nil, "first")
+  end
   if not issecretvalue(last) and (type(last) ~= "string" or last == "") then
     if part == "last" then return "" end
     return first
