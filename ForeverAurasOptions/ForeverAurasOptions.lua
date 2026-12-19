@@ -29,29 +29,41 @@ local displayButtons = {};
 OptionsPrivate.displayButtons = displayButtons;
 
 local syncRun = 0
+function OptionsPrivate.CancelVisibilitySync()
+  syncRun = syncRun + 1
+end
+
 function OptionsPrivate.SyncAllVisibility()
   syncRun = syncRun + 1
-  local run, ids, index = syncRun, {}, 1
-  for id in pairs(displayButtons) do
-    ids[#ids + 1] = id
-  end
+  local run, buttons, index = syncRun, nil, 1
   local function Step()
-    if run ~= syncRun or not WeakAuras.IsOptionsOpen() then return end
+    if run ~= syncRun or not WeakAuras.IsOptionsOpen() or InCombatLockdown() then return end
     local start = debugprofilestop()
+    -- Take the snapshot outside the opening click. Never retain a pairs()
+    -- cursor across frames, as the list can change while previews are drawn.
+    if not buttons then
+      buttons = {}
+      for _, button in pairs(displayButtons) do buttons[#buttons + 1] = button end
+      if #buttons == 0 then return end
+      if debugprofilestop() - start > 5 then C_Timer.After(0, Step); return end
+    end
     local suspended = OptionsPrivate.Private.PauseAllDynamicGroups()
     -- ForeverAuras: a failing preview must not leave every dynamic group
     -- suspended; the error is reported with its traceback, the rest of the
     -- batch runs, and the groups are resumed regardless.
-    while index <= #ids do
-      local button = displayButtons[ids[index]]
+    local last = math.min(index + 191, #buttons)
+    while index <= last and run == syncRun do
+      local button = buttons[index]
       index = index + 1
-      if button then
+      -- Use today's eye setting and name. A deleted or replaced button no
+      -- longer owns that display, even if the ID has already been reused.
+      if button.data and displayButtons[button.data.id] == button then
         xpcall(button.SyncVisibility, geterrorhandler(), button)
       end
-      if debugprofilestop() - start > 8 then break end
+      if debugprofilestop() - start > 5 then break end
     end
     OptionsPrivate.Private.ResumeAllDynamicGroups(suspended)
-    if index <= #ids then
+    if run == syncRun and index <= #buttons then
       C_Timer.After(0, Step)
     end
   end
@@ -186,6 +198,10 @@ AceGUI:RegisterLayout("ButtonsScrollLayout", function(content, children, skipLay
       frame:ClearAllPoints();
       if (-yOffset + frameHeight > scrollTop and -yOffset - frameHeight < scrollBottom) then
         frame:Show();
+        -- The automatic font pass skips the list. Style rows on first
+        -- display, including a row that was hidden when the window opened.
+        -- Maximize lays out this viewport before showing its parent.
+        OptionsPrivate.Theme.ApplyFontOnce(frame)
         frame:SetPoint("LEFT", content);
         frame:SetPoint("RIGHT", content);
         frame:SetPoint("TOP", content, "TOP", 0, yOffset)
@@ -720,6 +736,9 @@ local function EnsureDisplayButton(data)
   if not(displayButtons[id]) then
     displayButtons[id] = AceGUI:Create("WeakAurasDisplayButton");
     if(displayButtons[id]) then
+      -- A recycled widget no longer owns its old load icon.
+      local button = displayButtons[id]
+      button.faLoadState, button.faLoadCount, button.faNeverTint = nil, nil, nil
       displayButtons[id]:SetData(data);
       displayButtons[id]:Initialize();
       displayButtons[id]:UpdateWarning()
@@ -1140,6 +1159,49 @@ local function addButton(button, aurasMatchingFilter, visible)
   end
 end
 
+-- A closed editor gets a pending sort on every load scan. SetLoaded
+-- assigns textures and scripts and repositions every status icon. Reuse
+-- that work if the icon, tooltip and Never tint would be identical.
+local function UpdateLoadBadge(child, loaded)
+  local data = child.data
+  local disabled, state, count
+  if data.controlledChildren then
+    local active, standby, inactive = 0, 0, 0
+    disabled = true
+    for leaf in OptionsPrivate.Private.TraverseLeafs(data) do
+      if not leaf.load.use_never then disabled = false end
+      local value = loaded[leaf.id]
+      if value == true then active = active + 1
+      elseif value == false then standby = standby + 1
+      else inactive = inactive + 1 end
+    end
+    if active > 0 then state, count = 1, active
+    elseif standby > 0 then state, count = 2, standby
+    elseif inactive > 0 then state, count = 3, inactive
+    else state, count = 0, 0 end
+  else
+    disabled = not not data.load.use_never
+    local value = loaded[data.id]
+    state = value == true and 1 or value == false and 2 or 3
+  end
+  if child.faNeverTint ~= disabled then
+    if disabled then child.background:SetVertexColor(1, 0.12, 0.12, 0.25)
+    else child.background:SetVertexColor(0.5, 0.5, 0.5, 0.25) end
+    child.faNeverTint = disabled
+  end
+  if child.faLoadState == state and child.faLoadCount == count then return end
+  if state == 1 then
+    child:SetLoaded(1, "loaded", L["Loaded"], count and L["%d displays loaded"]:format(count) or L["This display is currently loaded"])
+  elseif state == 2 then
+    child:SetLoaded(2, "standby", L["Standby"], count and L["%d displays on standby"]:format(count) or L["This display is on standby, it will be loaded when needed."])
+  elseif state == 3 then
+    child:SetLoaded(3, "unloaded", L["Not Loaded"], count and L["%d displays not loaded"]:format(count) or L["This display is not currently loaded"])
+  else
+    child:ClearLoaded()
+  end
+  child.faLoadState, child.faLoadCount = state, count
+end
+
 local previousFilter;
 local pendingUpdateButtons = {}
 local pendingInstallButtons = {}
@@ -1285,57 +1347,7 @@ function OptionsPrivate.SortDisplayButtons(filter, overrideReset, id)
   local visible = {}
 
   for id, child in pairs(displayButtons) do
-    if child.data.load.use_never then
-      child.background:SetVertexColor(1, 0.12, 0.12, 0.25)
-    else
-      child.background:SetVertexColor(0.5, 0.5, 0.5, 0.25);
-    end
-
-    if child.data.controlledChildren then
-      local anyLoaded = false
-      for aura in OptionsPrivate.Private.TraverseAllChildren(child.data) do
-        if not aura.controlledChildren and not aura.load.use_never then
-          anyLoaded = true
-          break
-        end
-      end
-      if not anyLoaded then
-        child.background:SetVertexColor(1, 0.12, 0.12, 0.25)
-      else
-        child.background:SetVertexColor(0.5, 0.5, 0.5, 0.25);
-      end
-    end
-
-    if child.data.controlledChildren then
-      local hasLoaded, hasStandBy, hasNotLoaded = 0, 0, 0
-      for leaf in OptionsPrivate.Private.TraverseLeafs(child.data) do
-        local id = leaf.id
-        if OptionsPrivate.Private.loaded[id] == true then
-          hasLoaded = hasLoaded + 1
-        elseif OptionsPrivate.Private.loaded[id] == false then
-          hasStandBy = hasStandBy + 1
-        else
-          hasNotLoaded = hasNotLoaded + 1
-        end
-      end
-      if hasLoaded > 0 then
-        child:SetLoaded(1, "loaded", L["Loaded"], L["%d displays loaded"]:format(hasLoaded))
-      elseif hasStandBy > 0 then
-        child:SetLoaded(2, "standby", L["Standby"], L["%d displays on standby"]:format(hasStandBy))
-      elseif hasNotLoaded > 0 then
-        child:SetLoaded(3, "unloaded", L["Not Loaded"], L["%d displays not loaded"]:format(hasNotLoaded))
-      else
-        child:ClearLoaded()
-      end
-    else
-      if OptionsPrivate.Private.loaded[id] == true then
-        child:SetLoaded(1, "loaded", L["Loaded"], L["This display is currently loaded"])
-      elseif OptionsPrivate.Private.loaded[id] == false then
-        child:SetLoaded(2, "standby", L["Standby"], L["This display is on standby, it will be loaded when needed."])
-      else
-        child:SetLoaded(3, "unloaded", L["Not Loaded"], L["This display is not currently loaded"])
-      end
-    end
+    UpdateLoadBadge(child, OptionsPrivate.Private.loaded)
 
     if useTextFilter then
       for _, word in ipairs(filterTable) do

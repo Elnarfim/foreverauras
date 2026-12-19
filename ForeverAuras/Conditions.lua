@@ -312,6 +312,40 @@ function Private.ExecEnv.CallCustomConditionTest(uid, testFunctionNumber, ...)
   end
 end
 
+-- A standalone Insufficient Resources check on an ordinary spell icon
+-- already asks for both answers. Share only a confirmed public pair with
+-- the rest of this one condition pass. An overridden reader might change
+-- the spell or run user code between tests. Keep those reads independent.
+local defaultUsable, defaultRange = Private.ExecEnv.IsUsableSpell, WeakAuras.IsSpellInRange
+local defaultNativeRange = C_Spell and C_Spell.IsSpellInRange
+local function SpellResourceTest(state, expected)
+  if not state or issecretvalue(state.show) or not state.show then return end
+  local spell = state.effectiveSpellId or state.spellname or ""
+  local usable, low = Private.ExecEnv.IsUsableSpell(spell)
+  if issecretvalue(low) then return end
+  if Private.ExecEnv.IsUsableSpell == defaultUsable and WeakAuras.IsSpellInRange == defaultRange
+      and defaultNativeRange and C_Spell.IsSpellInRange == defaultNativeRange
+      and not issecretvalue(spell) and type(spell) == "number"
+      and not issecretvalue(usable) and type(usable) == "boolean" and type(low) == "boolean" then
+    return low == expected, usable, low, spell
+  end
+  return low == expected
+end
+
+function Private.ExecEnv.ReadSpellResources(uid, state, expected)
+  local ok, active, usable, low, spell = xpcall(SpellResourceTest,
+    Private.GetErrorHandlerUid(uid, L["Condition Custom Test"]), state, expected)
+  if ok then return active, usable, low, spell end
+end
+
+function Private.ExecEnv.CheckSpellResource(uid, test, state, needle, op, spell, answer)
+  if spell and state and not hasanysecretvalues(state.show, state.effectiveSpellId, state.spellname)
+      and state.show and (state.effectiveSpellId or state.spellname) == spell then
+    return answer == (needle == 1)
+  end
+  return Private.ExecEnv.CallCustomConditionTest(uid, test, state, needle, op, nil)
+end
+
 -- Generated built-in code only receives Private.ExecEnv, not the addon namespace.
 function Private.ExecEnv.SetSecretAuraConditionProperty(region, property, ...)
   Private.BlizzardAuraDisplay.SetConditionProperty(region, property, ...)
@@ -714,6 +748,11 @@ local function CreateTestForCondition(data, input, allConditionsTemplate, usedSt
         check = string.format("state and Private.ExecEnv.CallCustomConditionTest(%q, %s, state[%s], %s, %s, %s)",
                               uid, testFunctionNumber, trigger, valueString, (opString or "nil"),
                               preambleString or "nil")
+        if usedStates.resources == trigger and (variable == "insufficientResources" or variable == "spellUsable") then
+          local answer = variable == "spellUsable" and "usable" or "low"
+          check = ("state and Private.ExecEnv.CheckSpellResource(%q, %s, state[%s], %s, %s, resourceSpell, %s)")
+            :format(uid, testFunctionNumber, trigger, valueString, opString or "nil", answer)
+        end
       end
     elseif (cType == "customcheck") then
       if value then
@@ -917,7 +956,17 @@ local function CreateCheckCondition(data, ret, condition, conditionNumber, allCo
     table.insert(ret.secretGates, "  Private.ExecEnv.SetSecretAuraConditionGate(region, " .. conditionNumber .. ", not (not hideRegion and (" .. gateTest .. ")))\n")
     return gateRecheck
   end
-  local check, recheckCode = CreateTestForCondition(data, condition.check, allConditionsTemplate, usedStates);
+  local check, recheckCode
+  if ret.resourceIndex == conditionNumber then
+    local trigger = condition.check.trigger
+    table.insert(ret, ("      local resourceActive, usable, low, resourceSpell = Private.ExecEnv.ReadSpellResources(uid, state and state[%d], %s)\n")
+      :format(trigger, tostring(condition.check.value == 1)))
+    ret.resources = trigger
+    check = "resourceActive"
+  else
+    usedStates.resources = ret.resources
+    check, recheckCode = CreateTestForCondition(data, condition.check, allConditionsTemplate, usedStates)
+  end
   if not check then
     check = "false"
   end
@@ -1807,7 +1856,8 @@ end
 -- Pure spell-icon rules may use a condition's result for its visible color while
 -- the cooldown appearance agrees with the public test. Custom checks/actions,
 -- other effects and cooldowns with different public and visual states keep their evaluation order.
-local function PublicSpellDesaturationGuard(data, templates)
+local function PublicSpellDesaturationGuard(data, templates, resourceIndex)
+  local resourceTrigger, reused
   local guards, seen = {}, {}
   local function Supported(check)
     if not check then return false end
@@ -1824,6 +1874,10 @@ local function PublicSpellDesaturationGuard(data, templates)
         or (check.value ~= 1 and check.value ~= 0) then return false end
     local field = templates[check.trigger] and templates[check.trigger][check.variable]
     if not field or field.type ~= "bool" then return false end
+    if resourceIndex and (field.preamble or field.recheckTime) then return false end
+    if resourceTrigger == check.trigger and (check.variable == "insufficientResources" or check.variable == "spellUsable") then
+      reused = true
+    end
     if trigger.type == "custom" and trigger.custom_type == "stateupdate" then
       -- A declared Boolean state field is read directly. User-supplied predicates keep their normal evaluation.
       return check.variable ~= "onCooldown" and not field.test and not field.preamble and not field.recheckTime
@@ -1839,12 +1893,14 @@ local function PublicSpellDesaturationGuard(data, templates)
     end
     return check.variable == "insufficientResources" or check.variable == "spellUsable" or check.variable == "spellInRange"
   end
-  for _, condition in ipairs(data.conditions) do
+  for index, condition in ipairs(data.conditions) do
     if not Supported(condition.check) then return end
+    if index == resourceIndex then resourceTrigger = condition.check.trigger end
     for _, change in ipairs(condition.changes or {}) do
       if change.property ~= "color" and change.property ~= "desaturate" then return end
     end
   end
+  if resourceIndex then return reused and #guards > 0 end
   if #guards > 0 then return table.concat(guards, " and ") end
 end
 
@@ -1953,6 +2009,23 @@ local function SpellCooldownDesaturationExpression(data, templates)
   return table.concat(steps, "\n    ")
 end
 
+-- Never move an API call ahead of a short circuit or an earlier rule.
+-- Restrict the reuse to the existing colour/desaturation whitelist and
+-- ordinary spell triggers. Custom predicates and state updaters stay as-is.
+local function ResourceCheckIndex(data, templates)
+  if data.regionType ~= "icon" or Private.BlizzardAuraDisplay.Enabled(data) then return end
+  for index, condition in ipairs(data.conditions) do
+    local check = condition.check
+    if index < #data.conditions and not condition.linked and check and check.variable == "insufficientResources" then
+      for _, entry in ipairs(data.triggers) do
+        if not entry.trigger or entry.trigger.type ~= "spell" then return end
+      end
+      if PublicSpellDesaturationGuard(data, templates, index) then return index end
+      return
+    end
+  end
+end
+
 local function ConstructConditionFunction(data)
   local debug = false
   if (not data.conditions or #data.conditions == 0) then
@@ -1967,6 +2040,7 @@ local function ConstructConditionFunction(data)
   allConditionsTemplate[-1] = Private.GetGlobalConditions(data)
 
   local ret = {""}
+  ret.resourceIndex = ResourceCheckIndex(data, allConditionsTemplate)
   table.insert(ret, "local newActiveConditions = {};\n")
   table.insert(ret, "local propertyChanges = {};\n")
   table.insert(ret, "local nextTime;\n")

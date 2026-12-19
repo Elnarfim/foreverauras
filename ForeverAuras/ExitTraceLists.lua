@@ -56,6 +56,26 @@ local function ownedHostInfo(host)
   return "enabled", owner, role
 end
 
+-- Once at capture stop, outside all recorded intervals. Only inspect the
+-- same owned fields as /fa exittrace hosts. Count enabled lists across
+-- all clone rows, including those using the ordinary fallback.
+function Private.PrintHitchCloneCounts()
+  local hosts = Private.BlizzardAuraDisplay and Private.BlizzardAuraDisplay.trackedContainers
+  if not hosts then return end
+  local shared, separate, pending, unknown = 0, 0, 0, 0
+  for host in pairs(hosts) do
+    local ok, state, _, role = pcall(ownedHostInfo, host)
+    if not ok or state == "unknown" then unknown = unknown + 1
+    elseif state == "pending" then pending = pending + 1
+    elseif state == "enabled" then
+      if role == "shared group clones" then shared = shared + 1
+      elseif role == "group clones" then separate = separate + 1 end
+    end
+  end
+  WeakAuras.prettyPrint(("At capture stop | enabled group clone readers %d shared, %d separate | all tracked lists %d pending, %d unknown")
+    :format(shared, separate, pending, unknown))
+end
+
 function Private.ExitTraceHostReport()
   local display = Private.BlizzardAuraDisplay
   local hosts = display and display.trackedContainers

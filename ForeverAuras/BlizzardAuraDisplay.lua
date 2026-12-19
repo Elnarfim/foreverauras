@@ -538,6 +538,29 @@ do
   end
 end
 
+-- Only capture commands call this, at the first player flag of an interval.
+-- All tokens include friendlies. Count FA's intended bindings separately.
+-- Neither count inspects a native button or claims a refresh ran.
+function Private.TracePlateCounts()
+  local accessor = Private.memoryRootAccessors and Private.memoryRootAccessors["GenericTrigger: nameplateExists"]
+  if not accessor then return end
+  local units, bound = 0, 0
+  for _, exists in pairs(accessor()) do if exists == true then units = units + 1 end end
+  for region in pairs(plateObservers or activeRegions) do
+    local native = region.blizzardAuraDisplay
+    if native and native.active and native.appliedTrigger and native.appliedTrigger.unit == "nameplate"
+        and native.instances then
+      for i = 1, #native.instances do
+        local instance = native.instances[i]
+        if instance.visible == true and not instance.previewMuted and not instance.retainedMuted then
+          bound = bound + 1
+        end
+      end
+    end
+  end
+  return units, bound
+end
+
 local function InitPlateObservers()
   if not plateObservers then
     local weakKeys = {__mode = "k"}
@@ -1703,6 +1726,7 @@ local function QuietRetained(instance)
   end
   instance.visible = false
   instance.retainedMuted = nil
+  if type(region) == "table" and region.faLateFlowReady then region.faLateFlowReady() end
   retainedInstances[instance] = nil
   return true
 end
@@ -1953,7 +1977,7 @@ end
 -- a frame still locked is noted again.
 local function DrainHidden(region)
   local native = region.blizzardAuraDisplay
-  if native and not (native.active and region:IsShown()) then
+  if native and not (native.active and (region:IsShown() or region.faFrameBinding)) then
     Private.HitchOp("owed hide attempted", native.data and native.data.id)   -- (1.4.6-dev.9, capture only)
     for _, instance in ipairs(native.instances) do QuietHidden(region, instance) end
   end
@@ -1980,6 +2004,7 @@ function Display.HideUnitGlows(region)
 end
 
 function Display.Release(region)
+  if region.faFrameReader and Display.KeepFrameBinding(region) then return end
   local failedLists = Display.failedPermanentLists
   if failedLists and type(failedLists) == "table" then failedLists[region] = nil end
   if Display.recipientNameDisplays then Display.StopDebuffRecipientNames(region) end
@@ -2063,6 +2088,7 @@ function Display.Release(region)
         instance.recipientRetry, instance.recipientUnit, instance.recipientFormatFields = nil, nil, nil
       end
     end
+    if native.flow and native.flow.centerMember then Display.ReleaseCenterMember(native.flow, true) end
     -- A released display draws nothing, so no Missing or Remaining Time part can be failing.
     Private.AuraWarnings.UpdateWarning(native.data.uid, "blizzard_aura_single", nil)
     -- ForeverAuras (cell chain): nor a row cell (PublishChainWarnings keys).
@@ -2672,6 +2698,102 @@ function Display.MuteMemberBar(region, instance)
   instance.visible = false
 end
 
+-- A leading list can centre itself on the point after the other members'
+-- measurements. With a step S and a backward half H, reserve S - 2H
+-- before each match as one prefix on the same reader. At even pixel
+-- steps no prefix is needed. No aura count or native size is read.
+function Display.LeadingInset(instance, region, data)
+  if not data or data.regionType ~= "icon" or instance.slotMain or instance.independent or instance.chained then return end
+  local group = Display.FlowGroup(data)
+  if not group or group.blizzardFlowGrowth ~= "CENTER_HORIZONTAL" or group.blizzardFlowUseLimit
+    or group.blizzardFlowFrames or not group.controlledChildren or group.controlledChildren[1] ~= data.id
+    or Display.FlowGroupOwned(group) or Display.FlowGrid(group) then return end
+  local trigger = Display.GetTrigger(data)
+  if not trigger or trigger.unit ~= "player" or trigger.debuffType ~= "HELPFUL"
+    or Display.ShowOn(trigger) ~= "showOnActive" or Display.UsesGate(data) or Display.RemainingRange(trigger)
+    or Display.IsSingle(trigger, data) or Display.IconsPerRow(data) or Display.FlowSortMode(group) ~= "none"
+    or not (Display.UsesRankSpellIDs(trigger) or Display.UsesSpellIDs(trigger)) then return end
+  if Display.FlowIndependent(data) or not Display.CarrierPixelScale(region) then return end
+  local width = Display.Dimensions(data)
+  local step = width + Display.FlowSpacing(group, region, width)
+  local half = Display.FlowHalf(region, step)
+  if half <= 0 then return end
+  local inset = step - 2 * half
+  return inset > 0.0001 and inset or 0
+end
+
+function Display.SetLeadingPrefix(instance, data, inset)
+  local container = instance.container
+  local layout = {layoutIndex = -1, elementWidth = 1 + inset, elementHeight = 1, elementSpacing = -1}
+  if not instance.hasPrefix then
+    container:AddAuraGroup("FACenterPrefix", FilterString(Display.GetTrigger(data)), {
+      layout = layout, candidateFilters = CandidateFilters(data), maxFrameCount = Display.MaxAuras(data),
+      initializeFrame = function(button)
+        button:SetSize(1, 1)
+        button:SetAlpha(0)
+        button:EnableMouse(false)
+      end,
+    })
+    instance.hasPrefix = true
+  else
+    if not instance.keptConfig or not instance.prefixActive then
+      container:SetAuraGroupFilterString("FACenterPrefix", FilterString(Display.GetTrigger(data)))
+      container:SetAuraGroupCandidateFilters("FACenterPrefix", CandidateFilters(data))
+      container:SetAuraGroupMaxFrameCount("FACenterPrefix", Display.MaxAuras(data))
+    end
+    if instance.centerLead ~= inset then container:SetAuraGroupLayout("FACenterPrefix", layout) end
+    if not instance.prefixActive then container:SetAuraGroupEnabled("FACenterPrefix", true) end
+  end
+  instance.prefixActive = true
+end
+
+-- AddAuraGroup may fail before or after registration. Only a confirmed
+-- absence or a successful disable makes this container safe to reuse.
+function Display.ClearLeadingPrefix(instance)
+  local container = instance.container
+  if instance.hasPrefix or container:HasAuraGroup("FACenterPrefix") ~= false then
+    container:SetAuraGroupEnabled("FACenterPrefix", false)
+    instance.hasPrefix = true
+  end
+  instance.prefixActive = nil
+end
+
+function Display.PrepareLeadingList(instance, region, data)
+  local inset = Display.LeadingInset(instance, region, data)
+  local failed
+  if inset and (instance.prefixFailed or region.blizzardAuraDisplay.noLeadingPrefix or Restricted()) then inset = nil end
+  if inset and inset > 0 and not (instance.keptConfig and instance.prefixActive and instance.centerLead == inset) then
+    if not pcall(Display.SetLeadingPrefix, instance, data, inset) then
+      -- Client setup can refuse the initial frame batch. Never stack another
+      -- request on a partially registered group or reuse its old filter.
+      instance.prefixFailed, inset, failed = true, nil, true
+    end
+  end
+  if (failed or instance.prefixActive and (not inset or inset == 0))
+      and not pcall(Display.ClearLeadingPrefix, instance) then
+    instance.prefixUnsafe = true
+    return
+  end
+  instance.centerLead = inset
+  region.blizzardAuraDisplay.leadingStale = nil
+end
+
+function Display.PlaceLeadingList(instance, region)
+  local c = instance.container
+  c.faPlace = nil -- Layout has just cleared the points.
+  if Display.PlaceLeadingPoint(c, region) then return true end
+  -- Only negotiated from Layout before playback. Use the original anchor
+  -- and backwards measure together if this frame won't accept a centre.
+  if instance.prefixActive and not pcall(Display.ClearLeadingPrefix, instance) then
+    instance.prefixUnsafe = true
+    return
+  end
+  instance.centerLead, instance.prefixFailed = nil, true
+  c:ClearAllPoints()
+  c.faPlace = nil
+  return Display.AnchorToContent(c, "TOPLEFT", region, "TOPLEFT")
+end
+
 local function Layout(native, region, data)
   native.fallbackClipMargin = nil
   local width, height = Display.Dimensions(data)
@@ -2682,6 +2804,10 @@ local function Layout(native, region, data)
   local anchor = direction == "LEFT" and "TOPRIGHT" or direction == "UP" and "BOTTOMLEFT" or "TOPLEFT"
   local container = native.container
   local trigger = Display.GetTrigger(data)
+  if native.centerLead or data.regionType == "icon" and not native.slotMain and trigger and trigger.unit == "player" then
+    Display.PrepareLeadingList(native, region, data)
+    if native.prefixUnsafe then return end
+  end
   local flowAlways = trigger and Display.ShowOn(trigger) == "showAlways" and Display.ClonesFlowAlways(data)
   if not flowAlways and container.faAlwaysFlowPadding then Display.SetAlwaysFlowPadding(container) end
   local perRow = Display.IconsPerRow(data)
@@ -2699,6 +2825,9 @@ local function Layout(native, region, data)
   -- In a Modern Aura Group the content starts where the previous display ends.
   local anchored
   if centered then container:SetPoint("CENTER", region, "CENTER")
+  elseif native.centerLead then
+    anchored = Display.PlaceLeadingList(native, region)
+    if native.prefixUnsafe then return end
   else anchored = Display.AnchorToContent(container, anchor, region, anchor) end
   if region.blizzardAuraDisplay.screenMemberMode then
     container.faPoint, container.faPlace, container.faStalePoints = anchor, nil, nil
@@ -3579,7 +3708,7 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       if anchorFrame and anchorFrame:IsForbidden() then anchorFrame = nil end
       -- Live aura visibility must not affect the editor samples.
       Private.StartProfileSystem("aura (modern) - units: bind")
-      local wouldShow = unit ~= nil and region:IsShown() and (not (unitFrames or nameplates) or anchorFrame ~= nil)
+      local wouldShow = unit ~= nil and (region:IsShown() or region.faFrameBinding) and (not (unitFrames or nameplates) or anchorFrame ~= nil)
         and not native.gridMember and Display.UnitEligible(trigger, unit)
       local shown = not IsPreview() and wouldShow
       if shown and native.screenMemberMode and not Display.EnsureMemberMissing(region, data, trigger, instance) then
@@ -3750,6 +3879,8 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
         -- Placed by RelinkFlowUnits.
       elseif not reanchor then
         -- Same anchor frame as before: the points stand.
+      elseif instance.centerLead then
+        placedOK = Display.PlaceLeadingPoint(container, region)
       elseif instance.fallbackClipMargin and native.flow and growth == "RIGHT"
         and instance.single and instance.single.missing and instance.single.missing.mainClip == container
         and native.flow.start and Display.ContentAnchor(region) == native.flow.start
@@ -4209,7 +4340,7 @@ function Display.UnitFramesChanged()
     local unitFramesByToken = {}
     for region in pairs(activeRegions) do
       local data = region.blizzardAuraDisplay.data
-      if region:IsShown() and (data.anchorFrameType == "UNITFRAME" or Display.FlowFrameMode(data) == "UNITFRAME") then
+      if (region:IsShown() or region.faFrameBinding) and (data.anchorFrameType == "UNITFRAME" or Display.FlowFrameMode(data) == "UNITFRAME") then
         Display.RefreshFramePlacement(region, nil, unitFramesByToken)
       end
     end
@@ -4314,6 +4445,7 @@ local function ApplyInstance(region, data, index, instance)
   Private.StartProfileSystem("aura (modern) - build: layout")
   Layout(instance, region, data)
   Private.StopProfileSystem("aura (modern) - build: layout")
+  if instance.prefixUnsafe then return false end
   if not keep then
     instance.appliedConfig = nil
     ConfigureProcessing(instance.container, trigger)
@@ -5186,6 +5318,41 @@ function Display.TakeTargetOrdinary(region, data)
   return true
 end
 
+-- A player row can be prepared while its individual lists still draw.
+-- Reuse the same standby storage and rollback as the grid handover.
+function Display.CanTakeFlowOrdinary(region, data, live)
+  local native = region.blizzardAuraDisplay
+  if not native or native.data ~= data or native.parkedTargetInstances or native.applying
+    or native.instanceQueue or native.rebuildFresh or native.probeBuild or native.probeHeld
+    or native.editorApplyOwed or editorRetaining or pending[region] or lockedHide[region]
+    or lockedUnits[region] or pendingTokens[region] or abandonedFrames[region] or Restricted() then return false end
+  local instance = native.instances and native.instances[1]
+  return instance and not native.instances[2] and instance.applied and not instance.retainedMuted
+    and not instance.previewMuted and (not live or native.active and activeRegions[region])
+end
+
+function Display.TakeFlowOrdinary(region, data, live)
+  if not Display.CanTakeFlowOrdinary(region, data, live) then return false end
+  local native = region.blizzardAuraDisplay
+  local original = native.instances
+  local instance = original[1]
+  native.parkedTargetInstances = original
+  QuietHidden(region, instance)
+  if native.parkedTargetInstances ~= original or native.instances ~= original
+      or region.blizzardAuraDisplay ~= native then return false end
+  local main, shadow, measure = instance.container, instance.flowShadow, instance.flowMeasure
+  if lockedHide[region] or main.faEnabled ~= false or main.faPending ~= nil
+      or shadow and (shadow.faEnabled ~= false or shadow.faPending ~= nil)
+      or measure and (measure.faEnabled ~= false or measure.faPending ~= nil) then return false end
+  native.instances = {}
+  native.active = false
+  activeRegions[region] = nil
+  if plateObservers then Display.RemoveUnitObservers(region) end
+  if statusObservers then statusObservers[region] = nil end
+  Display.ReleaseAuraLearning(region)
+  return true
+end
+
 -- Called after the staged/shared viewport is muted and its owner removed.
 -- Reattach even on unload. The next normal activation can reuse the pool.
 function Display.RestoreTargetOrdinary(region, data, restoreLive)
@@ -5348,7 +5515,7 @@ function ApplyDisplay(region, data)
     local ordinary = existing and #existing.instances > 0
     if editing or ordinary or Restricted() then
       handled = Display.SharedRowFallback(region, data, not editing and not ordinary,
-        editing and "options preview" or ordinary and "ordinary reader already present" or "restricted build")
+        editing and "options preview" or ordinary and "ordinary reader already present" or "restricted build", Style)
     else
       handled = Display.SharedRowTry(region, data, Style)
     end
@@ -5380,7 +5547,7 @@ function ApplyDisplay(region, data)
   if not native.hooksInstalled then
     native.hooksInstalled = true
     TimedHookScript(region, "OnHide", function()
-      if native.groupResultOwned then return end
+      if native.groupResultOwned or region.faFrameReader and Display.KeepFrameBinding(region,true) then return end
       if Display.recipientNameDisplays then Display.StopDebuffRecipientNames(region) end
       Private.HitchOp("display hidden", native.data and native.data.id)   -- (1.4.6-dev.9, capture only)
       Display.HideUnitGlows(region)
@@ -5635,8 +5802,26 @@ function ApplyDisplay(region, data)
         AbandonProbeBuild(region, data, ok and "a button could not be made or styled" or ("setup failed: " .. tostring(complete)))
         return
       end
-    else
-      ApplyInstance(region, data, index, instance)
+    elseif ApplyInstance(region, data, index, instance) == false then
+      -- Only an unrestricted leading player list can reach this branch.
+      -- Never publish a half-built spacer. Use the normal cleanup ledger
+      -- and replace this one instance once with the old two-list layout.
+      native.noLeadingPrefix = true
+      local retired = pcall(RetireReserveInstance, region, instance)
+      if not retired then native.instances[index] = instance end
+      if not retired or Restricted() or not CleanAbandoned(region) then
+        AbandonProbeBuild(region, data, "centred list cleanup pending")
+        return
+      end
+      local ok, replacement = pcall(Create, region, data, index)
+      if ok then
+        native.instances[index] = replacement
+        ok, replacement = pcall(ApplyInstance, region, data, index, replacement)
+      end
+      if not ok or replacement == false then
+        AbandonProbeBuild(region, data, "centred list fallback refused")
+        return
+      end
     end
   end
   native.active = true
@@ -5677,6 +5862,7 @@ function ApplyDisplay(region, data)
   -- earlier stopped build would have rebuilt it once more).
   retryAfterRestrictions[region] = nil
   Private.StopProfileSystem("aura (modern) - build: finish")
+  if region.faLateFlowReady then region.faLateFlowReady() end
   if region.faLateTargetReady then region.faLateTargetReady() end
   if native.instanceQueue and not instanceDraining then
     instanceDraining = true
@@ -5775,7 +5961,7 @@ function Display.Activate(region, data)
   -- Active displays receive both scale events. Unloaded permanent bars
   -- need to catch up once, keeping live instances until restrictions end.
   local staleScale = native and native.permanentBars and native.permanentBars.scaleEvent ~= Display.permanentScaleEvent
-  if native and native.data == data and not native.editorApplyOwed and (not pending[region] or ownRepair or repack) and not native.rebuildFresh and Display.Validate(data) == nil
+  if native and native.data == data and not native.leadingStale and not native.editorApplyOwed and (not pending[region] or ownRepair or repack) and not native.rebuildFresh and Display.Validate(data) == nil
     and (not staleScale or Restricted())
     and (Restricted() or not Display.ListSignature or native.listSignature == Display.ListSignature(data))
     and #native.instances >= Capacity(Display.GetTrigger(data), data)
@@ -5828,7 +6014,13 @@ function Display.Activate(region, data)
     Display.RechainFlow(Display.FlowGroup(data))
     RefreshUnits(region)
     SyncSounds(region)
-    if region.faLateTargetReady then region.faLateTargetReady() end
+    if region.faLateFlowReady then region.faLateFlowReady()
+    elseif region.faLateTargetReady then region.faLateTargetReady()
+    elseif data.parent and Display.SharedGridActivated then Display.SharedGridActivated(region, data) end
+  elseif region.faFrameBinding then
+    -- A borrowed reader must never start a new build for a sleeping member.
+    -- The owning row can restore its live members through the paced queue.
+    Display.FrameReaderEdit(data)
   else
     Display.Apply(region, data)
   end
@@ -5908,7 +6100,7 @@ function Display.BindingCheck()
     if data and data.id ~= region.id then
       note(("%s (clone %s): bound as %s"):format(tostring(region.id), tostring(region.cloneId), tostring(data.id)))
     end
-    if native and native.active and not region:IsShown() then
+    if native and native.active and not (region:IsShown() or region.faFrameBinding) then
       note(("%s (clone %s): active binding on a hidden frame"):format(tostring(region.id), tostring(region.cloneId)))
     end
     for index, instance in ipairs(native and native.instances or {}) do
@@ -5919,7 +6111,7 @@ function Display.BindingCheck()
           local name = parent.GetName and parent:GetName() or (parent.id and tostring(parent.id)) or "?"
           note(("%s (clone %s): container %d parented to %s"):format(tostring(region.id), tostring(region.cloneId), index, tostring(name)))
         end
-        if container.IsShown and container:IsShown() and not region:IsShown() then
+        if container.IsShown and container:IsShown() and not (region:IsShown() or region.faFrameBinding) then
           note(("%s (clone %s): container %d shown while its display is hidden"):format(tostring(region.id), tostring(region.cloneId), index))
         end
       end
@@ -6004,7 +6196,7 @@ function Display.RefreshMemberBarChild(parent, id)
 end
 
 function Display.Modify(region, data)
-  if Display.FrameReaderEdit then Display.FrameReaderEdit(data) end
+  if Display.FrameReaderEdit then Display.FrameReaderEdit(data, nil, region) end
   if Display.CheckMemberReaders then Display.CheckMemberReaders(data) end
   if Display.InvalidateGroupMatchOptions then Display.InvalidateGroupMatchOptions(data) end
   if data.regionType == "dynamicgroup" and WeakAuras.IsLoginFinished() then
@@ -6026,6 +6218,22 @@ function Display.Modify(region, data)
     for _, id in ipairs(data.controlledChildren or {}) do
       local entry = Private.regions[id]
       local member = entry and entry.region
+      -- Parent-only moves may leave the old first child pointing at the centre.
+      local owner = member and member.blizzardAuraDisplay
+      local first = owner and owner.instances and owner.instances[1]
+      if first and first.centerLead and first.centerLead ~= Display.LeadingInset(first, member, owner.data) then
+        owner.leadingStale = true
+        if not owner.applying and not Restricted() and not pending[member]
+          and owner.data and owner.data == WeakAuras.GetData(id) then
+          -- An unloaded combat-only child needs its ordinary position prepared
+          -- before the next pull. Leave it dormant, as in normal prewarming.
+          local wasActive = owner.active
+          Display.Apply(member, owner.data)
+          if not wasActive then Display.Release(member) end
+        else
+          Display.RequestReapply(member, "leading list order")
+        end
+      end
       if member and member.faScreenMemberLayout ~= nil and Private.loaded[id] then
         local child = WeakAuras.GetData(id)
         if child and member.faScreenMemberLayout ~= Display.ScreenMemberLayout(child, Display.GetSavedTrigger(child)) then
@@ -6875,7 +7083,7 @@ end)
 -- Native nameplate adds can arrive together. Keep removals synchronous and give
 -- direct plate displays bounded slices of the new bindings on subsequent frames.
 local plateAdds = {}
-local QueuePlateAdd
+local QueuePlateAdd, AwaitingPlateBind
 do
   local fullAdds, servingFull = {}, nil
   local head, tail
@@ -6956,6 +7164,26 @@ do
   local function Current(job)
     local region, native = job.region, job.native
     return activeRegions[region] and region.blizzardAuraDisplay == native and native.active and native.data == job.data
+  end
+
+  -- A faction event can overtake the paced ADD. Only an untouched, disabled
+  -- slot may wait for that same queued bind, which tests current hostility.
+  -- Live readers still change sides immediately. Keep pre-lockdown writes.
+  function AwaitingPlateBind(region, token)
+    local job = plateAdds[region]
+    if not job or not (job.arrivals[token] or (job.ready and job.ready[token]))
+      or not Current(job) or not InCombatLockdown() or editorRetaining or WeakAuras.IsOptionsOpen()
+      or pending[region] or pendingTokens[region] or lockedUnits[region] or lockedHide[region] then return false end
+    local native = job.native
+    if native.applying or native.instanceQueue or native.recipientTextFields then return false end
+    local index = tonumber(token:match("^nameplate([1-9]%d?)$"))
+    local slot = index and index <= UnitCount("nameplate") and native.instances and native.instances[index]
+    return slot and not issecretvalue(slot.boundUnit) and slot.boundUnit == token and slot.visible == false
+      and not slot.frameAbandoned and not slot.retainedMuted and not slot.previewMuted
+      and not slot.flowShadowActive and not slot.flowMeasureActive
+      and not slot.recipientRetry and not slot.unitGlow and not slot.single
+      and slot.container and not Locked(slot.container)
+      and slot.container.faEnabled == false and slot.container.faPending == nil
   end
 
   local function Serve(job, selection)
@@ -7171,7 +7399,7 @@ do
   local function RefreshMember(region, job, frames)
     local native = region.blizzardAuraDisplay
     if not activeRegions[region] or native ~= job.native or not native.active or native.data ~= job.data
-      or not region:IsShown() or IsPreview() or (pending[region] and not Restricted()) then return end
+      or not (region:IsShown() or region.faFrameBinding) or IsPreview() or (pending[region] and not Restricted()) then return end
     local trigger = Display.GetSavedTrigger(native.data)
     if trigger and groupModes[trigger.unit] and Display.FlowFrameMode(native.data) == "UNITFRAME" then
       RefreshUnits(region, nil, nil, true, nil, frames)
@@ -7333,7 +7561,7 @@ events:SetScript("OnEvent", function(_, event, unit)
       local mode = trigger and trigger.unit
       local classFrameName = event == "UNIT_NAME_UPDATE" and ClassFilteredGroupFrame(data, trigger)
       local skipUnrelatedPlate
-      if plateName and not classFrameName and groupModes[mode] and region:IsShown() then
+      if plateName and not classFrameName and groupModes[mode] and (region:IsShown() or region.faFrameBinding) then
         -- Both public membership answers must exclude this plate, or its
         -- public token must be gone. A member/pet alias or unreadable result
         -- retains the ordinary rebind. This decision lives for one dispatch.
@@ -7347,14 +7575,18 @@ events:SetScript("OnEvent", function(_, event, unit)
       -- first load, PrewarmRegions) does no unit work on events; its OnShow
       -- refreshes its units and sounds when it is shown again (rc.50 review:
       -- hidden target displays rebound on every target change).
-      if skipUnrelatedPlate or not region:IsShown() then
+      if skipUnrelatedPlate or not (region:IsShown() or region.faFrameBinding) then
         -- nothing
         if event == "PLAYER_TARGET_CHANGED" and mode == "target" and Display.BuildReporting and Display.BuildReporting() then CombatBuildReport(("%s: target changed, display hidden (no unit work)"):format(tostring(region.id))) end
       elseif event == "UNIT_FACTION" then
         -- A plate's side changed (PvP flag, mind control): re-check its hostility.
         if mode == "nameplate" then
           if type(unit) == "string" and not issecretvalue(unit) and unit:match("^nameplate%d+$") and Display.UsesHostility(trigger) then
-            RefreshUnits(region, nil, unit, true)
+            if AwaitingPlateBind(region, unit) then
+              Private.HitchCount("nameplate faction: already queued")
+            else
+              RefreshUnits(region, nil, unit, true)
+            end
           end
         elseif Display.UsesHostility(trigger) then
           -- A target, focus or specific unit changed side: its display re-checks the filter.
@@ -7377,7 +7609,7 @@ events:SetScript("OnEvent", function(_, event, unit)
           RefreshUnits(region, nil, nil, true, nil, unitFramesByToken, rosterRead)
         end
       end
-      if skipUnrelatedPlate or (classFrameName and plateName) or not region:IsShown() then
+      if skipUnrelatedPlate or (classFrameName and plateName) or not (region:IsShown() or region.faFrameBinding) then
         -- As above.
       elseif trigger and (event == "GROUP_ROSTER_UPDATE" or event == "PLAYER_ROLES_ASSIGNED"
         or (event == "UNIT_NAME_UPDATE" and (trigger.useUnitNames or trigger.useUnitClass))) and unitEvents.GROUP_ROSTER_UPDATE[mode] then

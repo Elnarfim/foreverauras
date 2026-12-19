@@ -141,7 +141,7 @@ local cooldownCacheFields = {"cooldown", "wandLockout", "lockoutGate", "conditio
 local ReadSpellBase, FillSpellCooldownData
 
 -- A test override or the current variant. The next cache refresh may refill either table.
-local function ReadSpellCooldownVariant(spellID, track, showGCD, showLossOfControl, realOnly, wantFreshGCD)
+local function ReadSpellCooldownVariant(spellID, track, showGCD, showLossOfControl, realOnly, wantFreshGCD, readinessOnly)
   local test = Private.testSpellCooldown
   if test and test.id == spellID and track ~= "charges" and not realOnly then
     return test.data, nil, true
@@ -152,22 +152,24 @@ local function ReadSpellCooldownVariant(spellID, track, showGCD, showLossOfContr
   if not bySpell then bySpell = {}; cooldownCache[spellID] = bySpell end
   local entry = bySpell[variant]
   if not entry then entry = {generation = 0, data = {}, present = false}; bySpell[variant] = entry end
-  local freshGeneration
+  local freshGeneration, readyGeneration
   if entry.generation ~= cacheGeneration then
     entry.generation = cacheGeneration
     local base
-    base, freshGeneration = ReadSpellBase(spellID, wantFreshGCD)
+    base, freshGeneration, readyGeneration = ReadSpellBase(spellID, wantFreshGCD, readinessOnly)
+    -- Never publish a timerless readiness result as a display variant.
+    if base and base.timerOwed then entry.generation = 0 end
     entry.present = base ~= nil and FillSpellCooldownData(entry.data, base, spellID, track, showGCD, showLossOfControl)
   else
     Private.HitchCount("cooldown data reused")   -- (dev.104) a second request this frame, no client query
   end
   if not entry.present then return end
-  return entry.data, freshGeneration
+  return entry.data, freshGeneration, nil, readyGeneration
 end
 
 -- Pass an output table to retain a copy across later cache refreshes.
-function Private.GetSpellCooldownData(spellID, track, showGCD, showLossOfControl, into, realOnly, wantFreshGCD)
-  local data, generation, isTest = ReadSpellCooldownVariant(spellID, track, showGCD, showLossOfControl, realOnly, wantFreshGCD)
+function Private.GetSpellCooldownData(spellID, track, showGCD, showLossOfControl, into, realOnly, wantFreshGCD, readinessOnly)
+  local data, generation, isTest = ReadSpellCooldownVariant(spellID, track, showGCD, showLossOfControl, realOnly, wantFreshGCD, readinessOnly)
   if not data then return end
   if not into then return data end
   wipe(into)
@@ -195,11 +197,19 @@ end
 -- The client's answers for a spell, read once per frame and shared by every
 -- variant: the cooldown info and charges tables, the filtered (GCD-free) and
 -- unfiltered duration objects, the charge duration and the cast count.
-function ReadSpellBase(spellID, wantFreshGCD)
+function ReadSpellBase(spellID, wantFreshGCD, readinessOnly)
   local base = baseCache[spellID]
-  if base and base.generation == cacheGeneration then return base.valid and base or nil end
+  if base and base.generation == cacheGeneration then
+    if base.timerOwed and not readinessOnly then
+      base.cooldown = C_Spell.GetSpellCooldownDuration(spellID, true)
+      base.timerOwed = nil
+      Private.HitchCount("cooldown base query", 1)
+      return base, nil, base.cooldown and cacheGeneration
+    end
+    return base.valid and base or nil
+  end
   if not base then base = {}; baseCache[spellID] = base end
-  base.generation = cacheGeneration
+  base.generation, base.timerOwed = cacheGeneration, nil
   local info
   local rawAvailable = base.rawGeneration == cacheGeneration
   if rawAvailable then
@@ -219,8 +229,16 @@ function ReadSpellBase(spellID, wantFreshGCD)
   base.valid = (info or charges) ~= nil
   if not base.valid then return end
   base.info, base.charges = info, charges
-  -- Keep the fresh filtered timer even if a cached GCD flag disagrees.
-  base.cooldown = C_Spell.GetSpellCooldownDuration(spellID, true)
+  -- Only the readiness sweep may defer creating a duration object.
+  -- A public, enabled but inactive spell with no charges needs no timer
+  -- to classify it. Keep every active, paused, unknown and wand read intact.
+  if readinessOnly and info and not charges and not hasanysecretvalues(info.isEnabled, info.isActive)
+      and info.isEnabled == true and info.isActive == false
+      and Private.WandSnapshotsIdle and Private.WandSnapshotsIdle() then
+    base.cooldown, base.timerOwed = nil, true
+  else
+    base.cooldown = C_Spell.GetSpellCooldownDuration(spellID, true)
+  end
   base.unfiltered = nil
   base.chargeDuration = charges and C_Spell.GetSpellChargeDuration(spellID) or nil
   base.count = C_Spell.GetSpellCastCount(spellID)
@@ -233,15 +251,25 @@ function ReadSpellBase(spellID, wantFreshGCD)
   end
   base.zero = zero
   Private.HitchCount("cooldown spell read")
-  Private.HitchCount("cooldown base query", charges and 3 or 2)
+  Private.HitchCount("cooldown base query", charges and 3 or base.timerOwed and 1 or 2)
   -- The filtered timer is always fresh here. Record where the raw answer
   -- came from before returning its generation. Shoot (5019) also stamps
   -- rawGeneration on a direct read, so that stamp cannot tell us later.
   if wantFreshGCD and info and base.cooldown then
     base.infoFromSweep = rawAvailable
-    return base, cacheGeneration
+    return base, cacheGeneration, cacheGeneration
   end
-  return base
+  return base, nil, base.cooldown and cacheGeneration
+end
+
+-- Reuse only the filtered clock acquired inside this very invocation.
+-- Earlier sweeps, another event, a new frame and simulated spells do
+-- not qualify. Never substitute the charge clock or an unfiltered GCD.
+function Private.FreshReadyTimer(id, generation)
+  if cacheGeneration == generation and cooldownCacheFrame == GetTime() then
+    local base = baseCache[id]
+    if base and base.generation == generation and base.valid then return base.cooldown end
+  end
 end
 
 -- The wand comparison only uses Shoot's start and duration. Keep the same
@@ -391,11 +419,11 @@ Private.ExecEnv.GetSpellCooldownData = Private.GetSpellCooldownData
 -- Copy values onto the evaluating trigger's Lua stack. A nested trigger or an
 -- invalidation may refill the cached table before the outer trigger finishes.
 function Private.ExecEnv.GetSpellCooldownTriggerValues(spellID, track, showGCD, showLossOfControl)
-  local data, generation, isTest = ReadSpellCooldownVariant(spellID, track, showGCD, showLossOfControl, nil, showGCD)
+  local data, generation, isTest, readyGeneration = ReadSpellCooldownVariant(spellID, track, showGCD, showLossOfControl, nil, showGCD)
   if not data then return end
   return true, generation, isTest and data.testCooldown, data.duration, data.ready, data.onCooldown,
     data.charges, data.maxCharges, data.count, data.paused, data.gcdOnly, data.conditionDuration,
-    data.conditionOnCooldown, data.wandAppearanceDuration, data.lockoutGate, data.textDuration
+    data.conditionOnCooldown, data.wandAppearanceDuration, data.lockoutGate, data.textDuration, readyGeneration
 end
 -- Identify the built-in caller without passing its mutable state to public hooks.
 Private.ExecEnv.spellCooldownReadMarker = function() end
