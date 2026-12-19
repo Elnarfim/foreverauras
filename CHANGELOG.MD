@@ -1,5 +1,10 @@
 # Changelog
 ## VERSIONS
+## 1.4.73
+- Share buff scans across more Smart Group trackers, including rows with rectangular icons
+- Keep sharing when compatible icons use different text sizes or omit the caster name
+- Fix shared tracking falling back to separate scans when icon size or UI scale changes during setup
+
 ## 1.4.71
 Aura (Modern) (3):
 - Improve shared buff tracking after reloading inside an instance

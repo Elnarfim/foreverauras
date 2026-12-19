@@ -191,6 +191,7 @@ function OptionsPrivate.CreateFrame()
   frame:Hide()
 
   frame:SetScript("OnHide", function()
+    OptionsPrivate.CancelVisibilitySync()
     -- Tell auras that drive load flags the editor has closed before their
     -- displays are reloaded, so a preview can be withdrawn without first
     -- flashing its content on screen. The frame is already hidden here, so
@@ -1865,16 +1866,17 @@ function OptionsPrivate.CreateFrame()
   local left, right, top, bottom = w/2,-w/2, 0, h-25
   frame:SetClampRectInsets(left, right, top, bottom)
 
-  frame:HookScript("OnShow", function() Theme.ApplyFont(frame) end)
+  frame:HookScript("OnShow", function()
+    -- The scroll content owns every display button, including every closed
+    -- pack. Walk the rest of the window and just the rows already in view.
+    -- ButtonsScrollLayout handles rows scrolled or expanded into view later.
+    Theme.ApplyFont(frame, frame.buttonsScroll.content)
+    for _, child in ipairs(frame.buttonsScroll.children) do
+      if child.frame:IsVisible() then Theme.ApplyFontOnce(child.frame) end
+    end
+  end)
   frame:HookScript("OnHide", function()
     if _G.L_UIDROPDOWNMENU_OPEN_MENU == WeakAuras_DropDownMenu then LibDD:CloseDropDownMenus() end
   end)
-  hooksecurefunc(OptionsPrivate, "SortDisplayButtons", function()
-    if not frame:IsShown() then return end
-    for _, child in ipairs(frame.buttonsScroll.children or {}) do
-      Theme.ApplyFontOnce(child.frame)
-    end
-  end)
-
   return frame
 end

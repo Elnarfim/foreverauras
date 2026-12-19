@@ -300,6 +300,10 @@ end
 -- batch per spell. A roster that fills in after login must use the same
 -- frame budget as the display loader, not do it all in a roster event.
 local warming, posted, DrainMembers = {}
+
+function Display.MemberReadersLeaving()
+  return leaving
+end
 local function ScheduleMembers()
   if not posted then
     posted = true
@@ -316,7 +320,7 @@ local function StageMembers(region, state, clones, units, publishing)
   if not clones or not clones.memberCandidate or clones.waitingOn or not units[1]
     or clones.centered or state.hasFilters or state.pets then return end
   local shared = clones.shared
-  if not shared and not prior and #units > 8 and not next(clones.entries) and Display.BeginCloneBatch then
+  if not shared and not prior and #units > 8 and (clones.converted or not next(clones.entries)) and Display.BeginCloneBatch then
     shared = Display.BeginCloneBatch(clones,units)
   end
   local suspended
@@ -568,24 +572,40 @@ end
 -- A single refused registration can retire the shared host even when
 -- no further restriction event is due. Re-enter the paced fallback once,
 -- only for the exact displays still waiting for that failed handover.
-function Display.RetrySeparateRoster(rows)
+function Display.RetrySeparateRoster(rows, paced)
   local retry = {}
-  for _, row in pairs(rows) do
+  for index, row in pairs(rows) do
     local state = live[row.region]
     if state and state.data == row.data then
-      retry[row.region] = {state=state, epoch=state.epoch, row=row}
+      retry[index] = {state=state, epoch=state.epoch, row=row}
     end
   end
-  C_Timer.After(0,function()
+  -- Preallocated ordinary hosts need no preparation, so StageMembers
+  -- cannot limit the enable pass. Restore one selector per available
+  -- frame after a failed live handover, retaining epoch checks throughout.
+  local function restore()
     if leaving then return end
-    for region, item in pairs(retry) do
-      local state = live[region]
-      if state == item.state and state.epoch == item.epoch and not state.info and not state.ready
-        and region.faGroupClones == item.row and not item.row.shared and region:IsShown() then
-        Rebind(region,state,"retry")
+    if paced and Display.FrameBudgetLeft()<=0 then C_Timer.After(0,restore); return end
+    for index=1,8 do
+      local item=retry[index]
+      if item then
+        retry[index]=nil
+        local region=item.row.region
+        local state=live[region]
+        if state == item.state and state.epoch == item.epoch and not state.info and not state.ready
+          and region.faGroupClones == item.row and not item.row.shared and region:IsShown() then
+          local start=paced and debugprofilestop()
+          Rebind(region,state,"retry")
+          if paced then
+            Display.FrameBudgetSpend(debugprofilestop()-start)
+            if next(retry) then C_Timer.After(0,restore) end
+            return
+          end
+        end
       end
     end
-  end)
+  end
+  C_Timer.After(0,restore)
 end
 
 local function Current(region, job)
@@ -610,11 +630,11 @@ DrainMembers = function()
       warming[region] = nil
       job.state.ready, job.state.info = false, nil
     else
-      for _, unit in ipairs(job.units) do
+      for slot, unit in ipairs(job.units) do
         local entry = job.clones.entries[unit]
         if not entry or not job.shared and entry.generation ~= job.generation then
           local prepare = job.shared and Display.StageSharedClone or Display.PrepareGroupCloneEntry
-          local ok, warmed = pcall(prepare,job.clones,unit)
+          local ok, warmed = pcall(prepare,job.clones,unit,slot)
           count = count + 1
           if warming[region] ~= job or not Current(region,job) then
             -- A nested event installed newer work. Continue on a fresh pass.
@@ -869,6 +889,8 @@ local function OnRosterEvent(_, event, unit)
     Display.ReleaseGroupLabelReads(worldReads)
   end
   if labelReads then Display.ReleaseGroupLabelReads(labelReads) end
+  if Display.ResumeMemberReaders and (event=="PLAYER_REGEN_ENABLED" or event=="ADDON_RESTRICTION_STATE_CHANGED"
+    or event=="PLAYER_ENTERING_WORLD") then Display.ResumeMemberReaders() end
   if not next(live) then Subscriptions() end
 end
 

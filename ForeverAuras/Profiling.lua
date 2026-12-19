@@ -270,7 +270,13 @@ local function HitchAccumulate(map, id, elapsed)
   if not entry.frame or entry.frame == 0 then
     entry.frame = 0
     entry.frameMem = 0
-    hitch.touched[#hitch.touched + 1] = {entry = entry, name = id, aura = map == profileData.auras}
+    -- Reuse one table per measurement in a frame. The snapshots
+    -- own their copies. Release references at every boundary.
+    local i = hitch.used + 1
+    local t = hitch.touched[i]
+    if not t then t = {}; hitch.touched[i] = t end
+    t.entry, t.name, t.aura = entry, id, map == profileData.auras
+    hitch.used = i
   end
   entry.frame = entry.frame + elapsed
   if entry.memStart then
@@ -553,6 +559,51 @@ local function RecordCounts(list, counts)
   for i = #list, n + 1, -1 do list[i] = nil end
 end
 
+-- Count all complete capture intervals, including fast ones and those past
+-- the quiet log cap. Events sharing an interval count once, not once per unit.
+local function StartSignalCounts()
+  local signals = {}
+  for i = 1, 4 do signals[i] = {total = 0, slow = 0, growth = 0} end
+  hitch.signals = signals
+  hitch.cast = {total = 0, ms = 0, peak = 0}
+  Private.hitchTicks = {normal = 0, text = 0, flush = 0}
+end
+
+local function SampleSignals(snap)
+  local events = hitch.events
+  local index = (events["flags:player"] and 2 or 1) + (events["faction:player"] and 2 or 0)
+  local row = hitch.signals[index]
+  row.total = row.total + 1
+  if snap.frameMs >= hitch.threshold then row.slow = row.slow + 1 end
+  if snap.memDelta >= 1024 then row.growth = row.growth + 1 end
+  -- Sample before cooldownTiming.Sample resets the current row. A successful
+  -- cast need not be a shot and other cooldown work may share this interval.
+  local cd = Private.cooldownHitchTiming
+  if events["cast:player"] and cd and cd.open == 0 then
+    local cast = hitch.cast
+    cast.total = cast.total + 1
+    cast.ms = cast.ms + cd.current.sum
+    cast.peak = math.max(cast.peak, cd.current.sum)
+  end
+  local ticks = Private.hitchTicks
+  snap.tickNormal, snap.tickText, snap.tickFlush = ticks.normal, ticks.text, ticks.flush
+end
+
+local function PrintSignalCounts()
+  local parts = {}
+  for i, label in ipairs({"neither", "flags", "faction", "both"}) do
+    local r = hitch.signals[i]
+    parts[i] = ("%s %d/%d/%d"):format(label, r.slow, r.total, r.growth)
+  end
+  prettyPrint(("Player events | slow (>= %.1fms) / all / net heap up >= 1 MiB | "):format(hitch.threshold) .. table.concat(parts, " | "))
+  local cast = hitch.cast
+  if cast.total > 0 then
+    prettyPrint(("Cooldown work in %d complete player cast-success intervals | mean %.2fms, peak %.2fms")
+      :format(cast.total, cast.ms / cast.total, cast.peak))
+  end
+  hitch.signals, hitch.cast = nil, nil
+end
+
 local function SnapshotInterval(frameMs, memDelta)
   -- A slow frame keeps both itself and the preceding interval. Only two
   -- consecutive fast intervals can use the same scratch space.
@@ -595,7 +646,8 @@ local function SnapshotInterval(frameMs, memDelta)
   local waEntry = profileData.systems.wa
   snap.tracked = waEntry and waEntry.frame or 0
   local systems, auras = 0, 0
-  for _, t in ipairs(hitch.touched) do
+  for i = 1, hitch.used do
+    local t = hitch.touched[i]
     if t.name ~= "wa" then
       local list, index
       if t.aura then
@@ -612,6 +664,7 @@ local function SnapshotInterval(frameMs, memDelta)
   end
   for i = #snap.systems, systems + 1, -1 do snap.systems[i] = nil end
   for i = #snap.auras, auras + 1, -1 do snap.auras[i] = nil end
+  snap.plateUnits, snap.plateBindings = hitch.plateUnits, hitch.plateBindings
   RecordCounts(snap.events, hitch.events)
   RecordCounts(snap.counts, hitch.counts)
   if hitch.firstStart and hitch.stamp then
@@ -681,6 +734,9 @@ local function SummariseInterval(snap)
   if snap.codeFrom then placement = (" | FA code +%.0f..+%.0fms"):format(snap.codeFrom, snap.codeTo) end
   local events = {}
   for i, e in ipairs(snap.events) do events[i] = e.count > 1 and (e.name .. "x" .. e.count) or e.name end
+  if snap.plateUnits and snap.plateBindings then
+    events[#events + 1] = ("| first player flags, nameplates %d, Modern plate bindings %d"):format(snap.plateUnits, snap.plateBindings)
+  end
   local reporter = ""
   if snap.reporterMs and snap.reporterMs > 0 then reporter = (" | reporter %.1fms %+.0fKB"):format(snap.reporterMs, snap.reporterKB or 0) end
   if snap.observerMs then
@@ -689,6 +745,10 @@ local function SummariseInterval(snap)
   if snap.sampleId then reporter = reporter .. (" | hitch #%d"):format(snap.sampleId) end
   local header = ("%.0fms | tracked %.1fms | heap %+.0fKB net%s%s%s%s%s"):format(snap.frameMs, snap.tracked, snap.memDelta,
     samples, unassigned, placement, reporter, #events > 0 and (" | " .. table.concat(events, " ")) or "")
+  if snap.tickNormal + snap.tickText + snap.tickFlush >= 3 then
+    parts[#parts + 1] = ("inside frame tick (ms) regular %.1f, text-only %.1f, subscription changes %.1f")
+      :format(snap.tickNormal, snap.tickText, snap.tickFlush)
+  end
   local details = #parts > 0 and ("   " .. table.concat(parts, ", ")) or nil
   -- (1.4.6-dev.9) what each Modern display did in this interval, on a line of its own
   if opsText then details = (details and (details .. "\n") or "") .. "   |cffffd200display operations (requests, not the client's layout passes):|r " .. opsText end
@@ -757,6 +817,7 @@ hitchFrame:SetScript("OnUpdate", function()
     -- interval we just finished contains the preceding callback's work.
     snap.observerMs, snap.sweepMs = hitch.observerMs, hitch.sweepMs
     KeepFollowingSample(snap)
+    SampleSignals(snap)
     cooldownTiming.Sample(snap)
     -- ForeverAuras (1.4.0-dev.17, Astra's live review, item D): the reporter's own work
     -- (summarising and printing) ran after the interval's clock and heap were read, so it
@@ -789,11 +850,16 @@ hitchFrame:SetScript("OnUpdate", function()
   hitch.lastMem = mem
   hitch.stamp = now
   hitch.firstStart, hitch.lastStop = nil, nil
-  for i, t in ipairs(hitch.touched) do
+  local ticks = Private.hitchTicks
+  if ticks then ticks.normal, ticks.text, ticks.flush = 0, 0, 0 end
+  for i = 1, hitch.used do
+    local t = hitch.touched[i]
     t.entry.frame = 0
     t.entry.frameMem = 0
-    hitch.touched[i] = nil
+    t.entry, t.name, t.aura = nil, nil, nil
   end
+  hitch.used = 0
+  hitch.plateUnits, hitch.plateBindings = nil, nil
   wipe(hitch.events)
   wipe(hitch.counts)
   -- ForeverAuras (1.4.6-dev.9): a cause never outlives its frame. A handler that raises an
@@ -822,6 +888,9 @@ hitchFrame:SetScript("OnEvent", function(_, event, unit)
   if hitchUnitEvents[event] then
     if unit ~= "player" and unit ~= "target" then return end
     label = label .. ":" .. unit
+  end
+  if event == "UNIT_FLAGS" and unit == "player" and not hitch.events[label] and Private.TracePlateCounts then
+    hitch.plateUnits, hitch.plateBindings = Private.TracePlateCounts()
   end
   hitch.events[label] = (hitch.events[label] or 0) + 1
 end)
@@ -911,9 +980,14 @@ local function FinishHitchCapture()
   hitchActive = false
   hitchFrame:Hide()
   hitchFrame:UnregisterAllEvents()
+  Private.hitchTicks = nil
+  wipe(hitch.touched)
+  hitch.used = 0
   RunHitchStopHooks()
   PrintKeptHitches()
   PrintFollowingSamples()
+  PrintSignalCounts()
+  if Private.PrintHitchCloneCounts then Private.PrintHitchCloneCounts() end
   hitch.previous = nil
   prettyPrint(("Specialization change events during this capture | your character %d, confirmed other unit %d, unknown unit %d")
     :format(counts.player, counts.other, counts.unknown))
@@ -967,6 +1041,8 @@ function WeakAuras.ToggleHitchCapture(threshold, quiet)
   hitch.active = true; hitchActive = true
   Private.hitchSpecializationCounts = {player = 0, other = 0, unknown = 0}
   cooldownTiming.Start()
+  StartSignalCounts()
+  hitch.used = 0
   if LGF.SetHiddenSearchCapture then LGF.SetHiddenSearchCapture(true) end
   -- ForeverAuras (1.4.0-dev.11): capture-scoped diagnostics elsewhere reset on a new generation
   -- and print their ordered observations when the capture stops (Private.hitchStopHooks).
@@ -976,6 +1052,7 @@ function WeakAuras.ToggleHitchCapture(threshold, quiet)
   hitchCause, hitchCauseIsScan = nil, nil   -- (1.4.6-dev.9) no cause is carried into a new capture
   hitch.stamp, hitch.firstStart, hitch.lastStop = nil, nil, nil   -- ForeverAuras 1.2.4 (the first boundary is the first OnUpdate)
   wipe(hitch.touched)
+  hitch.plateUnits, hitch.plateBindings = nil, nil
   wipe(hitch.events)
   wipe(hitch.counts)
   Private.StopProfileSystem = StopProfileSystemHitch

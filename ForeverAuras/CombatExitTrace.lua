@@ -16,6 +16,7 @@ local roots, nodes, touched, actions
 local nodeCount, newPaths, seq, covered, broken, lastClock, lastHeap, lastProbe
 local marked, discardBoundary, waitingCPU
 local flags, faction, auras, flagsBefore
+local plateUnits, plateBindings
 local flagHandlerCalls, flagHandlerHeap
 local roster, roles, rosterBefore, rolesBefore, rosterBatches
 local slotObservers, partyFlags, raidFlags, partyBefore, raidBefore
@@ -212,6 +213,7 @@ end
 local function snapshot(wall, heap, offset)
   local f = {offset=offset, wall=wall, heap=heap, covered=covered, priorProbe=lastProbe,
     flagHandlerCalls=flagHandlerCalls, flagHandlerHeap=flagHandlerHeap,
+    plateUnits=plateUnits, plateBindings=plateBindings,
     partial=broken, rows={}, actions={}, flags=flags, flagsBefore=flagsBefore, faction=faction, auras=auras,
     newPaths=newPaths, roster=roster, roles=roles, rosterBefore=rosterBefore, rolesBefore=rolesBefore,
     partyFlags=partyFlags, raidFlags=raidFlags, partyBefore=partyBefore, raidBefore=raidBefore}
@@ -259,7 +261,11 @@ local function finishWindow()
   window = nil
 end
 local function event(_, e)
-  if e == "UNIT_FLAGS" then flags = flags + 1
+  if e == "UNIT_FLAGS" then
+    if flags == 0 and Private.TracePlateCounts and run.slotFlagsCoverage.player == 1 then
+      plateUnits, plateBindings = Private.TracePlateCounts()
+    end
+    flags = flags + 1
   elseif e == "UNIT_FACTION" then faction = faction + 1
   elseif e == "UNIT_AURA" then auras = auras + 1
   elseif e == "GROUP_ROSTER_UPDATE" then roster = roster + 1
@@ -351,6 +357,7 @@ local function boundary()
   partyFlags, raidFlags = 0, 0
   roster, roles = 0, 0
   marked, discardBoundary = false, false
+  plateUnits, plateBindings = nil, nil
   flags, faction, auras = 0, 0, 0
   flagHandlerCalls, flagHandlerHeap = 0, 0
   seq, covered, broken, newPaths = seq + 1, 0, false, 0
@@ -372,6 +379,9 @@ local function showFrame(label, f, slots, edge)
   if f.flagHandlerCalls and (f.flagHandlerCalls > 0 or (f.flags or 0) > 0) then
     say(("  FA outer UNIT_FLAGS handlers: %d calls, %+.0f KB combined net UI heap during those calls")
       :format(f.flagHandlerCalls, f.flagHandlerHeap))
+  end
+  if f.plateUnits and f.plateBindings then
+    say(("  First player flags | nameplates %d | Modern plate bindings %d"):format(f.plateUnits, f.plateBindings))
   end
   if f.playerGrids then
     local groups = {}
@@ -516,6 +526,7 @@ local function start(mode)
   end
   seq, covered, depth, broken, nodeCount, newPaths = 1, 0, 0, false, 0, 0
   flagHandlerCalls, flagHandlerHeap = 0, 0
+  plateUnits, plateBindings = nil, nil
   flags, flagsBefore, faction, auras = 0, nil, 0, 0
   roster, roles, rosterBefore, rolesBefore, rosterBatches = 0, 0, nil, nil, {}
   lastClock, lastHeap, lastProbe, marked, discardBoundary = nil, 0, 0, false, false

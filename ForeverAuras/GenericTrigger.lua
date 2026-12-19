@@ -2961,7 +2961,9 @@ do
       if C_Secrets.ShouldSpellCooldownBeSecret(effectiveSpellId) then
         local detail = self.data[effectiveSpellId]
         -- Real readiness keeps advancing even when the displayed timer is a test.
-        local cooldown = Private.GetSpellCooldownData(effectiveSpellId, "cooldown", nil, nil, nil, true)
+        -- A readiness check uses flags and counts. Display listeners still
+        -- request the actual duration, including a same-frame GCD swipe.
+        local cooldown = Private.GetSpellCooldownData(effectiveSpellId, "cooldown", nil, nil, nil, true, nil, true)
         if not detail then return end
         if not cooldown then
           if not detail.cooldownDataMissing and not WeakAuras.IsPaused() then
@@ -4081,6 +4083,18 @@ do
       return nil
     end
     return durationObj:IsZero()
+  end
+
+  -- Only the built-in handler may reuse a clock fetched by this trigger.
+  -- A custom replacement receives its usual one-argument call.
+  local readyReader = WeakAuras.IsSpellReadyFromDuration
+  function Private.ExecEnv.SpellReadyInTrigger(id, generation)
+    if generation and WeakAuras.IsSpellReadyFromDuration == readyReader
+        and not (Private.testSpellCooldown and Private.testSpellCooldown.id == id) then
+      local clock = Private.FreshReadyTimer(id, generation)
+      if clock then return clock:IsZero() end
+    end
+    return WeakAuras.IsSpellReadyFromDuration(id)
   end
 
   ---@type fun(id, runeDuration)

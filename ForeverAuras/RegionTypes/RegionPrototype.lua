@@ -1349,9 +1349,19 @@ function Private.ThrottledTextTick(func)
   return tick
 end
 local function Dispatch()
+  local ticks = Private.hitchTicks
+  local start = ticks and debugprofilestop()
   Private.FrameTick:Notify("Tick")
+  if ticks then
+    local cut = debugprofilestop()
+    ticks.normal = ticks.normal + (cut - start)
+    start = cut
+  end
   -- ForeverAuras 1.2.1: the text-only regions, on text frames only
-  if Private.FrameTick.textDue then Private.FrameTick:Notify("TextTick") end
+  if Private.FrameTick.textDue then
+    Private.FrameTick:Notify("TextTick")
+    if ticks then ticks.text = ticks.text + (debugprofilestop() - start) end
+  end
 end
 Private.FrameTick.OnUpdateHandler = function()
   Private.StartProfileSystem("frame tick")
@@ -1363,7 +1373,10 @@ Private.FrameTick.OnUpdateHandler = function()
   Private.FrameTick.dispatching = true
   local ok, err = pcall(Dispatch)
   Private.FrameTick.dispatching = nil
+  local ticks = Private.hitchTicks
+  local start = ticks and debugprofilestop()
   Private.FlushPendingTicks()
+  if ticks then ticks.flush = ticks.flush + (debugprofilestop() - start) end
   Private.StopProfileSystem("frame tick")
   if not ok then error(err, 0) end
 end

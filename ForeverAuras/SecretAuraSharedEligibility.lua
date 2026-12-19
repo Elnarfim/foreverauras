@@ -69,13 +69,14 @@ end
 
 -- The selected member must carry every active condition of its containing
 -- group. Comparing both directions for siblings also checks extra conditions.
-local function includesLoad(member, required, inheritedGroup)
+local function includesLoad(member, required, inheritedGroup, flowMember)
   if member == nil then member = emptyLoad end
   if required == nil then required = emptyLoad end
   if type(member) ~= "table" or type(required) ~= "table" then return false end
   for key, value in pairs(required) do
     if type(key) == "string" and key:sub(1, 4) == "use_" and not (key == "use_never" and value == false)
-       and not (inheritedGroup and key == "use_class_and_spec") then
+       and not (inheritedGroup and key == "use_class_and_spec")
+       and not (flowMember and (key == "use_never" or key == "use_talent") and type(value) == "boolean") then
       if type(value) ~= "boolean" or member[key] ~= value then return false end
       local picker = pickerLoads[key]
       if picker then
@@ -222,7 +223,7 @@ function Display.SharedRowPlan(group)
     or not group.blizzardFlowUseLimit or effects(group) then return end
   local growth = Display.FlowGrowthKey(group)
   -- The first icon supplies TOP for a centered row or TOPRIGHT for
-  -- a leftward row. Both require zero gap and matching load rules.
+  -- a leftward row. Both require a zero gap. Membership uses live load flags.
   local legacy = not Display.FlowGroupOwned(group)
   local left = legacy and growth == "LEFT"
   if legacy and (group.blizzardFlowOrigin ~= nil or (growth ~= "CENTER_HORIZONTAL" and not left)
@@ -255,7 +256,7 @@ function Display.SharedRowPlan(group)
   -- A final pet list can follow a continuous block of player lists.
   -- Both tokens keep their own native readers and their original order.
   local petTail
-  local members, indices, width, height, memberLoad, anchorAncestors = {}, {}
+  local members, indices, width, height, anchorAncestors = {}, {}
   for i, id in ipairs(group.controlledChildren) do
     if type(id) ~= "string" or indices[id] then return end
     local child = WeakAuras.GetData(id)
@@ -266,28 +267,16 @@ function Display.SharedRowPlan(group)
     end
     if not plainMember(child, left and (members[1] or child), petTail) then return end
     if legacy and (child.flowOne or child.selfPoint ~= "CENTER" or child.anchorPoint ~= "CENTER") then return end
-    if i == 1 then
-      memberLoad = child.load
-      -- ScanForLoadsGroup derives nonempty group state from the leaves.
-      -- Both row origins can inherit stale class pickers. Still check every
-      -- child and the separate anchor chain without this exception.
-      if not includesLoad(memberLoad, memberLoad) or not includesLoad(memberLoad, group.load, true)
-        or not screenAncestors(group, memberLoad, nil, nil, true) then return end
-      if target then
-        anchorAncestors = {anchorID}
-        if not includesLoad(memberLoad, target.load)
-          or not screenAncestors(target, memberLoad, anchorAncestors, group.id) then return end
-      end
-    elseif petTail then
-      -- A pet talent can independently unload the last member. All members
-      -- must be live at commit. A later unload retires the entire row.
-      if not includesLoad(child.load, memberLoad) then return end
-      for key, value in pairs(child.load or emptyLoad) do
-        if type(key) == "string" and key:sub(1,4) == "use_" and key ~= "use_talent"
-          and not (key == "use_never" and value == false) and (memberLoad or emptyLoad)[key] ~= value then return end
-      end
-    elseif not includesLoad(memberLoad, child.load) or not includesLoad(child.load, memberLoad) then
-      return
+    -- The scan decides each child's membership. An inactive slot is
+    -- disabled in Blizzard's reader. Its load rules need not match its
+    -- neighbours, but every possible origin must satisfy the anchor chain.
+    local load = child.load
+    if not includesLoad(load, load, false, true) or not includesLoad(load, group.load, true)
+      or not screenAncestors(group, load, nil, nil, true) then return end
+    if target then
+      if i == 1 then anchorAncestors = {anchorID} end
+      if not includesLoad(load, target.load)
+        or not screenAncestors(target, load, i == 1 and anchorAncestors or nil, group.id) then return end
     end
     local w, h = Display.Dimensions(child)
     if not finite(w) or not finite(h) or (width and (w ~= width or h ~= height)) then return end
@@ -492,10 +481,11 @@ do
 
   -- Only artwork is translated. Exclude hover surfaces, additional anchors
   -- and users of the application count binding.
-  local function text(s, token, point, size)
-    return type(s) == "table" and s.type == "subtext" and s.text_visible ~= false
+  local function text(s, token, point, optional)
+    return type(s) == "table" and s.type == "subtext" and (optional or s.text_visible ~= false)
       and not s.secretAuraDetached and s.text_text == token and s.anchor_point == point
-      and s.text_fontSize == size and s.text_selfPoint == "AUTO" and s.text_justify == "CENTER"
+      and finite(s.text_fontSize) and s.text_fontSize > 0
+      and s.text_selfPoint == "AUTO" and s.text_justify == "CENTER"
       and s.text_automaticWidth == "Auto" and (s.rotateText or "NONE") == "NONE"
       and (s.anchorXOffset or 0) == 0 and (s.anchorYOffset or 0) == 0
       and (s.text_anchorXOffset or 0) == 0 and (s.text_anchorYOffset or 0) == 0
@@ -504,19 +494,20 @@ do
 
   local function artwork(d)
     local a, s = d.blizzardAuraDisplay, d.subRegions
-    if d.width ~= 42 or d.height ~= 42 or (d.xOffset or 0) ~= 0 or (d.yOffset or 0) ~= 0
+    if (d.xOffset or 0) ~= 0 or (d.yOffset or 0) ~= 0
       or d.iconSource ~= -1 or not d.icon or d.useTooltip or d.flowOne or d.inverse
       or not d.cooldown or d.cooldownEdge or not d.cooldownSwipe or not d.cooldownTextDisabled
       or type(a) ~= "table" or not a.sharedDisplay or a.tooltip or a.glow or a.unitGlow
       or (not a.actionSounds and a.soundMode and a.soundMode ~= "none")
-      or Display.AuraAnimation(d,"start") ~= "none" or Display.AuraAnimation(d,"main") ~= "none"
-      or denseLength(s) ~= 5 then return false end
+      or Display.AuraAnimation(d,"start") ~= "none" or Display.AuraAnimation(d,"main") ~= "none" then return false end
+    local count = denseLength(s)
+    if count ~= 4 and count ~= 5 then return false end
     local b = s[2]
     return type(s[1]) == "table" and s[1].type == "subbackground"
       and type(b) == "table" and b.type == "subborder" and b.border_visible ~= false
       and b.border_edge == "Square Full White" and b.border_size == 1 and (b.border_offset or 0) == 0
-      and text(s[3], "%p", "CENTER", 14) and text(s[4], "%unitName", "BOTTOM", 12)
-      and text(s[5], "%casterName", "TOP", 12)
+      and text(s[3], "%p", "CENTER") and text(s[4], "%unitName", "BOTTOM")
+      and (count == 4 or text(s[5], "%casterName", "TOP", true))
   end
 
   local function selector(d, tail)
@@ -551,36 +542,40 @@ do
     if masque then return nil, "Masque" end
     if not plain(group) or group.regionType ~= "group" or not group.blizzardFlow
       or group.blizzardFlowOrigin ~= "group" or group.blizzardFlowGrowth ~= "LEFT"
-      or group.blizzardFlowSpacing ~= 2 or not group.blizzardFlowUseLimit or group.blizzardFlowLimit ~= 8
+      or not finite(group.blizzardFlowSpacing) or group.blizzardFlowSpacing < 0
+      or not group.blizzardFlowUseLimit or group.blizzardFlowLimit ~= 8
       or group.blizzardFlowFrames ~= nil or Display.FlowGrid(group) or Display.FlowSortMode(group) ~= "none"
       or group.border then return nil, "row layout" end
     local children = group.controlledChildren
     local count = denseLength(children)
     if count ~= 8 and count ~= 9 then return nil, "row size" end
+    -- The clip and shared origin use one cell size. Include unloaded members
+    -- so a late selector cannot change the step of an already visible row.
+    local width, height
     for i = 1, count do
       local id = children[i]
       for j = 1, i-1 do if children[j] == id then return nil, "duplicate member" end end
       local d = type(id) == "string" and WeakAuras.GetData(id)
       if not plain(d) or d.id ~= id or d.parent ~= group.id or d.regionType ~= "icon"
         or Display.FlowGroup(d) ~= group then return nil, "row member", i end
+      if not finite(d.width) or not finite(d.height) or d.width < 4 or d.height < 4 then
+        return nil, "invalid icon dimensions", i
+      end
+      local w, h = Display.Dimensions(d)
+      if width and (width ~= w or height ~= h) then return nil, "different icon sizes", i end
+      width, height = w, h
       if not artwork(d) then return nil, "icon artwork", i end
       if not selector(d, i == 9) then return nil, "selector", i end
     end
-    return true
+    return true, width, height
   end
 end
 
 -- A frame row can follow one ordinary unit binding only when every child
 -- selects the same roster. Preserve per-spell native matches and order.
 do
-  local function same(a, b, depth)
-    if a == b then return true end
-    if depth == 0 or type(a) ~= "table" or type(b) ~= "table" then return false end
-    for k, v in pairs(a) do if not same(v, b[k], depth-1) then return false end end
-    for k in pairs(b) do if a[k] == nil then return false end end
-    return true
-  end
-
+  -- Only the roster, layout and native filtering rules have to agree.
+  -- Each spell has its own enable switch, including the original owner.
   function Display.FrameReaderPlan(group)
     if masque or group.regionType ~= "group" or group.blizzardFlowFrames ~= "UNITFRAME"
       or not group.blizzardFlow or Display.FlowGrid(group) or group.blizzardFlowUseLimit
@@ -590,16 +585,16 @@ do
     if not (horizontal or growth == "UP" or growth == "DOWN") then return end
     local count = denseLength(group.controlledChildren)
     if not count or count < 2 or count > 8 then return end
-    local plan = {group=group, list={}, members={}}
+    local plan = {group=group, list={}, members={}, byId={}}
     local first, unit, kind
     for i, id in ipairs(group.controlledChildren) do
       local d = WeakAuras.GetData(id)
       local r = Private.regions[id] and Private.regions[id].region
-      if not d or not r or not Private.loaded[id] or d.id ~= id or plan.members[r] or d.parent ~= group.id
+      if not d or d.id ~= id or plan.byId[id] or plan.members[r] or d.parent ~= group.id
         or Display.FlowGroup(d) ~= group or d.regionType ~= "icon" or not Display.Enabled(d)
         or effects(d) or not simpleAppearance(d, nil, nil, true) or d.anchorFrameParent == false
         or (d.blizzardAuraDisplay and d.blizzardAuraDisplay.tooltip)
-        or (first and (first.frameStrata ~= d.frameStrata or not same(first.load,d.load,6)))
+        or (first and first.frameStrata ~= d.frameStrata)
         or not d.triggers or not d.triggers[1] or #d.triggers ~= 1 then return end
       for k in pairs(d.triggers) do if type(k) == "number" and k ~= 1 then return end end
       local t = d.triggers[1].trigger
@@ -632,7 +627,8 @@ do
       local m = {data=d,region=r,key="FrameAura"..i,filters=filters,filter=Display.FilterString(t),
         method=method,direction=direction,cap=cap,layout={layoutIndex=i,groupSpacing=0,elementSpacing=-1,
         elementWidth=w+(horizontal and space+1 or 0),elementHeight=h+(horizontal and 0 or space+1)}}
-      plan.list[i],plan.members[r]=m,m
+      plan.list[i],plan.byId[id]=m,m
+      if r then plan.members[r]=m end
     end
     return plan
   end
