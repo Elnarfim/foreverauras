@@ -283,6 +283,8 @@ function Display.FlowChain(data)
     if native and native.chainDeferred then return nil, "deferred" end
   end
   if why then return nil, why end
+  -- A cell measures one filter: several together keep one place (SumGate).
+  if Display.TogetherFilters(trigger) ~= nil then return nil, "stacksConjunction" end
   local spec = {}
   if hasDuration then
     local lower, upper = Display.DurationGate(data, trigger)
@@ -291,7 +293,7 @@ function Display.FlowChain(data)
     -- Zero timers also belong to empty members. Reserve one fixed spot,
     -- never a chain step per unassigned record.
     if lower == 0 and upper == 0 then return nil end
-    spec.duration = {lower = lower, upper = upper}
+    spec.duration = {lower = lower, upper = upper, gaps = Display.TotalGaps(trigger)}
   elseif remLower then
     -- ForeverAuras (dev.55): a Remaining Time list (bars, textures, texts):
     -- the cell's text follows the time left; the ordinary gate's rules
@@ -319,9 +321,9 @@ function Display.FlowChain(data)
     -- count binding: a display whose %s stack text uses it keeps that text
     -- only for = n (the count is known: StackTextFor hands it off); for >= n
     -- and <= n such a display keeps one spot ("stacksText"). A Stack Count
-    -- together with a timed filter cannot lay out at all
-    -- (ChainAllowsConjunction).
-    if timed then return nil, "stacksConjunction" end
+    -- together with a Remaining Time list cannot be drawn at all
+    -- (ChainAllowsConjunction): its own text explains it.
+    if timed then return nil end
     if kind == "atLeast" and (n or 0) < 1 then return nil end
     local gateKind, gateN = Display.StackGate(data, trigger)
     if gateKind ~= kind then return nil end
@@ -348,7 +350,7 @@ function Display.ChainProblem(data)
   chainProblemTexts = chainProblemTexts or {
     stacks = L["Row cells: a Stack Count filter that can never match keeps one spot in the row."],
     deferred = L["Row cells: built as one spot during combat (the client allows no packed construction under aura restrictions); laid out side by side when the restrictions end."],
-    stacksConjunction = L["Row cells: a Stack Count filter together with a Total Duration = / >= or Remaining Time filter is not supported yet (its side-by-side construction was withdrawn); the display is not shown. Each filter alone lays out side by side."],
+    stacksConjunction = L["Row cells: a display with several of the filters Total Duration, Remaining Time and Stack Count keeps one spot in the row. Each filter alone lays out side by side."],
     stacksText = L["Row cells: Stack Count >= n and <= n use the display's one stack-count binding, so a display with a %s stack text keeps one spot in the row; remove the stack text to lay it out side by side (= n keeps it: the count is known)."],
     glow = L["Row cells: a Total Duration filter and a Remaining Time glow condition share one measurement; this display keeps one spot in the row."],
     unit = L["Row cells: a list of several units keeps one spot in the row; only single-unit lists lay out side by side."],
@@ -623,10 +625,14 @@ local function Output(owner, key, region, pin, corner)
   end
   return item
 end
+-- The padding only has to be large enough: it is twice the row and 64 more.
+-- It moves by a few pixels while the members of a row are made, as their
+-- spacing is rounded then. That is no reason to place a cell anew, which needs
+-- it covered first: a cell that loads in a fight would be refused that.
 local function OutputCurrent(item, start, startPoint, input, inputPoint, pin, padding)
   local at = item.placed
   return at and at[1] == start and at[2] == startPoint and at[3] == input
-    and at[4] == inputPoint and at[5] == pin and at[6] == padding
+    and at[4] == inputPoint and at[5] == pin and at[6] + 64 >= padding
 end
 local function PlaceOutput(item, start, startPoint, input, inputPoint, pin, padding)
   if OutputCurrent(item, start, startPoint, input, inputPoint, pin, padding) then return true end
@@ -717,6 +723,22 @@ function Display.RefreshLocalChainOutputs(region, data)
     end
   end
   return true
+end
+-- A member that is not loaded has no part in the row's pass. Its cells stay
+-- where the row was when they were placed, and a fight allows no other place:
+-- a display that loads in one was drawn there, on top of its neighbours. So
+-- they follow the row while that is allowed. Its list is off meanwhile.
+function Display.RefreshSpareCells(members)
+  if C_Secrets and C_Secrets.ShouldAurasBeSecret() then return end
+  for _, region in ipairs(members) do
+    local native = region.blizzardAuraDisplay
+    local instance = native and native.data and native.instances and native.instances[1]
+    if instance and instance.chained and not region:IsShown() and not native.applying and not native.chainFailure
+      and Private.loaded[native.data.id] == false then
+      local ok, placed = pcall(RefreshMainOutputs, region, native.data, native)
+      if ok and placed and native.chainQuiet and Display.RevealChain(instance) == 0 then native.chainQuiet = nil end
+    end
+  end
 end
 -- A built spine is reused as it is only for the same geometry AND the same
 -- content frame (dev.69, Astra's dev.68 review: the first holder hangs from
@@ -1145,7 +1167,7 @@ function Display.StyleChainLink(native, region, data, spec, calib, previous)
     c.text:SetJustifyH(s.near == "RIGHT" and "RIGHT" or "LEFT")
     c.text:ClearAllPoints()
     c.text:SetPoint(s.near, c.host, s.near, 0, 0)
-    local formatter, ferr = Display.GateFormatter(timed.lower, timed.upper, Markup(calib.n, along))
+    local formatter, ferr = (timed.gaps and Display.GapFormatter or Display.GateFormatter)(timed.lower, timed.upper, Markup(calib.n, along), timed.gaps)
     if not formatter then return false, "formatter: " .. tostring(ferr) end
     if not invisibleCurve then
       invisibleCurve = C_CurveUtil.CreateColorCurve()
@@ -1156,6 +1178,7 @@ function Display.StyleChainLink(native, region, data, spec, calib, previous)
     -- left (RemainingDuration), a Total Duration filter's the total.
     local property = spec.remaining and Enum.DurationTextBindingProperty.RemainingDuration or Enum.DurationTextBindingProperty.TotalDuration
     ok, err = Try("duration text binding", button.SetDurationText, button, c.text, {
+      binding = Display.gateBinding,
       textFormat = {formatString = "{}", components = {{property = property, formatter = formatter}}},
       textColor = {curve = invisibleCurve, property = property},
     })

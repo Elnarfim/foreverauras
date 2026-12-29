@@ -652,8 +652,10 @@ do
   -- Each spell has its own enable switch, including the original owner.
   function Display.FrameReaderPlan(group)
     if masque or group.regionType ~= "group" or group.blizzardFlowFrames ~= "UNITFRAME"
-      or not group.blizzardFlow or Display.FlowGrid(group) or group.blizzardFlowUseLimit
+      or not group.blizzardFlow or Display.FlowGrid(group)
       or Display.FlowSortMode(group) ~= "none" or effects(group) then return end
+    -- ForeverAuras: a limit is no obstacle. On unit frames it is a limit for
+    -- each display, not for the row, and part of every member's own cap below.
     local growth = Display.FlowGrowthKey(group)
     local horizontal = growth == "LEFT" or growth == "RIGHT"
     if not (horizontal or growth == "UP" or growth == "DOWN") then return end

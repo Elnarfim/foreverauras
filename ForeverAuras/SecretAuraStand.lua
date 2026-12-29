@@ -439,11 +439,13 @@ local function LinkSecure(stand, region)
   end
 end
 
+-- Returns true for a click button that can only be linked after the fight.
 function Display.SyncStandSecure(region, normal)
   local stand = normal and normal.stand
-  if not stand or not stand.active or InCombatLockdown() or not region.GetChildren then return end
+  if not stand or not stand.active or not region.GetChildren then return end
   for _, child in ipairs({region:GetChildren()}) do
     if child ~= stand.frame and not stand.secure[child] and SecureSource(child) then
+      if InCombatLockdown() then return true end
       xpcall(function() Display.EnsureStand(region, normal) end, geterrorhandler())
       return
     end

@@ -803,7 +803,7 @@ do
   talentCheckFrame:SetScript("OnEvent", function(_, event, unit)
     if event == "PLAYER_SPECIALIZATION_CHANGED" then
       local kind = Private.SpecializationEventUnit(unit)
-      local counts = Private.hitchSpecializationCounts
+      local counts = nil
       if counts then counts[kind] = counts[kind] + 1 end
       if kind == "other" then return end
     end
@@ -1273,12 +1273,12 @@ function Private.SpellKnownMemo(open)
 end
 local IsSpellKnownForLoadRaw
 function WeakAuras.IsSpellKnownForLoad(spell, exact)
-  Private.HitchCount("spell known check")
+
   if not knownMemoOpen or type(spell) ~= "number" then return IsSpellKnownForLoadRaw(spell, exact) end
   local key = exact and -spell or spell
   local known = knownMemo[key]
   if known == nil then
-    Private.HitchCount("spell known lookup")
+
     known = IsSpellKnownForLoadRaw(spell, exact) or false
     knownMemo[key] = known
   end

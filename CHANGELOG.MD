@@ -1,5 +1,49 @@
 # Changelog
 ## VERSIONS
+## 1.4.85
+Performance:
+- Spread the work at the end of a fight across frames instead of doing it all at once
+- Do less work in the frame a fight starts, especially when you pull with a cast
+- Combine repeated global cooldown icon updates in the same frame
+- Use less memory in small groups by preparing icons for the group you are in
+- Make countdown texts and range checks cheaper
+
+Aura (Modern):
+- Combine Total Duration with Stack Count and Remaining Time
+- Enter several lengths ("10 20") or a span ("10-20") for Total Duration
+- Use several Remaining Time glows on one icon
+
+Fixes:
+- Fix cooldown icons staying on cooldown when the spell became ready just as combat ended
+- Fix false Ready alerts for spells you never cast, when their aura loaded during a fight
+- Fix Missing reminders with Ignore Dead showing on dead group members
+- Fix Total Duration filters missing some group members in the first fight
+- Fix glows that should turn off at a set Remaining Time staying lit
+- Fix an error in one display holding up the displays after it
+- Fix missing FojjiCore dungeon map pictures in the icon picker
+
+Notes:
+- When more than five people join during a fight, their icons can take a moment longer to show
+
+## 1.4.81
+- Fix "Aura list pacing stopped" and icons that got stuck when a new fight starts right after the last one
+- Fix Show On Missing icons staying hidden for a whole fight when it starts right after a loading screen or a layer change
+
+## 1.4.79
+Performance:
+- Do much less work in a single frame when entering and leaving combat
+- Share aura checks between Smart Group icons on raid frames, including icons that only load in combat
+- Prepare combat-only raid frame icons before the fight starts
+- Spread updates across frames when the raid roster changes
+- Make custom code and load condition checks cheaper
+
+Aura (Modern):
+- Show icons right after logging in or reloading instead of a few seconds later
+- Attach icons to their unit frame or nameplate when Maximum auras is set to 1
+
+Notes:
+- After editing a Smart Group on raid frames, reload once to get the full performance gain
+
 ## 1.4.78
 - Fix the options window not opening on the first click after logging in
 - Fix displays freezing when the options window failed to open

@@ -180,15 +180,21 @@ local function RefreshEntryLabels(result, entry, kind, changed, reads)
   local demand, unit = result.rosterDemand, entry.unit
   if not demand then return end
   local identity, role, mark
+  -- Whether the client told everything these labels ask for. If it did, a
+  -- fight starting or ending has nothing to add (RefreshLabels, edge).
+  local told = not kind or entry.labelsTold == result.generation
   if demand.name and (not kind or kind=="name") then
     identity=LabelIdentity(result,unit,demand.class,reads)
+    told = told and identity and not identity.surnameWithheld and not identity.realmWithheld
+      and (not demand.class or identity.class and identity.class~="" or identity.isPet) and true or false
   end
   if demand.role and (not kind or kind=="role") then
     local ok, value = pcall(UnitGroupRolesAssigned,unit)
-    if ok and not issecretvalue(value) and type(value)=="string" then role=value end
+    if ok and not issecretvalue(value) and type(value)=="string" then role=value else told=false end
   end
   if demand.mark and (not kind or kind=="mark") then
     local ok, value = pcall(GetRaidTargetIndex,unit)
+    if not ok or issecretvalue(value) then told=false end
     if ok and not issecretvalue(value) and type(value)=="number" and value>=1 and value<=8 then
       mark="|TInterface\\TargetingFrame\\UI-RaidTargetingIcon_"..value..":0|t"
     end
@@ -209,11 +215,14 @@ local function RefreshEntryLabels(result, entry, kind, changed, reads)
       end
     end
   end
+  entry.labelsTold = told and result.generation or nil
+  if not told then result.labelsSettled = nil end
   if not changed and not entry.labelPending then return end
   if result.preparing and not result.shared then result.preparing=result.preparing+1 end
   -- The cached string can outlive a refused write. Only mark it painted
   -- once every button has received its label, including after a fallback.
   entry.labelPending=true
+  result.labelsSettled=nil
   -- A replacement can arrive on the same public token during a pull.
   -- Never paint a new occupant on an already restricted button or show
   -- the old occupant's name. The existing restriction event retries it.
@@ -238,13 +247,17 @@ local function RefreshEntryLabels(result, entry, kind, changed, reads)
   entry.labelPending=nil
 end
 
-local function RefreshLabels(region,unit,kind,reads)
+local function RefreshLabels(region,unit,kind,reads,edge)
   local result=region.faGroupClones
   if not result or not result.units or not result.rosterDemand or kind and not result.rosterDemand[kind] then return end
   if unit then
     local entry=result.entries[unit]
     if entry and entry.active then RefreshEntryLabels(result,entry,kind,nil,reads) end
+  elseif edge and result.labelsSettled == result.units and result.settledGeneration == result.generation then
+    -- Nothing was open the last time, and every label since then was complete.
+    return
   else
+    local open
     -- One pure Unit name, already formatted in this roster event. Reuse
     -- only an identical public rendering on a healthy shared entry. On the
     -- first miss, take the full path for the rest of the row because a text
@@ -263,7 +276,12 @@ local function RefreshLabels(region,unit,kind,reads)
     end
     for _,token in ipairs(result.units) do
       local entry=result.entries[token]
-      if entry then
+      -- A fight started or ended. A label that was complete and is painted
+      -- stays: a new name, role, mark or member has an event of its own.
+      local settled = edge and entry and entry.labelsTold == result.generation and entry.labelGeneration == result.generation
+        and entry.unit == token and entry.active and not entry.labelPending and not entry.labelPaused
+      if not settled then open = true end
+      if entry and not settled then
         local same
         local identity = prior and prior[token]
         if identity and identity.generation == reads.generation and identity.label
@@ -280,22 +298,23 @@ local function RefreshLabels(region,unit,kind,reads)
         end
       end
     end
+    if edge then result.labelsSettled, result.settledGeneration = not open and result.units or nil, result.generation end
   end
 end
 
-function D.RefreshGroupCloneLabels(region,unit,kind,reads)
+function D.RefreshGroupCloneLabels(region,unit,kind,reads,edge)
   local row=region.faGroupClones
   local shared=row and row.shared
   if shared then
-    if not pcall(RefreshLabels,region,unit,kind,reads) then Readers.Abort(shared,nil,"updating labels",true) end
+    if not pcall(RefreshLabels,region,unit,kind,reads,edge) then Readers.Abort(shared,nil,"updating labels",true) end
   elseif region.faGroupClones and region.faGroupClones.memberCandidate then
-    if not pcall(RefreshLabels,region,unit,kind,reads) then
+    if not pcall(RefreshLabels,region,unit,kind,reads,edge) then
       local state=region.faGroupRosterState
       if state then state.ready,state.info=false,nil end
       D.HideGroupResult(region)
     end
   else
-    RefreshLabels(region,unit,kind,reads)
+    RefreshLabels(region,unit,kind,reads,edge)
   end
 end
 
@@ -824,6 +843,7 @@ do
 
   local function Detach(r)
     r.entries,r.ordinaryEntries,r.placed=r.ordinaryEntries,nil,nil
+    r.labelsSettled=nil
     if r.shared.blocked then r.batchHeld=nil end
     r.shared,r.selector,r.memberPending=nil,nil,nil
     if r.edge then r.edge.faAttachTo=nil end
@@ -859,6 +879,7 @@ do
           for _,entry in pairs(r.entries) do
             if entry.active then entry.labelPending=true end
           end
+          r.labelsSettled=nil
         else
           pcall(D.HideGroupClones,r.region)
         end
@@ -1119,6 +1140,7 @@ do
     s.reason=nil
     if not pool and active[s.id]~=s then active[s.id]=s end
     r.ordinaryEntries,r.entries=r.entries,s.cells[i]
+    r.labelsSettled=nil
     r.shared,r.selector=s,i
     r.sharedStyle=r.sharedStyle or {}
     s.rows[i]=r
@@ -1361,9 +1383,13 @@ do
   local posted,Drain
   local function Schedule()
     if not posted and not Restricted() and not WeakAuras.IsOptionsOpen() then
-      posted=true
+      posted=GetTime()
       C_Timer.After(0,Drain)
     end
+  end
+  -- As Display.MembersWarming, for rows that get their shared lists back.
+  function D.ReadersWaiting()
+    return posted and next(pending) ~= nil and GetTime()-posted <= 1
   end
 
   function D.ResumeMemberReaders()
@@ -1496,6 +1522,8 @@ do
       r.shared,r.selector,r.sharedStyle,r.memberPending=s,i,v.sharedStyle,nil
       r.ordinaryEntries,r.entries,r.placed=r.entries,v.entries,r.units
       r.converted,r.preparing=true,nil
+      -- Other entries now: their labels have not been looked at yet.
+      r.labelsSettled=nil
       s.rows[i]=r
     end
     job.parent.faMemberPool,job.parent.faMemberReaders=nil,s
@@ -1657,15 +1685,18 @@ do
     return true
   end
 
+  local atRow -- the tracker that Drain is working on
   Drain=function()
     posted=nil
     local id,job=next(pending)
     if not id then return end
+    atRow=id
     if D.MemberReadersLeaving and D.MemberReadersLeaving() or Restricted() or WeakAuras.IsOptionsOpen() then
       if not job.retire then job.index=nil end
       return
     end
-    local left=D.FrameBudgetLeft()
+    -- Displays that are still to be built go first. This tracker shows everything already.
+    local left=D.SpareBudgetLeft and D.SpareBudgetLeft(true) or D.FrameBudgetLeft()
     if left>0 then
       local start=debugprofilestop()
       local ok,more=pcall(Step,job,left)
@@ -1690,6 +1721,13 @@ do
     end
     if next(pending) then Schedule() end
   end
+  -- After an error that tracker keeps the separate readers it has, and the others
+  -- go on. The same job would fail in every frame.
+  Drain=Private.Guarded(Drain,function()
+    posted=nil
+    if atRow then pending[atRow]=nil end
+    if next(pending) then Schedule() end
+  end)
 
   local function Update(r,units,shown,info,force,worldReads,ids)
     local lanes=RosterLanes(units)

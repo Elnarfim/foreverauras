@@ -28,7 +28,10 @@ local Display = Private.BlizzardAuraDisplay
 -- ForeverAuras: the rechain queue and the load-scan hold (see QueueRechain,
 -- Display.BeginFlowLoad), declared here so the preview arrangement above
 -- them can honour the hold as the rechain does (issue #136).
+-- Rows to lay out again after the fight. "again" is the usual second pass,
+-- true means that something in the row is known to be left in the wrong place.
 local afterCombat, queued, loadScan = {}, {}, 0
+local layingOut -- the row that is laid out right now, during a fight
 -- Session-only development A/B. A request during restrictions keeps the old graph until release.
 -- ForeverAuras (1.4.8): on by default. Compared in game on 1.4.8-dev.14, same
 -- session, same rows: with it off the old layout's zero-spacing rows showed
@@ -58,10 +61,17 @@ local function Place(frame, point, rel, relPoint, x, y)
   -- could take one now (a prewired start that has since become protected)
   local last = frame.faPlace
   if last and RestrictedNow() and last[1] == point and last[2] == rel and last[3] == relPoint and last[4] == (x or 0) and last[5] == (y or 0) then return true end
-  if Busy(frame) then return false, "busy" end
+  if Busy(frame) then
+    if layingOut then afterCombat[layingOut] = true end
+    return false, "busy"
+  end
+  if Display.BeforePlaced then Display.BeforePlaced(frame, rel) end -- lists that wait their turn (SecretAuraTurns.lua)
   local ok, err = pcall(frame.SetPoint, frame, point, rel, relPoint, x, y)
   frame.faPlace = ok and {point, rel, relPoint, x or 0, y or 0} or nil
-  if not ok then frame.faPlaceError = err end
+  if not ok then
+    frame.faPlaceError = err
+    if layingOut then afterCombat[layingOut] = true end
+  end
   return ok, err
 end
 -- ForeverAuras 1.2.9 (Dan's "ClearAllPoints on bad self" when combat began as the editor closed;
@@ -378,10 +388,23 @@ function Display.FlowSortMode(group)
   return legacySortModes[legacy] or "none"
 end
 
+-- True when every candidate of a Total Duration = or >= filter stands on one
+-- spot, so that nobody sees their order. It only decides which ten of them the
+-- client hands out (RawMaxAuras). The cells of a row and the rows of a name list show it.
+local function OrderUnseen(data, trigger, op)
+  return (op == "=" or op == ">=") and Display.DurationGate(data, trigger) ~= nil
+    and not (Display.FlowChain and Display.FlowChain(data))
+    and not (data.regionType == "aurabar" and Display.MemberBarLayout(data))
+end
+
 -- The group's sort order for every display in it, else the trigger's own.
-function Display.SortOrder(data, trigger)
+-- measured: for the one aura by which a row without cells makes room for the
+-- display (MeasureText). There a shorter aura that came later and lasts longer
+-- would come first, and the next display would stand on this one.
+function Display.SortOrder(data, trigger, measured)
+  local op, seconds
   if trigger and trigger.secretUseTotal then
-    local _, seconds = Display.TotalFilter(trigger)
+    op, seconds = Display.TotalFilter(trigger)
     if seconds == 0 then
       -- Native ExpirationOnly treats non-expiring records as last in ascending order.
       return AuraContainerSortMethod.ExpirationOnly, AuraContainerSortDirection.Reverse
@@ -398,6 +421,16 @@ function Display.SortOrder(data, trigger)
   end
   -- Blizzard classification is not applied, so its sort has no meaning here.
   if not Display.sortMethods[method or "Default"] or method == "UnitFrameDebuff" then method = "Default" end
+  -- Longest time left first, unless another order was chosen. Blizzard's
+  -- default puts the player's own auras first, then the oldest: with ten of
+  -- those on a raider, a new aura of the right length was never handed out.
+  if not measured and (method or "Default") == "Default" and not reverse and OrderUnseen(data, trigger, op) then
+    -- With "Remaining Time < X" beside it the wanted aura is one of the next to
+    -- end: longest first would hand the ten buttons to all the others.
+    local remaining = Display.TogetherFilters and Display.TogetherFilters(trigger)
+    return AuraContainerSortMethod.ExpirationOnly,
+      (remaining == "<" or remaining == "<=") and AuraContainerSortDirection.Normal or AuraContainerSortDirection.Reverse
+  end
   return AuraContainerSortMethod[method or "Default"],
     reverse and AuraContainerSortDirection.Reverse or AuraContainerSortDirection.Normal
 end
@@ -458,14 +491,14 @@ local function TrackEnabled(container)
     -- ForeverAuras (1.4.6-dev.1, Dan's combat-end capture: "container disable x12", six each for
     -- two displays): measurement only. Counts the calls that ask for the state the container
     -- was already given, to show whether those twelve are repeats. Nothing is skipped.
-    if Private.HitchCount and self.faEnabled == enabled then
-      Private.HitchCount(enabled and "container enable repeated (already on)" or "container disable repeated (already off)")
-    end
-    if Private.HitchCount then
-      Private.HitchCount(enabled and "container enable" or "container disable")
-      -- ForeverAuras (1.3.6-dev.17, diagnostic): the owning display, capture only
-      if Private.HitchCounting and Private.HitchCounting() then Private.HitchCount((enabled and "container enable: " or "container disable: ") .. tostring(self.faOwnerId)) end
-    end
+
+
+
+
+
+
+
+
     -- ForeverAuras (1.4.6-dev.5, Astra's party-memory review, item 1): faEnabled was written
     -- before the client's SetEnabled ran, so a call the client refused (it raises an error)
     -- left the cache saying the requested state while the container kept its old one, and
@@ -478,23 +511,42 @@ local function TrackEnabled(container)
     -- of this list, for which display and role, and whether the call came back; a call the client
     -- refuses raises an error and is seen as "asked" without an "accepted", and as "asked again
     -- after a refused write" the next time. These are this addon's requests, not layout passes.
-    local counting = Private.HitchCounting and Private.HitchCounting()
+    local counting = false
     local was
     if counting then
       was = self.faEnabled
-      if Private.HitchReaderWrite then Private.HitchReaderWrite(self, false) end
-      if self.faPending ~= nil then Private.HitchOp("list asked again after a refused write", self.faOwnerId, self.faRole) end
-      Private.HitchOp(enabled and "list on asked" or "list off asked", self.faOwnerId, self.faRole)
+
+
+
+    end
+    -- ForeverAuras (1.4.79, Astra's interrupted switch): the client notes the new state before
+    -- it registers the events. If switching on failed in between, the list counts as on and
+    -- hears of no aura, and asking for the same state again does nothing. So it goes off first.
+    -- One that was only refused is still off, where that does nothing. If going off is refused
+    -- as well, the list is asked on all the same but stays in doubt (faEnabled nil), and every
+    -- later pass asks again. No error then: it would stop a pass over all units in the middle.
+    -- faDoubt: what was asked since the last call that came back, "on" if a switch-on was among it.
+    local doubt = self.faDoubt
+    if enabled and doubt == "on" and not pcall(setEnabled, self, false) then
+      self.faEnabled, self.faPending = nil, true
+      return setEnabled(self, true)
     end
     self.faEnabled, self.faPending = nil, enabled
+    self.faDoubt = (enabled or doubt == "on") and "on" or "off"
     local result = setEnabled(self, enabled)
+    -- The same the other way round (Astra's failed switch-off): the client notes that the list is
+    -- off, fails before it takes the icons down, and asking again does nothing. So a list that
+    -- goes off after a call that failed is asked to draw itself again, which takes them down.
+    -- If that is refused, it stays in doubt as above.
+    if doubt and not enabled and not pcall(self.UpdateAllAuras, self) then return result end
+    self.faDoubt = nil
     self.faEnabled, self.faPending = enabled, nil
-    if counting then
-      if enabled and Private.HitchReaderWrite then Private.HitchReaderWrite(self, true) end
-      Private.HitchOp(was == enabled and (enabled and "list on accepted, already on" or "list off accepted, already off")
-        or was == nil and (enabled and "list on accepted, state was not known" or "list off accepted, state was not known")
-        or (enabled and "list on accepted, was off" or "list off accepted, was on"), self.faOwnerId, self.faRole)
-    end
+
+
+
+
+
+
     return result
   end
   return container
@@ -511,7 +563,7 @@ function Display.CreateAuraContainer(parent, data, optOut, role)
       if Display.NoteAllocation then Display.NoteAllocation(parent, container) end
       container.faOwnerId = data and data.id   -- (1.3.6-dev.17, diagnostic) for the capture's attribution
       container.faRole = role
-      if Private.HitchOp then Private.HitchOp("list created", container.faOwnerId, role) end
+
       return TrackEnabled(container), true
     end
   end
@@ -519,7 +571,7 @@ function Display.CreateAuraContainer(parent, data, optOut, role)
   if Display.NoteAllocation then Display.NoteAllocation(parent, container) end
   container.faOwnerId = data and data.id   -- (1.3.6-dev.17, diagnostic)
   container.faRole = role
-  if Private.HitchOp then Private.HitchOp("list created", container.faOwnerId, role) end
+
   return TrackEnabled(container), false
 end
 
@@ -2570,9 +2622,10 @@ local function MeasureText(region, instance, key, data, trigger, g, startFrame, 
   end
   container:SetAuraSlotFilterString(key, Display.FilterString(trigger))
   container:SetAuraSlotCandidateFilters(key, Display.CandidateFilters(data))
-  container:SetAuraSlotSortMethod(key, Display.SortOrder(data, trigger))
+  container:SetAuraSlotSortMethod(key, Display.SortOrder(data, trigger, true))
   local text = entry.text
-  local formatter, formatterErr = Display.GateFormatter(lower, upper, fill)
+  local gaps = property == "TotalDuration" and Display.TotalGaps and Display.TotalGaps(trigger) or nil
+  local formatter, formatterErr = (gaps and Display.GapFormatter or Display.GateFormatter)(lower, upper, fill, gaps)
   if not formatter then
     -- A refused formatter counts like a refused binding (rc.52 review).
     if Display.NoteSlotFailure then Display.NoteSlotFailure(instance, "measure " .. tostring(key) .. " formatter", formatterErr) end
@@ -2597,6 +2650,7 @@ local function MeasureText(region, instance, key, data, trigger, g, startFrame, 
   else
     property = Enum.DurationTextBindingProperty[property or "RemainingDuration"]
     local okBind, errBind = pcall(entry.button.SetDurationText, entry.button, text, {
+      binding = Display.gateBinding,
       textFormat = {formatString = "{}", components = {{property = property, formatter = formatter}}},
       textColor = {curve = measureCurve, property = property},
     })
@@ -2647,6 +2701,9 @@ function Display.EnsureFlowRemaining(region, data)
       if lower == 0 and upper == 0 then lower = nil
       elseif lower then property = "TotalDuration" end
     end
+    -- One text cannot say how long the row's part is when several filters
+    -- decide. The display keeps its place, also while it is empty.
+    if lower and Display.TogetherFilters and Display.TogetherFilters(trigger) ~= nil then lower = nil end
   end
   if flow then flow.remain, flow.shadowRemain = nil, nil end
   if not lower then
@@ -2705,7 +2762,7 @@ function Display.RefreshMeasureContainer(instance, container, unitKey, unit, sho
   if container:IsShown() ~= shown then container:SetShown(shown) end
   if container.faEnabled ~= shown or (shown and force) then
     container:SetEnabled(shown)
-    if shown then Private.HitchOp("list refresh asked", container.faOwnerId, container.faRole); container:UpdateAllAuras(); Private.HitchOp("list refresh returned", container.faOwnerId, container.faRole) end
+    if shown then  container:UpdateAllAuras();  end
   end
 end
 -- Keeps a display's list shadow on the same unit as its aura area.
@@ -2739,7 +2796,7 @@ function Display.RefreshFlowShadow(instance, unit, shown, force)
   if container:IsShown() ~= shown then container:SetShown(shown) end
   if container.faEnabled ~= shown or (shown and force) then
     container:SetEnabled(shown)
-    if shown then Private.HitchOp("list refresh asked", container.faOwnerId, container.faRole); container:UpdateAllAuras(); Private.HitchOp("list refresh returned", container.faOwnerId, container.faRole) end
+    if shown then  container:UpdateAllAuras();  end
   end
   return ready
 end
@@ -3145,8 +3202,34 @@ end
 Display.NameplateAnchor = NameplateAnchor
 
 local frameFinder = LibStub("LibGetFrame-1.0", true)
+-- ForeverAuras: displays on raid frames that load or unload in one load scan
+-- all look for the same buttons, each time through every known frame. Within
+-- that scan (BeginFlowLoad, EndFlowLoad) an answer is used again, if the
+-- button still has the unit it had then. The options window can keep a scan
+-- open over several frames, and another button can be the right one by then.
+local scanFrames, scanTokens, scanTime
+local function ScanFrame(unit)
+  if scanTime ~= GetTime() then scanFrames, scanTokens, scanTime = {}, {}, GetTime() end
+  local frame = scanFrames[unit]
+  if frame and not frame:IsForbidden() then
+    local token = SecureButton_GetUnit(frame)
+    if not issecretvalue(token) and token ~= nil and token == scanTokens[unit] then return frame end
+  end
+  frame = WeakAuras.GetUnitFrame(unit)
+  scanFrames[unit] = nil
+  if frame and not frame:IsForbidden() then
+    local token = SecureButton_GetUnit(frame)
+    if not issecretvalue(token) and token ~= nil then scanFrames[unit], scanTokens[unit] = frame, token end
+  end
+  return frame
+end
+
 function Display.ResolveUnitFrame(unit, frames)
-  if not frames or type(unit) ~= "string" or issecretvalue(unit) then return WeakAuras.GetUnitFrame(unit) end
+  if type(unit) ~= "string" or issecretvalue(unit) then return WeakAuras.GetUnitFrame(unit) end
+  if not frames then
+    if scanFrames and frameFinder and WeakAuras.GetUnitFrame == frameFinder.GetUnitFrame then return ScanFrame(unit) end
+    return WeakAuras.GetUnitFrame(unit)
+  end
   local frame = frames[unit]
   if not frame then
     if frameFinder and frameFinder.GetUnitFrameForRoster and WeakAuras.GetUnitFrame == frameFinder.GetUnitFrame then
@@ -3179,7 +3262,7 @@ local function UnitAnchor(mode, unit, frames)
         end
       end
       if frames.confirmedParents then
-        if Private.hitchCompactCounts then Private.HitchCount("confirmed raid parent") end
+
         parents[unit] = nil
         return frame
       end
@@ -3309,12 +3392,12 @@ function Display.RelinkFlowUnits(group, onlyUnits, frames)
       if type(noted) ~= "table" then noted = {}; batch[group] = noted end
       if type(onlyUnits) == "table" then for unit in pairs(onlyUnits) do noted[unit] = true end else noted[onlyUnits] = true end
     end
-    Private.HitchCount("layout: flow relink batched")
+
     return
   end
   -- (1.4.0-dev.17, Astra's live review, item B) counted for /fa phitch, per group when capturing
-  Private.HitchCount("layout: flow relink run")
-  if Private.HitchCounting() then Private.HitchCount("layout: flow relink run: " .. tostring(group.id or group:GetName())) end
+
+
   local g = GROWTH[GrowthKey(group)]
   local unitFrames = mode == "UNITFRAME"
   -- The group's own Position and Size settings, relative to each frame.
@@ -4155,7 +4238,7 @@ end
 local function Reparent(region, parent)
   local strata = region:GetFrameStrata()
   -- Counted for /fa phitch: reparenting a display walks all of its frames.
-  if Private.HitchCount then Private.HitchCount("display SetParent") end
+
   region:SetParent(parent)
   region:SetFrameStrata(strata)
   if Private.ApplyFrameLevel and region.id then Private.ApplyFrameLevel(region) end
@@ -4623,22 +4706,48 @@ function Display.SetLegacyJoinMode(enabled)
   print("FA rowpixels old-layout seam test " .. value)
 end
 
-local combatWatcher = CreateFrame("Frame")
-combatWatcher:RegisterEvent("PLAYER_REGEN_ENABLED")
-combatWatcher:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
-combatWatcher:SetScript("OnEvent", function(_, event)
-  if InCombatLockdown() or (event == "ADDON_RESTRICTION_STATE_CHANGED" and RestrictedNow()) then return end
-  for region in pairs(deferredPreview) do Display.RestorePreviewRegion(region) end
-  if pendingLegacyJoinMode ~= nil and not RestrictedNow() then QueueLegacyJoinMode(pendingLegacyJoinMode, afterCombat) end
-  if not next(afterCombat) then return end
-  local groups = afterCombat
-  afterCombat = {}
-  local attempted = {}
+-- Every row laid out during a fight gets one more pass after it. For most of
+-- them that pass changes nothing, but it ran for all of them in the frame in
+-- which the fight ended, the busiest there is. The frames after it now take
+-- them on, for about this many ms, one at least. A row with something left in
+-- the wrong place is not among them: it may only be possible to move it
+-- between two fights, so it goes at once (combatWatcher).
+local AFTER_COMBAT_MS = 0.5
+local exitRows = {}
+local exitRowsQueued, takeExitRows, exitRowsWaited = false, false, 0
+local function LayOutExitRows()
+  exitRowsQueued = false
+  -- Another fight already: they stay owed until that one ends.
+  if InCombatLockdown() then
+    for group in pairs(exitRows) do afterCombat[group] = afterCombat[group] or "again" end
+    wipe(exitRows)
+    return
+  end
+  -- Once for each time a fight or a restriction ends. What fails below waits
+  -- for the next one.
+  if takeExitRows then
+    takeExitRows = false
+    for group, why in pairs(afterCombat) do
+      if why == "again" then exitRows[group], afterCombat[group] = true, nil end
+    end
+  end
+  -- ForeverAuras: displays still come and go (Private.pacedLoads). That lays out most
+  -- of these rows anyway (FlushQueued), and nothing in them is in the wrong place.
+  if next(exitRows) and exitRowsWaited < 60 and Private.pacedLoads and Private.pacedLoads.Busy and Private.pacedLoads.Busy() then
+    exitRowsQueued, exitRowsWaited = true, exitRowsWaited + 1
+    C_Timer.After(0, LayOutExitRows)
+    return
+  end
+  exitRowsWaited = 0
   local exitFrames
-  for group in pairs(groups) do
+  local started = debugprofilestop()
+  Private.BeginWork()
+  local group = next(exitRows)
+  while group do
+    exitRows[group] = nil
     local current = WeakAuras.GetData(group.id)
-    if current and current.regionType == "group" and current.blizzardFlow and not attempted[current] then
-      attempted[current] = true
+    if current and current.regionType == "group" and current.blizzardFlow then
+      exitRows[current] = nil
       if not exitFrames and current.blizzardFlowFrames == "UNITFRAME"
           and frameFinder and frameFinder.NewLiveRosterLookup then
         exitFrames = frameFinder.NewLiveRosterLookup()
@@ -4647,10 +4756,72 @@ combatWatcher:SetScript("OnEvent", function(_, event)
       -- A held pass belongs to the normal queue; failed work stays owed.
       if not ok or result == false then afterCombat[current] = true end
     end
+    group = next(exitRows)
+    if group and debugprofilestop() - started >= AFTER_COMBAT_MS then break end
+  end
+  Private.EndWork()
+  if group then
+    exitRowsQueued = true
+    C_Timer.After(0, LayOutExitRows)
+  end
+end
+-- The row was laid out for another reason since the fight.
+function Display.ExitRowDone(group)
+  if not RestrictedNow() then exitRows[group] = nil end
+end
+-- The row that raised an error is off the list already. The rest goes on, or it
+-- would wait for the end of the next fight.
+LayOutExitRows = Private.Guarded(LayOutExitRows, function()
+  exitRowsQueued = false
+  if next(exitRows) then
+    exitRowsQueued = true
+    C_Timer.After(0, LayOutExitRows)
   end
 end)
 
-local flushing = false
+local combatWatcher = CreateFrame("Frame")
+combatWatcher:RegisterEvent("PLAYER_REGEN_ENABLED")
+combatWatcher:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
+combatWatcher:SetScript("OnEvent", function(_, event, _, state)
+  if Display.AfterFight and Display.AfterFight("rows", event, state, combatWatcher:GetScript("OnEvent")) then return end
+  if InCombatLockdown() or (event == "ADDON_RESTRICTION_STATE_CHANGED" and RestrictedNow()) then return end
+  for region in pairs(deferredPreview) do Display.RestorePreviewRegion(region) end
+  if pendingLegacyJoinMode ~= nil and not RestrictedNow() then QueueLegacyJoinMode(pendingLegacyJoinMode, afterCombat) end
+  if not next(afterCombat) then return end
+  local atOnce, exitFrames
+  for group, why in pairs(afterCombat) do
+    if why == true then atOnce = atOnce or {}; atOnce[group] = true end
+  end
+  if atOnce then
+    Private.BeginWork()
+    local attempted = {}
+    for group in pairs(atOnce) do afterCombat[group] = nil end
+    for group in pairs(atOnce) do
+      local current = WeakAuras.GetData(group.id)
+      if current and current.regionType == "group" and current.blizzardFlow and not attempted[current] then
+        attempted[current] = true
+        if not exitFrames and current.blizzardFlowFrames == "UNITFRAME"
+            and frameFinder and frameFinder.NewLiveRosterLookup then
+          exitFrames = frameFinder.NewLiveRosterLookup()
+        end
+        local ok, result = xpcall(Display.RechainFlow, geterrorhandler(), current, exitFrames)
+        -- A held pass belongs to the normal queue; failed work stays owed.
+        if not ok or result == false then afterCombat[current] = true end
+      end
+    end
+    Private.EndWork()
+    if not next(afterCombat) then return end
+  end
+  takeExitRows = true
+  if not exitRowsQueued then
+    exitRowsQueued = true
+    C_Timer.After(0, LayOutExitRows)
+  end
+end)
+
+-- The time of the frame in which a flush is running. A time and not just a mark, so
+-- that an error cannot keep the rows from being laid out in later frames.
+local flushing
 -- When each group was last chained (GetTime is constant within a frame).
 local lastFlush = setmetatable({}, {__mode = "k"})
 local flushesAt, flushes = nil, 0
@@ -4660,29 +4831,32 @@ local function FlushQueued()
   -- large group, OptionsFrame) the queue is kept for Display.EndFlowLoad:
   -- the per-frame timer below chained every queued group once a frame
   -- regardless of the hold, which made the hold worthless (issue #136).
-  if flushing or loadScan > 0 then return end
+  local now = GetTime()
+  if flushing == now or loadScan > 0 then return end
   -- ForeverAuras (dev.75 watchdog): more than 200 flushes in one frame is a
   -- loop between a layout pass and what it queues; reported with its stack
   -- rather than a frozen client
-  local now = GetTime()
   if flushesAt ~= now then flushesAt, flushes = now, 0 end
   flushes = flushes + 1
   if flushes > 200 then flushes = 0; error("ForeverAuras watchdog: the row layout was asked for " .. 200 .. " times in one frame") end
-  flushing = true
+  flushing = now
   local groups = queued
   queued = {}
-  local now = GetTime()
   for group in pairs(groups) do
     lastFlush[group] = now
     Private.StartProfileSystem("aura (modern) - group layout: rechains")
     -- ForeverAuras: one group's failing layout is reported and the others
     -- still chain; an error here used to leave the flag below set, so no
     -- later rechain (visibility, timers, load batches) did anything.
-    xpcall(Display.RechainFlow, geterrorhandler(), group)
+    local ok = xpcall(Display.RechainFlow, geterrorhandler(), group)
+    -- A pass that broke off during a fight left the rest of the row as it was.
+    if not ok and InCombatLockdown() then afterCombat[group] = true end
+    -- This was the pass it had to get after a fight.
+    if ok and Display.ExitRowDone then Display.ExitRowDone(group) end
     Private.StopProfileSystem("aura (modern) - group layout: rechains")
     if WeakAuras.IsOptionsOpen() then xpcall(Display.ArrangeFlowPreview, geterrorhandler(), group) end
   end
-  flushing = false
+  flushing = nil
   -- Work queued by the rechain itself (a member it showed or hidden) waits
   -- for the timer QueueRechain set, so a rechain can never loop on itself.
 end
@@ -4715,11 +4889,13 @@ end
 
 function Display.BeginFlowLoad()
   loadScan = loadScan + 1
+  if loadScan == 1 then scanFrames, scanTokens = {}, {} end
 end
 
 function Display.EndFlowLoad()
   loadScan = math.max(0, loadScan - 1)
   if loadScan == 0 and next(queued) then FlushQueued() end
+  if loadScan == 0 then scanFrames, scanTokens = nil, nil end
   -- Grid rebuilds that waited for this hold (BlizzardAuraDisplay.lua, DrainPending).
   if loadScan == 0 and Display.ResumeGridDrain then Display.ResumeGridDrain() end
 end
@@ -4779,10 +4955,14 @@ local function SizeFlowNormal(region, normal, g, group)
   -- content is off limits in combat. A member that first loads in combat (an
   -- "In Combat" load condition) must be sized now, or its centred shadow is
   -- measured from a 1x1 frame and the row centres wrongly until the next fight.
-  if (normal.homeWidth ~= width or normal.homeHeight ~= height) and not Display.StandLocked(normal) then
-    normal.home:SetSize(width, height)
-    if normal.stand then flow.start:SetSize(width, height); flow.startSize = {width, height} end
-    normal.homeWidth, normal.homeHeight = width, height
+  if normal.homeWidth ~= width or normal.homeHeight ~= height then
+    if not Display.StandLocked(normal) then
+      normal.home:SetSize(width, height)
+      if normal.stand then flow.start:SetSize(width, height); flow.startSize = {width, height} end
+      normal.homeWidth, normal.homeHeight = width, height
+    elseif layingOut then
+      afterCombat[layingOut] = true
+    end
   end
   if g.shadow then
     if not flow.shadowStart then
@@ -4809,7 +4989,10 @@ end
 function PlaceNormalRegion(region, normal, origin, x, y, originPoint)
   local g = normal.flow.growth
   if not g then return end
-  if Busy(region) then return end
+  if Busy(region) then
+    if layingOut then afterCombat[layingOut] = true end
+    return
+  end
   if WeakAuras.IsOptionsOpen() then
     if normal.stand and not Display.StandLocked(normal) then
       SetShown(normal.flow.start, false)
@@ -4821,7 +5004,8 @@ function PlaceNormalRegion(region, normal, origin, x, y, originPoint)
     return
   end
   if normal.stand and normal.stand.active then
-    if not Display.StandLocked(normal) then SetShown(normal.flow.start, true) end
+    if not Display.StandLocked(normal) then SetShown(normal.flow.start, true)
+    elseif layingOut and not normal.flow.start:IsShown() then afterCombat[layingOut] = true end
     region:SetOffset(0, 0)
     region:SetAnchor("BOTTOMRIGHT", UIParent, "TOPLEFT")
     return
@@ -4870,6 +5054,8 @@ end
 function Display.RetireCloneFlow(region)
   local normal = region and region.flowNormal
   if not normal then return true end
+  -- A pooled clone may next serve an unrelated display outside this row.
+  normal.sizedGroup, normal.sizedGrowth, normal.sizedData = nil, nil, nil
   if not normal.active and not normal.retiring and not normal.stand then
     -- A layout edit can detach a secure stand before the clone retires.
     local ok, done = pcall(Display.FinishDetachedStands, region)
@@ -4886,6 +5072,7 @@ end
 
 function Display.AnchorFlowNormal(data, region, anchorParent, anchorPoint)
   local normal = region.flowNormal
+  if normal then normal.sizedGroup, normal.sizedGrowth, normal.sizedData = nil, nil, nil end
   local group = Display.FlowNormal(data)
   if not group then
     if normal and normal.active then
@@ -6312,7 +6499,8 @@ do
     local candidates = Display.CandidateFilters(data)
     local ids = candidates and candidates.includeSpellIDs
     if not ids or not next(ids) then return end
-    for k in pairs(candidates) do if k ~= "includeSpellIDs" then return end end
+    -- An unlimited maximum only leaves out auras without a timer (RawCandidateFilters).
+    for k, v in pairs(candidates) do if k ~= "includeSpellIDs" and not (k == "maxDuration" and v == math.huge) then return end end
     return i,t,candidates
   end
 
@@ -6890,7 +7078,8 @@ function Display.RechainFlow(group, exitFrames)
     return
   end
   local combat = InCombatLockdown()
-  if combat then afterCombat[group] = true end
+  layingOut = combat and group or nil
+  if combat then afterCombat[group] = afterCombat[group] or "again" end
   local flows, modernFlows = {}, {}
   local rightPairs
   local g = GROWTH[group.blizzardFlowGrowth] or GROWTH.RIGHT
@@ -6931,10 +7120,20 @@ function Display.RechainFlow(group, exitFrames)
     if flow and flow.centerMember and (flow.growth ~= g or not region:IsShown()) then
       Display.ReleaseCenterMember(flow)
     end
-    if not flow and normal and normal.active and Display.FlowNormal(normal.data) == group then
-      SizeFlowNormal(region, normal, g, group)
-      flow = normal.flow
-      flow.home = normal.home
+    if not flow and normal and normal.active then
+      -- A hidden display takes no part in the row. It is only sized ahead of time, and
+      -- that is done already if nothing about it has changed. Most rows are full of them.
+      local ready = not region:IsShown() and normal.sizedGroup == group and normal.sizedGrowth == g and normal.sizedData == normal.data
+      if ready then
+        local width, height = NormalSize(region, normal.data)
+        ready = width == normal.homeWidth and height == normal.homeHeight
+      end
+      if not ready and Display.FlowNormal(normal.data) == group then
+        SizeFlowNormal(region, normal, g, group)
+        flow = normal.flow
+        flow.home = normal.home
+        normal.sizedGroup, normal.sizedGrowth, normal.sizedData = group, g, normal.data
+      end
     end
     -- A display not yet rebuilt for the group's current growth joins the
     -- chain when its own rebuild runs.
@@ -6953,7 +7152,11 @@ function Display.RechainFlow(group, exitFrames)
           local m = inst and inst.single and inst.single.missing
           if m and (m.rightCell or m.rightPair) then rightPairs = true end
         end
-        if flow.stand then NormalWarning(normal, nil); Display.SyncStandSecure(region, normal); PlaceNormalRegion(region, normal) end
+        if flow.stand then
+          NormalWarning(normal, nil)
+          if Display.SyncStandSecure(region, normal) then afterCombat[group] = true end
+          PlaceNormalRegion(region, normal)
+        end
       elseif g.shadow then
         NormalWarning(normal, L["With Centered growth this display keeps its own position: only icons and texts join a centred row (with the old row layout off, also textures, bars and progress textures)."])
         PlaceNormalRegion(region, normal)
@@ -6961,6 +7164,15 @@ function Display.RechainFlow(group, exitFrames)
         NormalWarning(normal, nil)
         flow.normal = normal
         flows[#flows + 1] = flow
+      end
+    elseif not region:IsShown() and native and native.flow then
+      -- A display that left the row still hangs on the icon of the one before
+      -- it. A fight closes everything that hangs on an icon, so one that comes
+      -- back during a fight could not be placed and stayed away to the end.
+      local left = native.flow
+      local place = left.start and not left.home and not left.content and not left.startPrewired and left.start.faPlace
+      if place and place[2] ~= region and not RestrictedNow() and not Busy(left.start) then
+        PlaceRowPoint(left.start, place[1], region, place[1], 0, 0)
       end
     end
   end
@@ -7184,6 +7396,7 @@ function Display.RechainFlow(group, exitFrames)
       local ok, refreshed, why, kind = pcall(Display.RefreshLocalChainOutputs, region, native.data)
       if not ok then why, refreshed = refreshed, false end
       if refreshed == false then
+        if combat then afterCombat[group] = true end
         return LocalOutputFailure(region, native.data, kind or (Display.FlowChain(native.data) and "main" or "measureChain"), why)
       else
         ClearMeasureOutputWarning(native.data)
@@ -7230,6 +7443,7 @@ function Display.RechainFlow(group, exitFrames)
         end
         previous = flow
       else
+        afterCombat[group] = true
         -- A locked stand keeps its place: the member before it cannot know
         -- its follower sits on its end, nor the stand its own.
         if previous then previous.followerPlaced = false end
@@ -7244,6 +7458,7 @@ function Display.RechainFlow(group, exitFrames)
       lead = lead + math.abs(flow.x) + math.abs(flow.y)
       previous = flow
     elseif combat and flow.stand and Display.StandLocked(flow.normal) then
+      afterCombat[group] = true
       previous = flow
     elseif combat then
       -- The display's own offset (OwnOffset) moves only this display; the
@@ -7306,12 +7521,15 @@ function Display.RechainFlow(group, exitFrames)
       local ask = native and native.chainCommitPending
       if ask then
         native.chainCommitPending = nil
-        if Display.CommitChain(flow.region, ask.instance, ask.pending) == false then again = true end
+        -- An error in one member must not leave committingChains set for the session.
+        local ok, kept = xpcall(Display.CommitChain, geterrorhandler(), flow.region, ask.instance, ask.pending)
+        if ok and kept == false then again = true end
       end
     end
     committingChains = false
     if again then Display.RechainFlow(group) end
   end
+  if not combat and Display.RefreshSpareCells then Display.RefreshSpareCells(members) end
   -- ForeverAuras (dev.82 -> dev.83, Dan's dev.82 combat reload): the shadows
   -- of a Centered row are bound once THIS pass has put everything in place.
   -- FinishApply asks too, but its own pass is deferred to the load batch

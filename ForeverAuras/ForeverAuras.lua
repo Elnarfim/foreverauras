@@ -85,19 +85,19 @@ end
 -- Method-name callbacks (strings) are left to AceTimer; the handle is unchanged.
 do
   local scheduleTimer, scheduleRepeatingTimer = WeakAurasTimers.ScheduleTimer, WeakAurasTimers.ScheduleRepeatingTimer
-  local function StopTimedCallback(...)
-    Private.StopProfileSystem("timer callback")
-    return ...
-  end
+
+
+
+
   local function TimedCallback(func)
     -- Keep the stop callback outside the capture it ends.
     if type(func) ~= "function" or func == WeakAuras.StopProfile then return func end
-    return function(...)
-      if Private.exitTraceActive then return Private.ExitTraceCallback("handler", "AceTimer callback", func, ...) end
-      if not Private.handlerTiming then return func(...) end
-      Private.StartProfileSystem("timer callback")
-      return StopTimedCallback(func(...))
-    end
+    return func
+
+
+
+
+
   end
   -- This callback is shared by all clone deadlines. Its wrapper still checks
   -- the current profiling flags when the timer fires.
@@ -243,10 +243,10 @@ function Private.PrintHelp()
   -- Listed with the other profiling commands; plain text, not localized yet.
   print("/wa unloadall - Unload every aura until the next /reload (nothing is saved)")
   print("/wa unloadgroup <text> - Unload every group or aura whose name contains text until the next /reload (nothing is saved)")
-  print(L["/wa memscan - Print where ForeverAuras' Lua memory sits (saved displays by field, aura environments, live displays, caches)"])
-  print("/wa phitch compact [ms] - Toggle summary-only hitch capture (default 30 ms)")
-  print("/wa phitch [ms] - Toggle hitch capture: report every frame slower than ms (default 30) with the systems and auras that ran in it")
-  print(L["/wa phitch login [ms] [seconds] - Run the hitch capture through the next reload and login, then print the load time and profile"])
+
+
+
+
   print(L["/wa repair - Repair tool"])
   print("/fa cdtest <spell ID> <seconds> - Preview a spell cooldown. Use /fa cdtest off to stop.")
   print(L["/wa trackprint - Toggle the display of a hyperlink in the chat frame when an aura prints a message."])
@@ -280,27 +280,27 @@ function SlashCmdList.WeakAuras(input)
     elseif args[1] == "consumes" then
       if Private.TextCheckConsumes then Private.TextCheckConsumes() end
     elseif Private.TextCheck then Private.TextCheck() end
-  elseif msg == "memscan" then
-    -- ForeverAuras 1.2.4 (Dan's combat-drop hitches): where the addon's Lua memory sits
-    Private.MemoryScan()
+
+
+
   elseif msg == "pfocus" then
     -- ForeverAuras (dev.99): "/fa pfocus <aura name>" breaks one aura's time down in the next profile.
     WeakAuras.ProfileFocus(input:match("^%s*%S+%s+(.-)%s*$"))
-  elseif msg == "exittrace" or msg == "entrytrace" then
-    Private.ExitTraceCommand(args[1], msg)
-  elseif msg == "phitch" then
-    -- Hitch capture: per-frame breakdown of slow frames, optional threshold in ms.
-    -- "/fa phitch login [ms] [seconds]" arms it for the next reload instead.
-    -- "/fa phitch quiet [ms]" keeps the slow frames and prints them when the capture stops.
-    if args[1] == "login" then
-      WeakAuras.ArmLoginHitchCapture(args[2], args[3])
-    elseif args[1] == "compact" then
-      WeakAuras.ToggleHitchCapture(args[2], false, true)
-    elseif args[1] == "quiet" then
-      WeakAuras.ToggleHitchCapture(args[2], true)
-    else
-      WeakAuras.ToggleHitchCapture(args[1])
-    end
+  elseif msg == "exittrace" and (args[1] == "paceon" or args[1] == "paceoff" or args[1] == "paceinfo") then
+    local mode = args[1] == "paceon" and "on" or args[1] == "paceoff" and "off" or "status"
+    local ok, info = pcall(WeakAuras.TrackerPace, mode)
+    prettyPrint(ok and info or "Could not check aura list pacing.")
+  elseif msg == "phitch" or msg == "exittrace" or msg == "entrytrace" or msg == "memscan" or msg == "hunt" or msg == "statusevents" then
+    prettyPrint("This is only in the dev builds.")
+
+
+
+
+
+
+
+
+
   elseif msg == "cells" then
     -- ForeverAuras 1.2.0: row cells are on for every supported row; the
     -- subcommands below are diagnostics (combat fallback, Centered shadow
@@ -391,9 +391,9 @@ function SlashCmdList.WeakAuras(input)
       -- (1.4.6-dev.5, Astra's review, item 7) the remainder is a difference, not an owner
       print(("  all addons together: %.0f MB; the rest of the total is not attributed to any addon (who caused it is not known from this)"):format(listed / 1024))
     end
-  elseif msg == "hunt" then
-    -- ForeverAuras (1.4.6-dev.2): starts or stops the hitch hunt (Private.hunt).
-    Private.hunt.Toggle()
+
+
+
   elseif msg == "pace" then
     -- ForeverAuras (1.4.5-dev.2, Dan's combat-end hitch): "/fa pace <first> <per frame>" sets,
     -- for this session only, how many displays a combat-end load scan loads in its own frame
@@ -408,9 +408,9 @@ function SlashCmdList.WeakAuras(input)
       print("|cff9900ffForeverAuras|r usage: /fa pace <first 0-8> <per frame 1-8>   (the release setting is /fa pace 4 4)")
     end
     print(("|cff9900ffForeverAuras|r combat-end loading: up to %d display(s) in the combat-end frame, then up to %d per frame (until reload)"):format(paced.first, paced.perFrame))
-  elseif msg == "statusevents" then
-    -- ForeverAuras (1.4.4-dev.1): starts, then stops and prints, the health/flag handler capture.
-    if Private.ToggleStatusEventCapture then Private.ToggleStatusEventCapture() end
+
+
+
   elseif msg == "comm" then
     -- ForeverAuras (1.4.3-dev.1, Dan's share-in-chat request): prints whether the
     -- client allows the addon whispers a chat-link transfer needs.
@@ -1224,18 +1224,32 @@ end
 -- A prepared display can still be restricted to a different character class.
 -- Keep full scans, direct editor checks and its class event. Ordinary game
 -- events cannot change the outcome of that mandatory class condition.
-function Private.IndexDisplayLoadEvents(id, load, events)
+function Private.IndexDisplayLoadEvents(id, load, events, data)
+  -- A custom trigger can receive a different event right after a combat or
+  -- encounter transition. Waiting for the next scan can send that event to
+  -- the old display, or lose it completely for the new display.
+  local mode = true
+  for _, entry in ipairs(data and data.triggers or {}) do
+    local t = entry.trigger
+    -- Item and spell ready notifications are one-shot events too.
+    local prototype = t and Private.event_prototypes and Private.event_prototypes[t.event]
+    if t and (t.type == "event" or t.type == "combatlog" or prototype and prototype.timedrequired
+      or t.type == "custom" and (t.custom_type == "event" or t.custom_type == "stateupdate" and t.check ~= "update")) then
+      mode = {}
+      break
+    end
+  end
   for _, eventData in pairs(loadEvents) do eventData[id] = nil end
   local foreign = load and load.use_class_and_spec == true
     and Private.SingleLoadClassMismatch(load, select(2, UnitClass("player")))
   for event in pairs(events) do
     if not foreign or event == "PLAYER_TALENT_UPDATE" then
       loadEvents[event] = loadEvents[event] or {}
-      loadEvents[event][id] = true
+      loadEvents[event][id] = mode
     end
   end
   loadEvents.SCAN_ALL = loadEvents.SCAN_ALL or {}
-  loadEvents.SCAN_ALL[id] = true
+  loadEvents.SCAN_ALL[id] = mode
 end
 
 -- Used for the load function, could be simplified a bit
@@ -1640,8 +1654,12 @@ function Private.PrintLoadProfile()
   prettyPrint(("Prepare %s, add %s, load events %s, load displays %s (Aura (Modern) build %s)."):format(ms(Sum(profile.prepare)),
     ms(Sum(profile.add)), ms(profile.loadEvents), ms(profile.resume), ms(Sum(profile.modern))))
   if profile.deferred then
-    prettyPrint(("Aura (Modern) displays built after login: %s over %d frames."):format(ms(profile.deferred), profile.deferredFrames or 0))
+    local waiting = not profile.deferredDone and Private.BlizzardAuraDisplay.CountPending() or 0
+    prettyPrint(("Aura (Modern) displays built after login: %s over %d frames, %s."):format(ms(profile.deferred), profile.deferredFrames or 0,
+      profile.deferredDone and ("the last one %s after the login"):format(ms(profile.deferredTook)) or ("%d still waiting"):format(waiting)))
   end
+
+
   local totals = {}
   for _, key in ipairs({"prepare", "add", "modern"}) do
     for id, value in pairs(profile[key]) do totals[id] = (totals[id] or 0) + value end
@@ -1802,7 +1820,7 @@ loadedFrame:SetScript("OnEvent", function(self, event, ...)
       -- Stored in SavedVariables so it can be changed by the user if they find it necessary
       db.login_squelch_time = db.login_squelch_time or 10;
       -- An armed login hitch capture (/fa phitch login) starts here, before any aura work.
-      if Private.StartLoginHitchCapture then Private.StartLoginHitchCapture() end
+
 
       -- Deprecated fields with *lots* of data, clear them out
       db.iconCache = nil;
@@ -1863,6 +1881,10 @@ loadedFrame:SetScript("OnEvent", function(self, event, ...)
     in_loading_screen = true;
   elseif(event == "LOADING_SCREEN_DISABLED") then
     in_loading_screen = false;
+    -- What was loaded meanwhile is built quickly (BlizzardAuraDisplay.lua).
+    if loginFinished and Private.BlizzardAuraDisplay and Private.BlizzardAuraDisplay.SettleBuilds then
+      Private.BlizzardAuraDisplay.SettleBuilds()
+    end
   else
     local callback
     if(event == "PLAYER_ENTERING_WORLD") then
@@ -1934,6 +1956,9 @@ function Private.Pause()
       Private.UpdatedTriggerState(id)
     end
   end
+
+  -- The rows of a spell tracker that got no OnHide, because the interface is hidden.
+  if Private.BlizzardAuraDisplay and Private.BlizzardAuraDisplay.ParkHiddenRows then Private.BlizzardAuraDisplay.ParkHiddenRows() end
 
   paused = true;
 end
@@ -2159,6 +2184,30 @@ local sessionExcluded = {}
 -- scan would be (the error handler), and the half-made regions it left
 -- are dropped, so the load that follows makes them again from nothing
 -- instead of finding a frame and skipping the rest (rc.38 review).
+-- Whether a display that is not loaded could load right here, in a fight for
+-- example, and is not set aside for the session.
+function Private.CanLoadHere(id)
+  return loaded[id] == false and not sessionExcluded[id] and not sessionUnloaded
+end
+-- Whether a display can only load in instances other than the one the player is
+-- in: every place in its Player Location ID(s) is an instance (i2981). Getting
+-- there takes a loading screen, and the load scan after it asks again. Until
+-- then nothing is made ahead of time for it. A raid pack has dozens of such
+-- displays, and one for the whole raid makes a list for each of 40 members.
+do
+  local places = {}
+  function Private.LoadsInOtherInstance(load, instanceId)
+    if not load or not load.use_zoneIds or type(load.zoneIds) ~= "string" then return false end
+    -- Read with the parser of the load condition itself, once per saved text.
+    local place = places[load.zoneIds]
+    if not place then
+      place = Private.ExecEnv.ParseZoneCheck(load.zoneIds)
+      places[load.zoneIds] = place
+    end
+    return next(place.instanceIds) ~= nil and not next(place.zoneIds) and not next(place.zoneGroupIds)
+      and not next(place.areaNames) and not (instanceId and place.instanceIds[instanceId])
+  end
+end
 local prewarm, prewarmFrame = {}, nil
 local PREWARM_BUDGET = 2 -- ms per frame
 local function DropHalfMadeRegions(ids)
@@ -2203,10 +2252,15 @@ local function PrewarmRegions()
   local started = debugprofilestop()
   for id in pairs(prewarm) do
     prewarm[id] = nil
-    if WeakAuras.GetData(id) and not WeakAuras.GetRegion(id) and loaded[id] == false
+    if WeakAuras.GetData(id) and loaded[id] == false
       and not sessionExcluded[id] and not sessionUnloaded then
+      local region = WeakAuras.GetRegion(id)
       Private.StartProfileSystem("load: prewarm regions")
-      PrewarmOne(id)
+      if not region then PrewarmOne(id)
+      elseif Private.BlizzardAuraDisplay.ListsShort(region) then
+        -- The group has grown since its lists were made (TopUp below).
+        xpcall(Private.BlizzardAuraDisplay.TopUp, geterrorhandler(), region, WeakAuras.GetData(id))
+      end
       Private.StopProfileSystem("load: prewarm regions")
     end
     if debugprofilestop() - started > PREWARM_BUDGET then return end
@@ -2225,6 +2279,41 @@ local function QueuePrewarm(id)
     end)
   end
   if not InCombatLockdown() then prewarmFrame:Show() else prewarmFrame:RegisterEvent("PLAYER_REGEN_ENABLED") end
+end
+-- ForeverAuras (memory): lists for a group are prepared for its size, not for 40
+-- members (ReserveTotal). When it grows, the displays that are not loaded get more
+-- of them here, a little per frame and out of combat, so that one that loads in the
+-- next fight has a list for everybody. The others grow by themselves (RefreshUnits).
+do
+  local toppedUp, waiting = 5, false
+  local watcher = CreateFrame("Frame")
+  local function TopUp()
+    waiting = false
+    local display = Private.BlizzardAuraDisplay
+    local members = display.PreparedMembers()
+    -- A short fight can cancel the old reserve. Re-arm on shrink so
+    -- returning to a previous size still fills dormant displays.
+    if members <= toppedUp then toppedUp = members; return end
+    if InCombatLockdown() then watcher:RegisterEvent("PLAYER_REGEN_ENABLED") return end
+    toppedUp = members
+    for id, entry in pairs(Private.regions) do
+      local region = entry.region
+      if region and region.blizzardAuraDisplay and display.ListsShort(region) then
+        -- A loaded display only gets a queue, which has a budget of its own.
+        if region.blizzardAuraDisplay.active then display.TopUp(region, WeakAuras.GetData(id))
+        elseif loaded[id] == false then QueuePrewarm(id) end
+      end
+    end
+  end
+  watcher:RegisterEvent("GROUP_ROSTER_UPDATE")
+  watcher:RegisterEvent("PLAYER_ENTERING_WORLD")
+  watcher:SetScript("OnEvent", function(self, event)
+    if event == "PLAYER_REGEN_ENABLED" then self:UnregisterEvent(event) end
+    -- A raid that forms changes many times within a second.
+    if waiting then return end
+    waiting = true
+    C_Timer.After(1, TopUp)
+  end)
 end
 
 -- ForeverAuras: /fa loadmem. While set, the scan below records each
@@ -2300,7 +2389,294 @@ Private.pacedLoads = {
   queue = {}, queued = {}, head = 1,
   owed = {},      -- id -> list of {n = count, event, arguments...}
   args = nil, scheduled = false, running = false,
+  putOff = {},    -- load scans that wait for the frame after a fight (PutOff)
+  leaving = {}, leave = {}, leaveHead = 1,  -- displays that wait to be unloaded
+  loadCost = {}, unloadCost = {},           -- id -> ms it took the last time (Run)
 }
+
+-- ForeverAuras: nothing is loaded or unloaded in the very frame a fight or an
+-- encounter ends in. That frame has the game's own work and that of every other
+-- addon to do. The scan runs in the next frame, where it only decides, and the
+-- frames after that unload and then load a few displays each. The state at that
+-- moment counts, so after a quick new pull there is nothing to do at all.
+-- A display that listens to the event itself is asked at once, as before. It would
+-- otherwise answer to the end of a fight it is only loaded for.
+function Private.pacedLoads.PutOff(toCheck, event, ...)
+  local paced = Private.pacedLoads
+  if toCheck or paced.running or paced.deciding or paced.fixed then return false end
+  if event == "ENCOUNTER_END" then
+    DestroyEncounterTable()
+  elseif InCombatLockdown() then
+    return false
+  elseif event == "WA_SECRET_STATE_UPDATE" then
+    if WeakAuras.IsSecretStateActive() then return false end
+  elseif event ~= "PLAYER_REGEN_ENABLED"
+      and not (paced.putOffAt == GetTime() and (event == "UNIT_FLAGS" or event == "PLAYER_FLAGS_CHANGED")) then
+    return false
+  end
+  local all = loadEvents[event]
+  if not all or not next(all) then return true end
+  local now, first
+  -- This covers both sides of the load change, even if the display was
+  -- not loaded when the current event arrived.
+  for id, mode in pairs(all) do
+    if mode ~= true and not sessionExcluded[id] then
+      if loaded[id] or not mode[1] then
+        now = now or {}
+        now[id] = true
+      else
+        -- The event that makes the display eligible is also a one-shot. It is decided
+        -- now that the display is to load, and that it is owed this event. Then a new
+        -- pull before its turn cannot take the event away (Deliver).
+        if mode[event] then first = first or {}; first[id] = true end
+        -- These game events are still registered. Only bring the display
+        -- forward if one actually arrives before its turn.
+        paced.watch = paced.watch or {}
+        for e in pairs(mode) do
+          if e ~= 1 then
+            local ids = paced.watch[e] or {}
+            ids[id] = true
+            paced.watch[e] = ids
+          end
+        end
+      end
+    end
+  end
+  for id in pairs(Private.EventListeners(event) or {}) do
+    if all[id] then now = now or {}; now[id] = true end
+  end
+  local args = {n = select("#", ...) + 1, asked = first, checked = now, event, ...}
+  if now or first then
+    -- One scan for both kinds. Those of the second only get their place in the queue.
+    local both = now or first
+    if now and first then
+      both = {}
+      for id in pairs(now) do both[id] = true end
+      for id in pairs(first) do both[id] = true end
+    end
+    paced.deciding, paced.later, paced.laterArgs = "listeners", first, first and {n = args.n, event, ...}
+    xpcall(Private.ScanForLoads, geterrorhandler(), both, event, ...)
+    paced.deciding, paced.later, paced.laterArgs = nil, nil, nil
+  end
+  paced.putOffAt = GetTime()
+  for index, entry in ipairs(paced.putOff) do
+    if entry[1] == event then paced.putOff[index] = args; return true end
+  end
+  paced.putOff[#paced.putOff + 1] = args
+  if #paced.putOff == 1 then C_Timer.After(0, paced.Decide) end
+  return true
+end
+
+-- The events a fight, an encounter or a restriction starts with.
+function Private.pacedLoads.Starts(event)
+  return event == "PLAYER_REGEN_DISABLED" or event == "ENCOUNTER_START"
+    or event == "WA_SECRET_STATE_UPDATE" and WeakAuras.IsSecretStateActive()
+end
+
+-- What still waits to be unloaded, or to be decided on, when one of them comes is
+-- checked with it and goes now if it has to go. A frame later the client can have closed
+-- the aura lists, and the place a display had in its row would stay empty for the whole
+-- fight. Nothing is added unless the last fight ended a moment ago.
+function Private.pacedLoads.WithLeaving(toCheck, event)
+  local paced = Private.pacedLoads
+  if paced.running or paced.deciding or paced.fixed or not next(paced.leaving) and #paced.putOff == 0
+    or not paced.Starts(event) then return toCheck, false end
+  local all = {}
+  for id in pairs(toCheck or {}) do all[id] = true end
+  for id in pairs(paced.leaving) do all[id] = true end
+  for _, args in ipairs(paced.putOff) do
+    for id in pairs(loadEvents[args[1]] or {}) do
+      if loaded[id] then all[id] = true end
+    end
+  end
+  return all, true
+end
+
+-- The next fight or encounter starts while displays still wait that are owed an event
+-- they listen to. They load for it now, hear it, and the scan that follows unloads them.
+function Private.pacedLoads.Deliver(event)
+  local paced = Private.pacedLoads
+  if #paced.queue == 0 or paced.running or paced.deciding or paced.settling or paced.inScan or WeakAuras.IsPaused()
+    or not event then return end
+  -- Another condition can change before the promised listener is loaded.
+  -- Deliver only to affected listeners before that scan can erase their debt.
+  local starts = paced.Starts(event)
+  local relevant = loadEvents[event]
+  if not starts and not relevant then return end
+  local now
+  for i = paced.head, #paced.queue do
+    local id = paced.queue[i]
+    local mode, owed = loadEvents.SCAN_ALL and loadEvents.SCAN_ALL[id], paced.owed[id]
+    if (starts or relevant[id]) and paced.queued[id] and not loaded[id] and type(mode) == "table" and owed and WeakAuras.GetData(id) then
+      for _, args in ipairs(owed) do
+        if mode[args[1]] then now = now or {}; now[id] = true; break end
+      end
+    end
+  end
+  if not now then return end
+  local rows = Private.BlizzardAuraDisplay
+  if rows.BeginFlowLoad then rows.BeginFlowLoad() end
+  paced.running = true
+  xpcall(function()
+    for id in pairs(now) do
+      paced.queued[id] = nil
+      Private.EnsureRegion(id)
+      loaded[id] = true
+    end
+    Private.LoadDisplays(now)
+    Private.FinishLoadUnload()
+  end, geterrorhandler())
+  paced.running = false
+  if rows.EndFlowLoad then rows.EndFlowLoad() end
+end
+
+-- Keep the event names of one-shot listeners when they unload. The
+-- registration survives and IndexDisplayLoadEvents resets this on edits.
+function Private.pacedLoads.Remember(id, plain, units)
+  local mode = loadEvents.SCAN_ALL and loadEvents.SCAN_ALL[id]
+  if not mode or mode == true or not (plain or units) then return end
+  wipe(mode)
+  for e in pairs(plain or {}) do mode[e] = true end
+  for _, set in pairs(units or {}) do
+    for e in pairs(set) do mode[e] = true end
+  end
+  mode[1] = true
+end
+
+-- Run before dispatch looks up its listeners. A single event must
+-- neither wake unrelated displays nor be replayed a second time.
+function Private.pacedLoads.BeforeEvent(event)
+  local paced = Private.pacedLoads
+  local ids = paced.watch and paced.watch[event]
+  if not ids or paced.running or paced.deciding or paced.refreshing or paced.inScan or WeakAuras.IsPaused() then return end
+  -- The edge that queued these listeners is already carried by Owe.
+  -- If another event follows first, it will collect that edge below.
+  local carried
+  if paced.putOffAt == GetTime() and not event:match("^UNIT_") and not Private.UnitEventList[event] then
+    for _, args in ipairs(paced.putOff) do
+      if args[1] == event then carried = loadEvents[event]; break end
+    end
+  end
+  paced.watch[event] = nil
+  local now
+  for id in pairs(ids) do
+    if not loaded[id] and not (carried and carried[id]) and (paced.queued[id] or #paced.putOff > 0) then
+      now = now or {}
+      now[id] = true
+      paced.queued[id] = nil
+      for _, args in ipairs(paced.putOff) do
+        if args[1] ~= event and loadEvents[args[1]] and loadEvents[args[1]][id] then paced.Owe(id,args) end
+      end
+    end
+  end
+  if now then
+    paced.refreshing = true
+    xpcall(Private.ScanForLoads, geterrorhandler(), now)
+    paced.refreshing = nil
+  end
+end
+
+-- The scans that were put off. They queue what has to be unloaded or loaded.
+function Private.pacedLoads.Decide()
+  local paced = Private.pacedLoads
+  if not paced.settling then
+    -- Never in the frame of the event itself.
+    if #paced.putOff > 0 and paced.putOffAt == GetTime() then C_Timer.After(0, paced.Decide); return end
+    -- What a fight left to do in the aura lists comes first (Display.AfterFight).
+    -- So do displays that were loaded for the event itself (PutOff, Run).
+    if (Private.WorkThisFrame() >= 0.5 or paced.ranAt == GetTime()) and not paced.asked then
+      paced.asked = true
+      C_Timer.After(0, paced.Decide)
+      return
+    end
+  end
+  paced.asked = nil
+  paced.decidedAt = GetTime()
+  local list = paced.putOff
+  paced.putOff = {}
+  for _, args in ipairs(list) do
+    paced.deciding, paced.recheck = "all", args
+    xpcall(Private.ScanForLoads, geterrorhandler(), nil, unpack(args, 1, args.n))
+    paced.deciding, paced.recheck = nil, nil
+  end
+  -- The members of one group go together, as it is laid out once per frame.
+  paced.Sort(paced.leave, paced.leaveHead)
+  paced.Sort(paced.queue, paced.head)
+  if not paced.Busy() then paced.watch = nil end
+end
+
+function Private.pacedLoads.Sort(list, head)
+  local parents, rest = {}, {}
+  for i = head, #list do
+    local data = WeakAuras.GetData(list[i])
+    parents[list[i]] = data and data.parent or ""
+    rest[#rest + 1] = list[i]
+  end
+  table.sort(rest, function(a, b)
+    if parents[a] ~= parents[b] then return parents[a] < parents[b] end
+    return a < b
+  end)
+  for i, id in ipairs(rest) do list[head + i - 1] = id end
+end
+
+-- While there is still something to unload or to load after a fight.
+function Private.pacedLoads.Busy()
+  local paced = Private.pacedLoads
+  return #paced.putOff > 0 or #paced.leave > 0 or #paced.queue > 0
+end
+
+-- What a display takes of the frame, of which it can have 4. The first time that is
+-- a guess: one with lists of the client costs many times what any other does and has
+-- a frame for itself. After that it goes by what it took on this computer, 4 being
+-- 1.2 ms. Members of one group count less, their layout is shared.
+-- Displays of a group that read their auras together also go together. One after the
+-- other would change those lists again and again, or end the sharing.
+function Private.pacedLoads.Weight(id, last, leaving)
+  local paced, data, modern = Private.pacedLoads, WeakAuras.GetData(id), Private.BlizzardAuraDisplay
+  if paced.fixed and not leaving then return 1 end
+  local before = last and data.parent and WeakAuras.GetData(last)
+  local siblings = before and before.parent == data.parent
+  local cost = (leaving and paced.unloadCost or paced.loadCost)[id]
+  cost = cost and math.max(0.5, math.min(paced.perFrame, cost / 0.3))
+  if modern and modern.Enabled and modern.Enabled(data) then
+    if not (modern.SharesReaders and modern.SharesReaders(data)) then return paced.perFrame end
+    if not leaving then return math.max(1, cost or 1) end
+    return siblings and modern.SharesReaders(before) and 0 or paced.perFrame
+  end
+  return cost or siblings and 0.6 or 1
+end
+
+-- What the displays of one frame took, shared out evenly. One that is slow has a frame
+-- for itself the next time and is measured alone then.
+function Private.pacedLoads.Learn(batch, unloads, ms)
+  local paced, n = Private.pacedLoads, 0
+  for _ in pairs(batch) do n = n + 1 end
+  for id in pairs(batch) do (unloads[id] and paced.unloadCost or paced.loadCost)[id] = ms / n end
+end
+
+-- The display stays as it is until its turn comes (Run). Another scan that finds
+-- it should be there after all takes it out again.
+function Private.pacedLoads.Leave(id)
+  local paced = Private.pacedLoads
+  if not paced.leaving[id] then
+    paced.leaving[id] = true
+    paced.leave[#paced.leave + 1] = id
+  end
+
+
+end
+
+-- A display that still waits is edited, renamed or deleted. All that wait have
+-- their turn now, so that it finds the same state as a moment later.
+function Private.pacedLoads.Settle(id)
+  local paced = Private.pacedLoads
+  if not paced.Busy() or paced.running or paced.deciding or paced.settling
+    or #paced.putOff == 0 and not paced.leaving[id] and not paced.queued[id] then return end
+  paced.settling = true
+  paced.Decide()
+  paced.Run()
+  paced.settling = nil
+end
 
 -- Explicit /fa pace settings retain the requested fixed budgets.
 function Private.pacedLoads.OverlapsTracker()
@@ -2312,44 +2688,94 @@ end
 function Private.pacedLoads.Run()
   local paced = Private.pacedLoads
   paced.scheduled = false
-  local batch, count = {}, 0
+  -- Never in the frame of the event itself, nor in the one that decided what to do.
+  if not paced.fixed and not paced.settling and (paced.putOffAt == GetTime() or paced.decidedAt == GetTime()) then
+    paced.scheduled = true
+    C_Timer.After(0, paced.Run)
+    return
+  end
+  -- Something else of the addon had to be done in this frame. That can be so for a
+  -- few frames in a row, not for ever.
+  if not paced.fixed and not paced.settling and Private.WorkThisFrame() >= 1 and (paced.yielded or 0) < 3 then
+    paced.yielded = (paced.yielded or 0) + 1
+    paced.scheduled = true
+    C_Timer.After(0, paced.Run)
+    return
+  end
+  paced.yielded = nil
+  local batch, count, last, unloads = {}, 0, nil, {}
   -- Up to two smaller batches including the initial scan. Each reduced
   -- callback advances by at least two slots or drains the queue, so this
   -- leaves at most four more loads queued and costs at most one extra tick.
-  local limit = paced.perFrame
+  -- On a slow computer each frame takes more, so that it does not last too long.
+  local slow = not paced.fixed and GetTickTime and math.max(1, math.min(4, math.floor(GetTickTime() / 0.01))) or 1
+  local limit = paced.settling and math.huge or paced.perFrame * slow
   if paced.head <= (paced.reducedStart and 1 or 3) and #paced.queue - paced.head >= 3
-    and paced.OverlapsTracker() then
+    and not paced.settling and paced.OverlapsTracker() then
     limit = 2
   end
-  while count < limit and paced.head <= #paced.queue do
+  -- What has to go makes room first. The first one of a frame goes whatever it weighs.
+  while paced.leaveHead <= #paced.leave do
+    local id = paced.leave[paced.leaveHead]
+    if paced.leaving[id] and WeakAuras.GetData(id) then
+      local weight = paced.Weight(id, last, true)
+      if count > 0 and weight > 0 and count + weight > limit then break end
+      batch[id], unloads[id], last = true, true, id
+      count = count + weight
+    end
+    paced.leaving[id] = nil
+    paced.leaveHead = paced.leaveHead + 1
+  end
+  if paced.leaveHead > #paced.leave then
+    wipe(paced.leave)
+    paced.leaveHead = 1
+  end
+  while count < limit and #paced.leave == 0 and paced.head <= #paced.queue do
     local id = paced.queue[paced.head]
-    paced.head = paced.head + 1
     -- Dropped from the set when an earlier scan reached it.
     if paced.queued[id] then
-      paced.queued[id] = nil
       if WeakAuras.GetData(id) then
-        batch[id] = true
-        count = count + 1
+        local weight = paced.Weight(id, last)
+        if count > 0 and count + weight > limit then break end
+        batch[id], last = true, id
+        count = count + weight
       else
         paced.owed[id] = nil
       end
+      paced.queued[id] = nil
     end
+    paced.head = paced.head + 1
   end
   if paced.head > #paced.queue then
     wipe(paced.queue)
     paced.head, paced.reducedStart = 1, nil
   end
   if count > 0 then
+    paced.ranAt = GetTime()
     local args = paced.args or {n = 0}
-    paced.running = true
-    Private.ScanForLoads(batch, unpack(args, 1, args.n))
+    -- What these displays have to show is worked out here and not later in the frame.
+    -- So their group is laid out once and not twice.
+    local rows = Private.BlizzardAuraDisplay
+    local held = rows and rows.BeginFlowLoad and rows.EndFlowLoad and Private.UpdateBuffStates
+    if held then rows.BeginFlowLoad() end
+    paced.running, paced.took = true, 0
+    -- An error may not leave the mark set, nor keep the other displays from loading.
+    xpcall(Private.ScanForLoads, geterrorhandler(), batch, unpack(args, 1, args.n))
     paced.running = false
+    if held then
+      local started = debugprofilestop()
+      xpcall(Private.UpdateBuffStates, geterrorhandler())
+      paced.took = paced.took + debugprofilestop() - started
+      xpcall(rows.EndFlowLoad, geterrorhandler())
+    end
+    if not paced.settling then paced.Learn(batch, unloads, paced.took) end
   end
-  if #paced.queue > 0 then
+  if #paced.queue > 0 or #paced.leave > 0 then
     paced.scheduled = true
     C_Timer.After(0, Private.pacedLoads.Run)
   else
     paced.args = nil
+    if #paced.putOff == 0 then paced.watch = nil end
   end
 end
 
@@ -2357,7 +2783,13 @@ end
 -- kept for the deferred displays. nil for every other scan.
 function Private.pacedLoads.Applies(event, ...)
   local paced = Private.pacedLoads
-  if paced.running or event == nil or paced.events[event] ~= true then return nil end
+  if paced.running or event == nil then return nil end
+  -- The frame that decides (Decide) loads nothing itself, whatever the event.
+  if paced.deciding == "all" then
+    paced.frameAt, paced.frameAccepted, paced.frameLimit = nil, 0, 0
+    return {n = select("#", ...) + 1, event, ...}
+  end
+  if paced.deciding or paced.events[event] ~= true then return nil end
   -- A restriction and a combat scan can arrive in either order. Latch
   -- their common budget before the first admission, even if it admits
   -- nothing or tracker recovery starts or finishes between the scans.
@@ -2375,6 +2807,10 @@ end
 function Private.pacedLoads.Owe(id, args)
   if not args or args.n == 0 then return end
   local paced = Private.pacedLoads
+  -- PutOff already assessed these one-shot listeners at event time. Their
+  -- next load may be valid even though the earlier event did not apply.
+  local prior = paced.recheck or args
+  if prior.asked and prior.asked[id] or prior.checked and prior.checked[id] then return end
   local list = paced.owed[id]
   if not list then list = {}; paced.owed[id] = list end
   local unitEvent = args[1]:match("^UNIT_") or Private.UnitEventList[args[1]]
@@ -2395,12 +2831,12 @@ function Private.pacedLoads.Defer(id, args)
   if not paced.queued[id] then
     -- Later events can replace the queued arguments. The first admission
     -- determines how many smaller callbacks remain for this queue.
-    if #paced.queue == 0 then paced.reducedStart = paced.frameLimit == 2 and paced.first == 4 end
+    if #paced.queue == 0 then paced.reducedStart = paced.frameLimit == 2 and paced.first == 4 or nil end
     paced.queued[id] = true
     paced.queue[#paced.queue + 1] = id
   end
-  if Private.exitTraceActive then Private.ExitTraceAction("defer", id) end
-  Private.HitchCount("display load paced")
+
+
 end
 
 -- Called once by the scan that deferred displays.
@@ -2415,6 +2851,12 @@ end
 
 local scanForLoadsImpl -- shared by event scans and Private.Resume at login
 do -- Scope the load scanner's traversal helpers to this block.
+-- Displays with the same load settings share one generated function
+-- (AuraEnvironment.lua, the function cache). Within one scan it gets the same
+-- arguments each time, so it is asked once and not once per display.
+local spareAnswers, scans = {}, 0
+-- A load flag that is set while a scan runs counts for the rest of it.
+function Private.ForgetLoadAnswers() scans = scans + 1 end
 local function MarkLoadParents(data, parents)
   while data.parent do
     data = WeakAuras.GetData(data.parent)
@@ -2432,8 +2874,17 @@ local function CheckLoadConditions(
     raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty,
     difficultyIndex, affixes)
   local changed, deferred = 0, 0
+  local needsRow
   local shouldBeLoaded, couldBeLoaded, assignedRole
+  -- A scan started from within this one takes a table of its own.
+  local answers = spareAnswers or {}
+  spareAnswers = nil
+  scans = scans + 1
+  local scan = scans
   for id in pairs(toCheck) do
+    -- What that other scan found out or loaded can change the answers. The
+    -- per display measurement (/fa loadmem) wants every call.
+    if scan ~= scans or Private.loadAllocation then wipe(answers); scan = scans end
     local data = WeakAuras.GetData(id)
     if (data and not data.controlledChildren) then
       local loadFunc = loadFuncs[id];
@@ -2453,10 +2904,26 @@ local function CheckLoadConditions(
         -- NONE is an actual game result. Keep an unavailable role distinct.
         assignedRole = ok and not issecretvalue(value) and value or false
       end
-      shouldBeLoaded = not sessionExcluded[id] and loadFunc and loadFunc("ScanForLoads_Auras", inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, assignedRole, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
+      local answer
+      if loadFunc and not sessionExcluded[id] then
+        answer = answers[loadFunc]
+        if answer == nil then
+          answer = loadFunc("ScanForLoads_Auras", inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, assignedRole, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes) or false
+          answers[loadFunc] = answer
+        end
+      end
+      shouldBeLoaded = answer
       -- The options check only distinguishes inactive displays. An eligible display
       -- already has its load state decided, even when it is waiting for its batch.
-      couldBeLoaded = not shouldBeLoaded and loadOpt and loadOpt("ScanForLoads_Auras",   inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, assignedRole, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes)
+      answer = nil
+      if not shouldBeLoaded and loadOpt then
+        answer = answers[loadOpt]
+        if answer == nil then
+          answer = loadOpt("ScanForLoads_Auras",   inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, assignedRole, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes) or false
+          answers[loadOpt] = answer
+        end
+      end
+      couldBeLoaded = answer
       if Private.loadAllocation then
         -- Measured before the row's own table is made (rc.42 review).
         local rowMs, rowKB = debugprofilestop() - rowStart, collectgarbage("count") - rowMem
@@ -2475,15 +2942,59 @@ local function CheckLoadConditions(
       -- waiting is left to its batch by any other scan.
       local pacedAway = false
       if shouldBeLoaded and not loaded[id] then
-        if pacing and accepted >= paced.frameLimit then
+        local over = pacing and accepted >= paced.frameLimit
+        if over and event == "WA_SECRET_STATE_UPDATE" and not paced.deciding then
+          local mode = loadEvents.SCAN_ALL and loadEvents.SCAN_ALL[id]
+          -- Missing icons can tie the next child's anchor to a restricted
+          -- button. Commit affected player rows together on this scan.
+          local display = Private.BlizzardAuraDisplay
+          local group = addonRestrictionsActive and display and display.FlowGroup(data)
+          if group and not group.blizzardFlowFrames and not display.FlowGrid(group)
+             and display.Enabled(data) then
+            local trigger = display.GetTrigger(data)
+            if trigger and trigger.unit == "player" then
+              needsRow = needsRow or {}
+              if needsRow[group] == nil then
+                needsRow[group] = false
+                for _, childID in ipairs(group.controlledChildren or {}) do
+                  local child = WeakAuras.GetData(childID)
+                  local t = child and display.GetTrigger(child)
+                  if t and display.ShowOn(t) == "showOnMissing" then needsRow[group] = true; break end
+                end
+              end
+              if needsRow[group] then over = false end
+            end
+          end
+          if over and type(mode) == "table" then
+            -- A new listener must register before an event can wake it. Once its
+            -- events are known use the existing wake-up path from PutOff.
+            if not mode[1] or mode[event] then
+              over = false
+            else
+              paced.watch = paced.watch or {}
+              for key in pairs(mode) do
+                if key ~= 1 then
+                  local ids = paced.watch[key] or {}
+                  ids[id] = true
+                  paced.watch[key] = ids
+                end
+              end
+            end
+          end
+        end
+        if over then
           pacedAway = true
           deferred = deferred + 1
           paced.Defer(id, pacing)
+        elseif paced.later and paced.later[id] then
+          pacedAway = true
+          deferred = deferred + 1
+          paced.Defer(id, paced.laterArgs)
         elseif waiting and not pacing then
           pacedAway = true
           paced.Owe(id, carried)
-          if Private.exitTraceActive then Private.ExitTraceAction("kept deferred", id) end
-          Private.HitchCount("display load kept paced")
+
+
           if not paced.scheduled then deferred = deferred + 1 end
         elseif waiting then
           paced.queued[id] = nil
@@ -2502,37 +3013,57 @@ local function CheckLoadConditions(
         -- load condition from the regions built for auras loading now; both
         -- counted for /fa phitch ("display loaded", "region created"), and
         -- the scan that loaded it is named in a capture.
-        Private.HitchCount("display loaded")
-        if Private.HitchCounting() then Private.HitchCount("display loaded on " .. tostring(event or "scan")); Private.HitchCount("display loaded: " .. tostring(id)) end
-        if not WeakAuras.GetRegion(id) then Private.HitchCount("region created") end
+
+
+        if not WeakAuras.GetRegion(id) then  end
         Private.StartProfileSystem("load: ensure regions")
-        local trace = Private.exitTraceActive and Private.ExitTraceBegin("ensure region", id)
+        local trace = false
         Private.EnsureRegion(id)
-        if trace then Private.ExitTraceEnd(trace) end
+
         Private.StopProfileSystem("load: ensure regions")
         MarkLoadParents(data, parentsToCheck)
       end
 
-      if((loaded[id] or runtimeActiveDisplays[id]) and not shouldBeLoaded) then
+      -- ForeverAuras: after a fight a display goes when its turn comes (Leave).
+      local stays = false
+      if shouldBeLoaded then
+        paced.leaving[id] = nil
+      elseif (loaded[id] or runtimeActiveDisplays[id]) and (paced.deciding == "all" or paced.leaving[id] and not paced.deciding and not paced.settles) then
+        stays = true
+        paced.Leave(id)
+        deferred = deferred + 1
+      else
+        paced.leaving[id] = nil
+      end
+
+      if((loaded[id] or runtimeActiveDisplays[id]) and not shouldBeLoaded and not stays) then
         toUnload[id] = true;
         changed = changed + 1;
-        Private.HitchCount("display unloaded")
+
         -- ForeverAuras (1.3.6-dev.17, diagnostic, Astra's combat-start question): which displays, capture only
-        if Private.HitchCounting() then Private.HitchCount("display unloaded: " .. tostring(id)) end
+
         MarkLoadParents(data, parentsToCheck)
       end
-      if(shouldBeLoaded and not pacedAway) then
+      if stays then
+        -- Still there and still counted as loaded.
+      elseif(shouldBeLoaded and not pacedAway) then
         loaded[id] = true;
       elseif(couldBeLoaded or pacedAway) then
         loaded[id] = false;
         -- ForeverAuras: its region is made ahead of time (PrewarmRegions);
         -- a paced display's is made when its batch loads it.
-        if not pacedAway and not WeakAuras.GetRegion(id) then QueuePrewarm(id) end
+        -- Only a display that makes its lists ahead of time waits for its instance.
+        -- A spell tracker makes none before it is shown. Its row has to know it
+        -- before a fight, one that is new in there stays away until the end.
+        if not pacedAway and not WeakAuras.GetRegion(id)
+          and (not Private.LoadsInOtherInstance(data.load, instanceId) or Private.BlizzardAuraDisplay.ListsWhenShown(data)) then QueuePrewarm(id) end
       else
         loaded[id] = nil;
       end
     end
   end
+  wipe(answers)
+  spareAnswers = answers
   return changed, deferred
 end
 
@@ -2541,7 +3072,9 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
     return;
   end
 
-  toCheck = toCheck or loadEvents[event or "SCAN_ALL"]
+  -- ForeverAuras: with what the last fight left to unload (WithLeaving).
+  local settles = false
+  if not toCheck then toCheck, settles = Private.pacedLoads.WithLeaving(loadEvents[event or "SCAN_ALL"], event) end
 
   -- PET_BATTLE_CLOSE fires twice at the end of a pet battle. IsInBattle evaluates to TRUE during the
   -- first firing, and FALSE during the second. I am not sure if this check is necessary, but the
@@ -2560,7 +3093,8 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
   if (event == "ENCOUNTER_START") then
     encounter_id = tonumber(arg1)
     CreateEncounterTable(encounter_id)
-  elseif (event == "ENCOUNTER_END") then
+  elseif (event == "ENCOUNTER_END") and not Private.pacedLoads.running and not Private.pacedLoads.deciding then
+    -- ForeverAuras: a paced scan comes later. The next encounter can have started by then (PutOff).
     encounter_id = 0
     DestroyEncounterTable()
   end
@@ -2651,19 +3185,21 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
   -- condition left the memo open, and a stale answer served until the next
   -- scan).
   Private.SpellKnownMemo(true)
+  Private.pacedLoads.settles = settles
   local conditionsOk, changed, deferred = pcall(CheckLoadConditions,
     toCheck, parentsToCheck, event, pacing, accepted, carried, inCombat, alive, inEncounter,
     warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive,
     specId, player, realm, guild, race, faction, effectiveLevel, role, position, group, groupSize,
     raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty,
     difficultyIndex, affixes)
+  Private.pacedLoads.settles = nil
   Private.SpellKnownMemo(false)
   Private.StopProfileSystem("load: conditions")
   if not conditionsOk then error(changed, 0) end
 
   -- ForeverAuras: the deferred displays are re-checked over the next frames.
   if deferred > 0 then
-    Private.pacedLoads.Schedule(pacing or Private.pacedLoads.args)
+    Private.pacedLoads.Schedule(pacing or Private.pacedLoads.laterArgs or Private.pacedLoads.args)
   end
 
   if(changed > 0 and not paused) then
@@ -2679,6 +3215,7 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
       end
     end
     -- Protected so a failing display cannot leave its group suspended.
+    local started = Private.pacedLoads.running and debugprofilestop()
     local ok, err = pcall(function(...)
       Private.StartProfileSystem("load: load displays")
       Private.LoadDisplays(toLoad, event, arg1, ...);
@@ -2693,6 +3230,7 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
     for _, parentRegion in ipairs(suspendedGroups) do
       parentRegion:Resume()
     end
+    if started then Private.pacedLoads.took = (Private.pacedLoads.took or 0) + debugprofilestop() - started end
     if not ok then error(err, 0) end
   end
 
@@ -2760,6 +3298,9 @@ function Private.ScanForLoads(toCheck, event, ...)
     end
     return
   end
+  if not toCheck then Private.pacedLoads.Deliver(event) end
+  if Private.pacedLoads.PutOff(toCheck, event, ...) then return end
+  Private.BeginWork()
   -- Modern Aura Groups re-anchor once for all displays this scan loads or unloads.
   local flow = Private.BlizzardAuraDisplay
   if flow.BeginFlowLoad then flow.BeginFlowLoad() end
@@ -2769,18 +3310,22 @@ function Private.ScanForLoads(toCheck, event, ...)
   -- event handler that started it) is put back when it ends, also when the batch's finishing
   -- work raises an error: during a capture that work is called protected and the same error is
   -- raised again; with no capture it is called exactly as before.
-  local previousCause, previousIsScan = Private.HitchLoadBegin(event or "a scan with no event")
+  local previousCause, previousIsScan = nil
+  local previousScan = Private.pacedLoads.inScan
+  Private.pacedLoads.inScan = true
   local ok, err = pcall(scanForLoadsImpl, toCheck, event, ...)
+  Private.pacedLoads.inScan = previousScan
   if flow.EndFlowLoad then
-    if Private.HitchCounting() then
+    if false then
       local okEnd, errEnd = pcall(flow.EndFlowLoad)
-      Private.HitchLoadEnd(previousCause, previousIsScan)
-      if not okEnd then error(errEnd, 0) end
+
+      if not okEnd then Private.EndWork(); error(errEnd, 0) end
     else
       flow.EndFlowLoad()
     end
   end
-  Private.HitchLoadEnd(previousCause, previousIsScan)
+
+  Private.EndWork()
   if not ok then geterrorhandler()(err) end
 end
 
@@ -2803,6 +3348,7 @@ function ForeverAuras.SetLoadFlag(name, value)
   local set = value and true or nil
   if loadFlags[name] == set then return end
   loadFlags[name] = set
+  Private.ForgetLoadAnswers()
   if loadFlagScanQueued then return end
   loadFlagScanQueued = true
   C_Timer.After(0, function()
@@ -2887,6 +3433,10 @@ end
 function Private.RegisterLoadEvents()
   loadFrame:SetScript("OnEvent", function(frame, event, ...)
     if event == "PLAYER_SPECIALIZATION_CHANGED" and Private.SpecializationEventUnit(...) == "other" then return end
+    -- What the last fight left to do comes before the displays of the next one.
+    -- The frame in which a fight starts or ends. What can wait looks at this.
+    if event == "PLAYER_REGEN_DISABLED" or event == "PLAYER_REGEN_ENABLED" then Private.combatChangedAt = GetTime() end
+    if event == "PLAYER_REGEN_DISABLED" and Private.BlizzardAuraDisplay.AfterFightNow then Private.BlizzardAuraDisplay.AfterFightNow() end
     Private.StartProfileSystem("load");
     Private.ScanForLoads(nil, event, ...)
     Private.StopProfileSystem("load");
@@ -2927,9 +3477,9 @@ function Private.ActivateAuraEnvironmentLifecycle(id)
   runtimeActiveAuraEnvironments[id] = true
   local func = Private.customActionsFunctions[id]["load"]
   if func then
-    local trace = Private.exitTraceActive and Private.ExitTraceBegin("custom On Load", id)
+    local trace = false
     xpcall(func, Private.GetErrorHandlerId(id, "onLoad"))
-    if trace then Private.ExitTraceEnd(trace) end
+
   end
 end
 
@@ -2942,9 +3492,9 @@ function Private.DeactivateAuraEnvironmentLifecycle(id)
   local func = Private.customActionsFunctions[id] and Private.customActionsFunctions[id]["unload"]
   if func then
     Private.ActivateAuraEnvironment(id)
-    local trace = Private.exitTraceActive and Private.ExitTraceBegin("custom On Unload", id)
+    local trace = false
     xpcall(func, Private.GetErrorHandlerId(id, "onUnload"))
-    if trace then Private.ExitTraceEnd(trace) end
+
     Private.ActivateAuraEnvironment(nil)
   end
 end
@@ -2971,6 +3521,11 @@ local function UnloadAll()
     wipe(paced.queue)
     wipe(paced.queued)
     wipe(paced.owed)
+    wipe(paced.putOff)
+    paced.watch = nil
+    wipe(paced.leaving)
+    wipe(paced.leave)
+    paced.leaveHead = 1
     paced.frameAt, paced.frameAccepted, paced.frameLimit = nil, nil, nil
     paced.head, paced.reducedStart = 1, nil
     paced.args = nil
@@ -3079,6 +3634,7 @@ function Private.UnloadAllForSession()
   Private.ResumeAllDynamicGroups(suspended)
   unloadingAllDisplays = false
   sessionUnloaded = true
+  if Private.BlizzardAuraDisplay and Private.BlizzardAuraDisplay.FrameReaderSleep then Private.BlizzardAuraDisplay.FrameReaderSleep() end
   WeakAuras.prettyPrint("All auras unloaded for this session. Type /reload to load them again.")
 end
 
@@ -3121,133 +3677,133 @@ function Private.UnloadGroupsForSession(text)
   WeakAuras.prettyPrint(("Unloaded %d auras (%d matching names) until /reload: %s"):format(count, #groups, names))
 end
 
--- ForeverAuras (1.4.6-dev.2, Dan's combat-change hitch: "is there nothing we can print to see
--- what aura is causing it?"): "/fa hunt". The slow part of those frames is the client's own
--- work, which no Lua timer can bill to an aura. The hunt finds it by trial instead: on each
--- pull one top-level group is left unloaded (session only), the longest frame in the half
--- second after combat starts and after it ends is recorded, and after the fight the group
--- is loaded again and the next one is left out. One pull in each round has everything
--- loaded, as the baseline. "/fa hunt" again stops, loads everything, and prints the groups
--- ordered by how much shorter those frames were without them. All state is on Private.hunt
--- (this file is at Lua's limit of 200 locals); nothing runs unless a hunt is on.
-Private.hunt = {}
-function Private.hunt.Exclude(id, on)
-  local data = id and db.displays[id]
-  if not data then return end
-  local toCheck = {}
-  for child in Private.TraverseLeafsOrAura(data) do
-    sessionExcluded[child.id] = on or nil
-    toCheck[child.id] = true
-  end
-  Private.ScanForLoads(toCheck)
-end
-function Private.hunt.Name(index)
-  return Private.hunt.groups[index] or "(nothing unloaded, baseline)"
-end
-function Private.hunt.Advance()
-  local hunt = Private.hunt
-  if not hunt.active then return end
-  if InCombatLockdown() then hunt.owed = true; return end
-  hunt.owed = nil
-  hunt.Exclude(hunt.groups[hunt.index], false)
-  hunt.index = hunt.index + 1
-  if hunt.index > #hunt.groups then hunt.index = 0; hunt.rounds = hunt.rounds + 1 end
-  hunt.Exclude(hunt.groups[hunt.index], true)
-  print(("|cff9900ffFA hunt|r next pull: without %s (round %d, %d of %d)"):format(hunt.Name(hunt.index), hunt.rounds + 1, hunt.index + 1, #hunt.groups + 1))
-end
-function Private.hunt.Close()
-  local hunt = Private.hunt
-  local kind, worst = hunt.window, hunt.worst
-  hunt.window, hunt.windowUntil = nil, nil
-  hunt.pull = hunt.pull or {}
-  hunt.pull[kind] = worst
-  if kind ~= "finish" then return end
-  local list = hunt.samples[hunt.index]
-  if not list then list = {}; hunt.samples[hunt.index] = list end
-  list[#list + 1] = {start = hunt.pull.start, finish = hunt.pull.finish}
-  print(("|cff9900ffFA hunt|r without %s: combat start %s ms, combat end %.0f ms"):format(hunt.Name(hunt.index),
-    hunt.pull.start and ("%.0f"):format(hunt.pull.start) or "?", hunt.pull.finish))
-  hunt.pull = nil
-  C_Timer.After(1.5, hunt.Advance)
-end
-function Private.hunt.OnUpdate()
-  local hunt = Private.hunt
-  local now = debugprofilestop()
-  local took = now - (hunt.last or now)
-  hunt.last = now
-  if not hunt.window then return end
-  if took > hunt.worst then hunt.worst = took end
-  if GetTime() > hunt.windowUntil then hunt.Close() end
-end
-function Private.hunt.OnEvent(_, event)
-  local hunt = Private.hunt
-  if hunt.window then hunt.Close() end
-  hunt.window = event == "PLAYER_REGEN_DISABLED" and "start" or "finish"
-  hunt.worst, hunt.windowUntil = 0, GetTime() + 0.5
-end
-function Private.hunt.Median(list, key)
-  local values = {}
-  for _, sample in ipairs(list) do if sample[key] then values[#values + 1] = sample[key] end end
-  if #values == 0 then return nil end
-  table.sort(values)
-  return values[math.ceil(#values / 2)]
-end
-function Private.hunt.Report()
-  local hunt = Private.hunt
-  local base = hunt.samples[0] or {}
-  local baseStart, baseFinish = hunt.Median(base, "start"), hunt.Median(base, "finish")
-  print(("|cff9900ffFA hunt|r results. Everything loaded: combat start %s ms, combat end %s ms (%d pulls)"):format(
-    baseStart and ("%.0f"):format(baseStart) or "?", baseFinish and ("%.0f"):format(baseFinish) or "?", #base))
-  local rows = {}
-  for index = 1, #hunt.groups do
-    local list = hunt.samples[index]
-    if list and #list > 0 then
-      local start, finish = hunt.Median(list, "start"), hunt.Median(list, "finish")
-      rows[#rows + 1] = {name = hunt.groups[index], start = start, finish = finish, pulls = #list, total = (start or baseStart or 0) + (finish or baseFinish or 0)}
-    end
-  end
-  table.sort(rows, function(a, b) return a.total < b.total end)
-  for _, row in ipairs(rows) do
-    print(("  without %s: start %s ms, end %s ms (%d pulls)"):format(row.name, row.start and ("%.0f"):format(row.start) or "?",
-      row.finish and ("%.0f"):format(row.finish) or "?", row.pulls))
-  end
-  print("  The groups at the top are the ones whose absence shortened those frames most. One pull each is noisy: two or three rounds are worth more.")
-end
-function Private.hunt.Toggle()
-  local hunt = Private.hunt
-  if hunt.active then
-    if InCombatLockdown() then WeakAuras.prettyPrint("Stop the hunt out of combat.") return end
-    hunt.active = false
-    hunt.frame:SetScript("OnUpdate", nil)
-    hunt.frame:UnregisterAllEvents()
-    hunt.Exclude(hunt.groups[hunt.index], false)
-    hunt.Report()
-    return
-  end
-  if InCombatLockdown() then WeakAuras.prettyPrint("Start the hunt out of combat.") return end
-  if WeakAuras.IsOptionsOpen() then WeakAuras.prettyPrint("Close the options window first.") return end
-  if sessionUnloaded or next(sessionExcluded) then WeakAuras.prettyPrint("Some auras are unloaded for this session. Type /reload first.") return end
-  hunt.groups, hunt.samples, hunt.index, hunt.rounds, hunt.window, hunt.pull, hunt.last, hunt.owed = {}, {}, 0, 0, nil, nil, nil, nil
-  for id, data in pairs(db.displays) do
-    if not data.parent then
-      for child in Private.TraverseLeafsOrAura(data) do
-        if loaded[child.id] ~= nil then hunt.groups[#hunt.groups + 1] = id; break end
-      end
-    end
-  end
-  table.sort(hunt.groups)
-  if #hunt.groups == 0 then WeakAuras.prettyPrint("No loadable groups found.") return end
-  if not hunt.frame then
-    hunt.frame = CreateFrame("Frame")
-    hunt.frame:SetScript("OnEvent", function(...) local h = Private.hunt; if h.active then h.OnEvent(...) end end)
-  end
-  hunt.frame:RegisterEvent("PLAYER_REGEN_DISABLED")
-  hunt.frame:RegisterEvent("PLAYER_REGEN_ENABLED")
-  hunt.frame:SetScript("OnUpdate", hunt.OnUpdate)
-  hunt.active = true
-  print(("|cff9900ffFA hunt|r started with %d top-level groups. Fight as normal: each pull leaves one group unloaded and is measured. A full round is %d pulls. Type /fa hunt again to stop and see the results."):format(#hunt.groups, #hunt.groups + 1))
-  print("|cff9900ffFA hunt|r first pull: everything loaded (baseline)")
-end
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 -- ForeverAuras (1.4.6-dev.4, Dan's combat-change hitch: gone with every aura unloaded, and
 -- memory builds up the same with or without auras): "/fa unloadmodern" and "/fa unloadlegacy"
@@ -3280,10 +3836,10 @@ end
 
 function Private.LoadDisplays(toLoad, ...)
   for id in pairs(toLoad) do
-    if Private.exitTraceActive then
-      Private.ExitTraceAction(Private.pacedLoads.running and "paced load" or "load", id)
-    end
-    local trace = Private.exitTraceActive and Private.ExitTraceBegin("load setup", id)
+
+
+
+    local trace = false
     loadingDisplays[id] = true
     runtimeActiveDisplays[id] = true
     local uid = WeakAuras.GetData(id).uid
@@ -3300,7 +3856,7 @@ function Private.LoadDisplays(toLoad, ...)
       WeakAuras.prettyPrint(L["Debug Logging enabled for '%s'"]:format(id))
       Private.DebugLog.Print(uid, L["Aura loaded"])
     end
-    if trace then Private.ExitTraceEnd(trace) end
+
   end
   for index, triggerSystem in pairs(triggerSystems) do
     -- Profiling breakdown per trigger system (no cost unless profiling runs).
@@ -3311,24 +3867,36 @@ function Private.LoadDisplays(toLoad, ...)
   end
   Private.StartProfileSystem("load: environments")
   for id in pairs(toLoad) do
-    local trace = Private.exitTraceActive and Private.ExitTraceBegin("load environment", id)
+    local trace = false
     loadingDisplays[id] = nil
     EnsureAuraEnvironmentLifecycle(id)
-    if trace then Private.ExitTraceEnd(trace) end
+
   end
   Private.StopProfileSystem("load: environments")
 end
 
+do
+local faWithoutLists = setmetatable({}, {__mode = "kv"})
+
 function Private.UnloadDisplays(toUnload, ...)
   for id in pairs(toUnload) do
-    if Private.exitTraceActive then Private.ExitTraceAction("unload", id) end
+
     local wasActive = runtimeActiveDisplays[id]
     runtimeActiveDisplays[id] = nil
 
+    -- Release cancels an unfinished reserve. Hand it back to the
+    -- budgeted prewarm pass even if the group never changes again.
+    -- PrewarmRegions checks eligibility and whether more are needed.
+    if wasActive and loaded[id] == false then
+      local region = Private.regions[id] and Private.regions[id].region
+      local native = region and region.blizzardAuraDisplay
+      if native and native.instanceQueue and native.instanceQueue.background then QueuePrewarm(id) end
+    end
+
     if wasActive then
-      local trace = Private.exitTraceActive and Private.ExitTraceBegin("unload environment", id)
+      local trace = false
       Private.DeactivateAuraEnvironmentLifecycle(id)
-      if trace then Private.ExitTraceEnd(trace) end
+
     end
   end
   for _, triggerSystem in pairs(triggerSystems) do
@@ -3336,7 +3904,7 @@ function Private.UnloadDisplays(toUnload, ...)
   end
 
   for id in pairs(toUnload) do
-    local trace = Private.exitTraceActive and Private.ExitTraceBegin("unload cleanup", id)
+    local trace = false
     if triggerState[id] then
       for i = 1, triggerState[id].numTriggers do
         if (triggerState[id][i]) then
@@ -3358,8 +3926,18 @@ function Private.UnloadDisplays(toUnload, ...)
     local uid = WeakAuras.GetData(id).uid
     Private.UnloadConditions(uid)
 
-    Private.BlizzardAuraDisplay.Release(Private.regions[id].region)
-    Private.regions[id].region:Collapse();
+    -- ForeverAuras: a display without an Aura (Modern) trigger has no lists to let go. It
+    -- goes through all of that once, for what an earlier version of it may have left, and
+    -- not each time. A fight starts with dozens of such displays unloading.
+    local region, modern, data = Private.regions[id].region, Private.BlizzardAuraDisplay, WeakAuras.GetData(id)
+    if region.blizzardAuraDisplay or modern.Enabled(data) then
+      faWithoutLists[region] = nil
+      modern.Release(region)
+    elseif faWithoutLists[region] ~= data then
+      modern.Release(region)
+      faWithoutLists[region] = data
+    end
+    region:Collapse();
     Private.CollapseAllClones(id);
 
     -- Even though auras are collapsed, their finish animation can be running
@@ -3369,8 +3947,10 @@ function Private.UnloadDisplays(toUnload, ...)
         Private.CancelAnimation(region, true, true, true, true, true, true)
       end
     end
-    if trace then Private.ExitTraceEnd(trace) end
+
   end
+end
+
 end
 
 function Private.FinishLoadUnload()
@@ -3403,6 +3983,7 @@ end
 
 ---@private
 function WeakAuras.Delete(data)
+  Private.pacedLoads.Settle(data.id)
   local sharedDisplay = Private.BlizzardAuraDisplay
   if sharedDisplay and sharedDisplay.SharedRowBeforeEdit then sharedDisplay.SharedRowBeforeEdit(data) end
   Private.TimeMachine:DestroyTheUniverse(data.id)
@@ -3507,6 +4088,7 @@ function WeakAuras.Delete(data)
 end
 
 function WeakAuras.Rename(data, newid)
+  Private.pacedLoads.Settle(data.id)
   local sharedDisplay = Private.BlizzardAuraDisplay
   if sharedDisplay and sharedDisplay.SharedRowBeforeEdit then sharedDisplay.SharedRowBeforeEdit(data) end
   -- Remove existing regions before Add() rebuilds them later in this function.
@@ -4625,7 +5207,7 @@ function pAdd(data, simpleChange)
       end
 
       local loadFuncStr, events, needsOptionsPass = ConstructFunction(load_prototype, data.load);
-      Private.IndexDisplayLoadEvents(id, data.load, events)
+      Private.IndexDisplayLoadEvents(id, data.load, events, data)
       local loadForOptionsFuncStr = needsOptionsPass and ConstructFunction(load_prototype, data.load, true) or loadFuncStr;
       local loadFunc = Private.LoadFunction(loadFuncStr, id);
       local loadForOptionsFunc = Private.LoadFunction(loadForOptionsFuncStr, id);
@@ -4748,6 +5330,7 @@ function Private.RestoreImportedRowMember(data, plans)
 end
 
 function WeakAuras.Add(data, simpleChange)
+  if data.id then Private.pacedLoads.Settle(data.id) end
   Private.TimeMachine:DestroyTheUniverse(data.id)
   Private.Add(data, simpleChange)
 end
@@ -4768,7 +5351,7 @@ function WeakAuras.UpdateLoadConditions(data)
   local optionsStr = needsOptionsPass and ConstructFunction(load_prototype, data.load, true) or loadFuncStr
   loadFuncs[id] = Private.LoadFunction(loadFuncStr, id)
   loadFuncsForOptions[id] = Private.LoadFunction(optionsStr, id)
-  Private.IndexDisplayLoadEvents(id, data.load, events)
+  Private.IndexDisplayLoadEvents(id, data.load, events, data)
   db.displays[id] = data
   -- "Not in combat" may have been set or cleared: the secure combat-hide driver
   -- (RegionPrototype.lua) follows it on the region and every clone.
@@ -6065,7 +6648,7 @@ local function SetFrameLevelIfChanged(frame, level, id)
   if not frame.GetFrameLevel or frame:GetFrameLevel() ~= level then
     frame:SetFrameLevel(level)
     -- Counted per display for /fa phitch, to see which displays re-level.
-    if Private.HitchCount then Private.HitchCount("SetFrameLevel " .. tostring(id)) end
+
   end
 end
 
@@ -7936,7 +8519,7 @@ function Private.AnchorFrame(data, region, parent, force)
     end
     if region:GetParent() ~= wantParent then
       xpcall(region.SetParent, Private.GetErrorHandlerId(data.id, L["Anchoring"]), region, wantParent);
-      if Private.HitchCount then Private.HitchCount("region SetParent") end
+
     end
     local flowClip = Private.BlizzardAuraDisplay.FlowClipParent and Private.BlizzardAuraDisplay.FlowClipParent(data, region)
     if flowClip and region:GetParent() ~= flowClip then region:SetParent(flowClip) end
@@ -7960,7 +8543,7 @@ function Private.AnchorFrame(data, region, parent, force)
     local wantStrata = data.frameStrata == 1 and region:GetParent():GetFrameStrata() or Private.frame_strata_types[data.frameStrata]
     if wantStrata and region:GetFrameStrata() ~= wantStrata then
       region:SetFrameStrata(wantStrata);
-      if Private.HitchCount then Private.HitchCount("region SetFrameStrata") end
+
     end
     Private.ApplyFrameLevel(region)
     anchorFrameDeferred[data.id] = nil

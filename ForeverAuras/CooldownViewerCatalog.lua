@@ -451,7 +451,7 @@ function Private.CDMCatalog(previous)
     for _, id in ipairs(C_CooldownViewer.GetCooldownViewerCategorySet(category, true) or {}) do
       if Number(id) then
         local info = C_CooldownViewer.GetCooldownViewerCooldownInfo(id)
-        Private.HitchCount("cdm: info read from client (catalog)")
+
         if info then
           local arranged = layout and layout[id]
           local placement = arranged and Number(arranged.category)
@@ -501,7 +501,7 @@ function Private.CDMCatalog(previous)
             end
             if why then
               same = false
-              Private.HitchCount("cdm catalog: replaced because " .. why)
+
             end
           end
         end
@@ -512,13 +512,13 @@ function Private.CDMCatalog(previous)
     local count = 0
     for _ in pairs(previous) do count = count + 1 end
     same = count == n
-    if not same then Private.HitchCount("cdm catalog: replaced because entry gone") end
+
   end
   if same then
     for slot = 1, n do scanInfos[slot] = nil end
     Private.cdmIncompleteCatalogs[previous] = incomplete or nil
     Private.cdmNoLayoutCatalogs[previous] = noLayout or nil
-    Private.HitchCount("cdm catalog: unchanged, kept")
+
     return previous
   end
   local catalog = {}
@@ -538,7 +538,7 @@ function Private.CDMCatalog(previous)
   end
   -- The scan's references are not kept past the build.
   for slot = 1, n do scanInfos[slot] = nil end
-  Private.HitchCount(previous and "cdm catalog: changed, replaced" or "cdm catalog: built")
+
   return catalog
 end
 

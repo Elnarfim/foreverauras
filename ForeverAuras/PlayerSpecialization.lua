@@ -160,15 +160,15 @@ local function TalentPoints(trace)
 end
 
 local function SpecializationPoints()
-  if not (Private.HitchCounting and Private.HitchCounting() and Private.StartProfileSystem
-    and Private.StopProfileSystem and Private.HitchCount) then return TalentPoints() end
+  if not (false
+) then return TalentPoints() end
   local trace = {nodes=0}
   Private.StartProfileSystem("specialization talent points")
   local ok, points = pcall(TalentPoints,trace)
   Private.StopProfileSystem("specialization talent points")
   -- Pinned with the shift diagnostics even on crowded frames. The event
   -- which invalidated the specialization cache can also be unrelated to form.
-  Private.HitchCount("shapeshift: specialization trait node reads (all causes)",trace.nodes)
+
   if not ok then error(points,0) end
   return points
 end

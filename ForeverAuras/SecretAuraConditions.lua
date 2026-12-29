@@ -137,8 +137,8 @@ local function TextProperty(data, property, kind)
     if channel then return "sub." .. index .. ".text_color", channel end
   end
 end
--- "Remaining Time < X" may also turn on a Glow element: SecretAuraSingle.lua
--- draws it as a glow that opens when X seconds are left (Display.LateGlowSpec).
+-- "Remaining Time" may also switch a Glow element: SecretAuraSingle.lua draws
+-- it in a clip that opens and closes at those seconds (Display.TimedGlows).
 local function IsGlowProperty(data, property)
   local index = property and property:match("^sub%.(%d+)%.glow$")
   local element = index and data.subRegions and data.subRegions[tonumber(index)]
@@ -169,7 +169,9 @@ end
 -- setting; Blizzard shows it during the pandemic window once
 -- StyleNativeConditionIndicators registers it.
 function Display.PandemicGlowHolder(native, data, index, frame)
-  if not PandemicGlow(data, index) then return end
+  -- An editor sample shows a glow for a stretch of Remaining Time the same way,
+  -- by its own six seconds (UpdateConditionPreview).
+  if not PandemicGlow(data, index) and not (native.timedSample and (Display.TimedGlows(data) or {})[index]) then return end
   native.pandemicGlowFrames = native.pandemicGlowFrames or {}
   local holder = native.pandemicGlowFrames[index]
   if not holder then
@@ -180,8 +182,10 @@ function Display.PandemicGlowHolder(native, data, index, frame)
   holder:ClearAllPoints()
   holder:SetAllPoints(Display.Box(native))
   holder:SetFrameLevel(frame:GetFrameLevel() + 1)
-  -- Hidden until the window (or the preview sample) shows it.
-  holder:Hide()
+  -- Hidden until the window shows it. A sample keeps it shown and fades it
+  -- (UpdateConditionPreview): a glow built in a hidden frame plays its flipbook
+  -- as the whole sprite sheet (TimedGlowHolder).
+  holder:SetShown(native.preview == true)
   native.pandemicGlows = native.pandemicGlows or {}
   native.pandemicGlows[index] = holder
   return holder
@@ -232,6 +236,18 @@ function Display.NativeConditionAllowsProperty(data, check, property)
   end
   if kind then return indicatorProperties[property] == true end
   return not indicatorProperties[property]
+end
+-- Whether an ordinary check (another trigger, a global condition) can change
+-- this property on an Aura (Modern) display: the looks PropertyType knows, the
+-- elements the addon draws itself, and the whole display's alpha and place
+-- where it is not drawn on other frames. Every other setting only reaches the
+-- region, which draws nothing here, so the editor does not offer it.
+function Display.OrdinaryCheckReaches(data, property)
+  if Display.IsDetachedProperty(data, property) or Display.IsNativeConditionProperty(data, property) or conditionActions[property] then return true end
+  local anchor = Display.FrameAnchorType(data)
+  -- On unit frames only the look of a missing aura fades with the display.
+  if property == "alpha" then return anchor ~= "UNITFRAME" or Display.NeedsMissing(Display.GetTrigger(data)) end
+  return (property == "xOffsetRelative" or property == "yOffsetRelative") and anchor ~= "UNITFRAME" and anchor ~= "NAMEPLATE"
 end
 -- True when an "Aura Missing" condition turns Desaturate on for the icon drawn
 -- while the aura is missing.
@@ -612,15 +628,26 @@ function Display.ValidateConditions(data)
         return L["Aura (Modern) type conditions support = and !=."]
       end
       for _, change in ipairs(condition.changes or {}) do
-        if kind == "faAuraRemaining" and IsGlowProperty(data, change.property)
-          and (condition.check.op ~= "<" or change.value ~= true) then
-          return L["A Remaining Time glow condition must use < and turn the glow on."]
-        end
         if kind == "faAuraPandemic" and IsGlowProperty(data, change.property) then
-          if change.value ~= true then return L["An In Pandemic Window glow condition must turn the glow on."] end
+          local index = tonumber(change.property:match("%d+"))
+          -- A box not ticked yet changes nothing: the aura stays in sight while
+          -- the condition is put together.
+          if change.value ~= true and data.subRegions[index].glow then return L["An In Pandemic Window glow condition must turn the glow on."] end
           -- One glow follows one timer: Remaining Time's clip or the pandemic frame.
-          local _, _, lateIndex = Display.LateGlowSpec(data, Display.GetTrigger(data))
-          if lateIndex and change.property == "sub." .. lateIndex .. ".glow" then
+          -- Only the first timed glow was ever refused for it. A later one with
+          -- both was drawn, so it stays drawn, and its time wins (TimedGlowHolder).
+          -- Beside a Remaining Time filter an icon draws both (EnsureRemaining).
+          local trigger = Display.GetTrigger(data)
+          local _, _, first = Display.LateGlowSpec(data, trigger)
+          for _, other in ipairs(not (data.regionType == "icon" and Display.RemainingWindow(trigger)) and data.conditions or {}) do
+            if not other.linked and (Display.RemainingBelowCheck(data, other.check) or Display.RemainingAboveCheck(data, other.check)) then
+              for _, entry in ipairs(other.changes or {}) do
+                if IsGlowProperty(data, entry.property) then first = tonumber(entry.property:match("%d+")); break end
+              end
+              break
+            end
+          end
+          if change.value == true and first == index then
             return L["A Glow can follow Remaining Time or the pandemic window, not both."]
           end
         end
@@ -642,6 +669,9 @@ function Display.ValidateConditions(data)
       return 'Use another trigger or a global condition. Aura (Modern) does not expose aura state to conditions.'
     end
   end
+  if select(3, Display.TimedGlows(data)) then
+    return L["A Glow can be lit for one stretch of Remaining Time. Add a second Glow for the other one."]
+  end
 end
 
 -- ForeverAuras (dev.58): the one test for "a condition prepares this element's
@@ -651,7 +681,8 @@ end
 local function ConditionPrepares(data, condition, change)
   local index, key = (change.property or ''):match('^sub%.(%d+)%.(.+)$')
   index = tonumber(index)
-  if index and not Display.IsDetachedProperty(data, change.property) and (key == 'glow' or key == 'text_visible') and PropertyType(data, change.property) then
+  -- A glow's box that is not ticked yet lights nothing, in the editor's sample neither.
+  if index and not Display.IsDetachedProperty(data, change.property) and (key == 'glow' and change.value == true or key == 'text_visible') and PropertyType(data, change.property) then
     return index, key
   end
 end
@@ -716,29 +747,31 @@ local function ApplyProperty(button, data, property, value, overrides, setup)
     index = tonumber(index)
     local entry = button.sharedElements and button.sharedElements[index]
     if not entry then return end
-    if key == 'text_color' and entry.text then entry.text:SetTextColor(unpack(value))
-    elseif (key == 'text_visible' or key == 'text_alpha') and entry.text then
+    -- Beside a time filter or a timed glow the cooldown's numbers draw the
+    -- countdown (HandOffCountdown), and the text itself is hidden.
+    local text = entry.countdownNumbers or entry.text
+    if key == 'text_color' and text then text:SetTextColor(unpack(value))
+    elseif (key == 'text_visible' or key == 'text_alpha') and text then
       local prefix = 'sub.' .. index .. '.'
       local visible = overrides[prefix .. 'text_visible']
       if visible == nil then visible = data.subRegions[index].text_visible ~= false end
       local alpha = overrides[prefix .. 'text_alpha'] or data.subRegions[index].text_alpha or 1
-      entry.text:SetAlpha(visible and alpha or 0)
+      text:SetAlpha(visible and alpha or 0)
     elseif key == 'text_text' and entry.text then entry.text:SetText((value:gsub('%%%%', '%%')))
-    elseif key == 'text_fontSize' and entry.text then SetFontSize(entry.text, value)
-    elseif (key == 'text_anchorXOffset' or key == 'text_anchorYOffset') and entry.text then
+    elseif key == 'text_fontSize' and text then SetFontSize(text, value)
+    elseif (key == 'text_anchorXOffset' or key == 'text_anchorYOffset') and text then
       if data.regionType == "aurabar" then
         -- Reapply the same bar inset from public settings, including the other axis.
         local element, prefix = data.subRegions[index], 'sub.' .. index .. '.'
-        local text = entry.barCountdownNumbers or entry.text
         text:ClearAllPoints()
         Display.SetBarPoint(text, button, data, element.text_selfPoint, element.anchor_point or "CENTER",
           overrides[prefix .. 'text_anchorXOffset'] or element.text_anchorXOffset or element.anchorXOffset or 0,
           overrides[prefix .. 'text_anchorYOffset'] or element.text_anchorYOffset or element.anchorYOffset or 0)
         return
       end
-      local point, target, relativePoint, x, y = entry.text:GetPoint(1)
-      entry.text:ClearAllPoints()
-      entry.text:SetPoint(point, target, relativePoint, key == 'text_anchorXOffset' and value or x, key == 'text_anchorYOffset' and value or y)
+      local point, target, relativePoint, x, y = text:GetPoint(1)
+      text:ClearAllPoints()
+      text:SetPoint(point, target, relativePoint, key == 'text_anchorXOffset' and value or x, key == 'text_anchorYOffset' and value or y)
     elseif key == 'glow' then
       local frame = entry.elementFrames and entry.elementFrames.glow
       if frame then frame:SetAlpha(value and 1 or 0) end
@@ -750,7 +783,8 @@ local function ApplyProperty(button, data, property, value, overrides, setup)
     end
   elseif property == 'color' then
     if data.regionType == 'text' then
-      if button.mainText then button.mainText:SetTextColor(unpack(value)) end
+      local text = button.mainCountdownNumbers or button.mainText
+      if text then text:SetTextColor(unpack(value)) end
     elseif data.regionType == 'texture' then
       if button.plainTexture then button.plainTexture.texture:SetVertexColor(unpack(value)) end
     else (button.bothFilters and button.bothPicture or button.icon):SetVertexColor(unpack(value)) end
@@ -795,10 +829,11 @@ local function ApplyProperty(button, data, property, value, overrides, setup)
   elseif property == 'cooldownSwipe' then button.cooldown:SetDrawSwipe(value)
   elseif property == 'cooldownEdge' then button.cooldown:SetDrawEdge(value)
   elseif property == 'cooldownTextDisabled' then
-    button.cooldown:SetHideCountdownNumbers(value)
+    -- Numbers that draw the %p text (HandOffCountdown) are not the cooldown's own: hiding them here lost the countdown.
+    if button.countdownDefaultNumbers or not button.countdownTextHolder then button.cooldown:SetHideCountdownNumbers(value) end
     -- Default numbers have their own holder; handed-off %p text keeps its formatter and visibility.
     if button.countdownDefaultNumbers and button.countdownTextHolder then button.countdownTextHolder:SetShown(not value) end
-  elseif property == 'fontSize' and button.mainText then SetFontSize(button.mainText, value)
+  elseif property == 'fontSize' and button.mainText then SetFontSize(button.mainCountdownNumbers or button.mainText, value)
   elseif property == 'displayText' and button.mainText then button.mainText:SetText((value:gsub('%%%%', '%%'))) end
 end
 
@@ -1060,9 +1095,9 @@ function Display.RefreshConditionAppearance(region)
   if not native or not native.active then return end
   -- A gate that changed while access was denied: the buttons' set-up look.
   -- (1.4.6-dev.9/10, capture only) the repaints that were attempted, by display (counted before the work: not proof it completed)
-  if region.secretAuraPresentDirty then Private.HitchOp("owed look restyle attempted", native.data and native.data.id); Display.RestyleButtons(region) end
+  if region.secretAuraPresentDirty then  Display.RestyleButtons(region) end
   if not region.secretAuraConditionValues or not region.secretAuraConditionDirty then return end
-  Private.HitchOp("owed condition repaint attempted", native.data and native.data.id)
+
   region.secretAuraConditionDirty = nil
   for _, instance in ipairs(native.instances) do
     for _, button in ipairs(instance.buttons) do
@@ -1124,9 +1159,10 @@ function Display.StyleNativeConditionIndicators(native, data)
   native.conditionData = native.preview and data or nil
   -- Glows turned on by "In Pandemic Window" (Display.PandemicGlowHolder):
   -- Blizzard shows their frames during the window; previews use the sample.
-  for _, holder in pairs(native.pandemicGlows or {}) do
+  local timed = native.timedSample and Display.TimedGlows(data) or {}
+  for index, holder in pairs(native.pandemicGlows or {}) do
     if native.preview then
-      native.conditionPreview[#native.conditionPreview + 1] = {texture = holder, kind = "faAuraPandemic"}
+      native.conditionPreview[#native.conditionPreview + 1] = {texture = holder, holder = true, kind = timed[index] and "faAuraRemaining" or "faAuraPandemic", glow = timed[index]}
     elseif button.AddPandemicRegion then
       button:AddPandemicRegion(holder)
     end
@@ -1283,6 +1319,7 @@ function Display.UpdateConditionPreview(native, data, remaining)
       or entry.kind == "faAuraDispel" and (entry.value == "Magic") == (entry.equal ~= false)
       or entry.kind == "faAuraNotStealable" and helpful
       or entry.kind == "faAuraPandemic" and remaining <= 1.8 and remaining > 0
-    entry.texture:SetShown(show == true)
+      or entry.kind == "faAuraRemaining" and entry.glow.from and remaining >= math.min(entry.glow.from, 5) and remaining < (entry.glow.to or math.huge)
+    if entry.holder then entry.texture:SetAlpha(show == true and 1 or 0) else entry.texture:SetShown(show == true) end
   end
 end

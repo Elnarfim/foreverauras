@@ -152,7 +152,7 @@ function ReadSpellCooldownInfo(spellID, counter)
   if not base then base = NewSpellBase(spellID) end
   local info = C_Spell.GetSpellCooldown(spellID)
   base.rawInfo, base.rawGeneration = info, cacheGeneration
-  Private.HitchCount(counter)
+
   return info
 end
 
@@ -198,7 +198,7 @@ local function ReadSpellCooldownVariant(spellID, track, showGCD, showLossOfContr
     if base and base.timerOwed then entry.generation = 0 end
     entry.present = base ~= nil and FillSpellCooldownData(entry.data, base, spellID, track, showGCD, showLossOfControl)
   else
-    Private.HitchCount("cooldown data reused")   -- (dev.104) a second request this frame, no client query
+       -- (dev.104) a second request this frame, no client query
   end
   if not entry.present then return end
   return entry.data, freshGeneration, nil, readyGeneration
@@ -224,10 +224,10 @@ end
 function Private.GetCachedSpellCooldownInfo(spellID)
   local base = baseCache[spellID]
   if cooldownCacheFrame == GetTime() and base and base.generation == cacheGeneration and base.valid then
-    Private.HitchCount("cooldown info reused")
+
     return base.info
   end
-  Private.HitchCount("cooldown info query")   -- the fallback's own client query
+     -- the fallback's own client query
   return C_Spell.GetSpellCooldown(spellID)
 end
 
@@ -240,7 +240,7 @@ function ReadSpellBase(spellID, wantFreshGCD, readinessOnly)
     if base.timerOwed and not readinessOnly then
       base.cooldown = C_Spell.GetSpellCooldownDuration(spellID, true)
       base.timerOwed = nil
-      Private.HitchCount("cooldown base query", 1)
+
       return base, nil, base.cooldown and cacheGeneration
     end
     return base.valid and base or nil
@@ -252,12 +252,12 @@ function ReadSpellBase(spellID, wantFreshGCD, readinessOnly)
   if rawAvailable then
     -- The GCD sweep or the displayed wand comparison already read the raw clock.
     info = base.rawInfo
-    Private.HitchCount("cooldown raw info shared")
-    Private.HitchCount("cooldown base query", 1)
+
+
   else
     info = C_Spell.GetSpellCooldown(spellID)
     if spellID == 5019 then base.rawInfo, base.rawGeneration = info, cacheGeneration end
-    Private.HitchCount("cooldown base query", 2)
+
   end
   local charges = C_Spell.GetSpellCharges(spellID)
   -- (dev.106, Astra's dev.105 review) the cache core's own queries, counted whether or not the spell has
@@ -298,8 +298,8 @@ function ReadSpellBase(spellID, wantFreshGCD, readinessOnly)
     if not issecretvalue(result) then zero = result end
   end
   base.zero = zero
-  Private.HitchCount("cooldown spell read")
-  Private.HitchCount("cooldown base query", charges and 3 or base.timerOwed and 1 or 2)
+
+
   -- The filtered timer is always fresh here. Record where the raw answer
   -- came from before returning its generation. Shoot (5019) also stamps
   -- rawGeneration on a direct read, so that stamp cannot tell us later.

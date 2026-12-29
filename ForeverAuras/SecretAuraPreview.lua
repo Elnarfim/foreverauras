@@ -431,6 +431,8 @@ function Display.ShowPreview(region, data, StyleSample)
     local index = (slot - 1) % count + 1
     local sample = region.secretAuraSamples[slot] or CreateSample(region)
     sample.previewRowOwner = rowOwner or nil
+    -- Its glows follow Remaining Time conditions; an absent aura has no time.
+    sample.timedSample = not missingLook
     region.secretAuraSamples[slot] = sample
     sample.previewUnit = previewUnits[math.floor((slot - 1) / count) + 1]
     local button = sample.button

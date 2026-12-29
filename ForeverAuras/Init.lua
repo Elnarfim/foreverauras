@@ -387,7 +387,7 @@ WeakAuras.normalWidth = 1.3
 WeakAuras.halfWidth = WeakAuras.normalWidth / 2
 WeakAuras.doubleWidth = WeakAuras.normalWidth * 2
 local versionStringFromToc = C_AddOns.GetAddOnMetadata("ForeverAuras", "Version")
-local versionString = "1.4.78"
+local versionString = "1.4.85"
 local buildTime = "2026-12-10"
 
 -- Prerelease labels are case-insensitive; packages use the requested BETA spelling.
@@ -598,112 +598,148 @@ end
 -- scripts and Blizzard hooks that have no profiling of their own. When
 -- profiling is off a wrapped handler costs one extra function call.
 -- Secure and protected frames are never wrapped.
-Private.handlerTiming = false
 
--- Take this snapshot when arming so event handlers can identify an anonymous
--- frame from the existing friendly-name registry without scanning during play.
-function Private.ExitTraceBuildFrameNames()
-  local names = {}
-  for name, frame in pairs(Private.frames) do
-    names[frame] = name
-  end
-  return names
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function Private.TimedAPI()
+  return CreateFrame, hooksecurefunc, function(frame, script, fn) return frame:HookScript(script, fn) end, C_Timer
 end
 
-local function FinishExitCallback(token, ok, ...)
-  Private.ExitTraceEnd(token)
-  if not ok then error((...), 0) end
-  return ...
-end
 
--- A handler can call a nested subsystem that errors before closing its span.
--- Closing our own token restores the enclosing scope before propagating it.
-function Private.ExitTraceCallback(category, name, fn, ...)
-  local token = Private.ExitTraceBegin(category, name)
-  if not token then return fn(...) end
-  return FinishExitCallback(token, pcall(fn, ...))
-end
 
--- Ends the system and passes the handler's return values through.
-local function StopTimed(label, ...)
-  Private.StopProfileSystem(label)
-  return ...
-end
 
--- Wraps fn so that it is timed under label while profiling runs. OnEvent
--- handlers are timed per event; the label is only built while profiling.
-local function Timed(label, fn, script, frame)
-  if type(fn) ~= "function" then return fn end
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+-- For work that comes back in later frames, from a timer or OnUpdate. An error in
+-- it is reported as before. But such a pass would leave its marks set and never be
+-- posted again, or fail in every frame from then on. So failed() puts that right:
+-- it takes the marks off, drops the one job that failed and lets the others go on.
+function Private.Guarded(pass, failed)
   return function(...)
-    local tracing = Private.exitTraceActive
-    if not tracing and not Private.handlerTiming then return fn(...) end
-    local name = label
-    if tracing and frame and Private.exitTraceFrameNames then
-      local frameName = Private.exitTraceFrameNames[frame]
-      if frameName then name = frameName .. " " .. script end
-    end
-    if script == "OnEvent" then
-      local event = select(2, ...)
-      if type(event) == "string" and (not tracing or not issecretvalue(event)) then
-        name = name .. " " .. event
-      end
-    end
-    if tracing then return Private.ExitTraceCallback("handler", name, fn, ...) end
-    Private.StartProfileSystem(name)
-    return StopTimed(name, fn(...))
+    if not xpcall(pass, geterrorhandler(), ...) then failed() end
   end
 end
 
--- Script handlers that are timed; other scripts are passed through untouched.
-local timedScripts = {OnEvent = true, OnUpdate = true, OnShow = true, OnHide = true,
-  OnSizeChanged = true, OnCooldownDone = true, OnFinished = true}
-
-function Private.TimedAPI(label)
-  local frameAPI = CreateFrame
-  local hookAPI = hooksecurefunc
-  -- CreateFrame replacement: the frame's own SetScript and HookScript wrap
-  -- timed scripts. Only plain frames (no template, or BackdropTemplate) get the
-  -- wrapped methods, so frames that Blizzard code also drives (secure buttons,
-  -- tooltips, scroll and other templates) keep the client methods untouched.
-  -- Templates that add no Blizzard-driven scripts; frames made from them are
-  -- wrapped like plain frames.
-  local plainTemplates = {BackdropTemplate = true, BackdropTemplateWeakAuras = true,
-    DisableUntrustedLayoutScriptsTemplate = true, CooldownFrameTemplate = true}
-  local function TimedCreateFrame(frameType, name, parent, template, ...)
-    local frame = frameAPI(frameType, name, parent, template, ...)
-    if template ~= nil and not plainTemplates[template] then return frame end
-    if frame.IsProtected and frame:IsProtected() then return frame end
-    local setScript, hookScript = frame.SetScript, frame.HookScript
-    frame.SetScript = function(self, script, fn, ...)
-      if timedScripts[script] then fn = Timed(label .. " " .. script, fn, script, self) end
-      return setScript(self, script, fn, ...)
-    end
-    frame.HookScript = function(self, script, fn, ...)
-      if timedScripts[script] then fn = Timed(label .. " " .. script, fn, script, self) end
-      return hookScript(self, script, fn, ...)
-    end
-    return frame
+-- ForeverAuras: how long the addon's heavier parts took in this frame, in ms.
+-- The aura lists that take turns leave a busy frame to them (SecretAuraTurns.lua).
+do
+  local at, work, depth, start = nil, 0, 0, 0
+  local function Now()
+    local now = GetTime()
+    -- A part that raised an error did not report its end: every frame starts anew.
+    if at ~= now then at, work, depth = now, 0, 0 end
   end
-  -- hooksecurefunc replacement; the hook is named after the hooked method.
-  local function TimedHook(target, method, fn)
-    if type(target) == "string" then
-      return hookAPI(target, Timed(label .. " hook " .. target, method))
-    end
-    return hookAPI(target, method, Timed(label .. " hook " .. tostring(method), fn))
+  function Private.BeginWork()
+    Now()
+    if depth == 0 then start = debugprofilestop() end
+    depth = depth + 1
   end
-  -- HookScript on frames created elsewhere (Blizzard frames).
-  local function TimedHookScript(frame, script, fn)
-    return frame:HookScript(script, Timed(label .. " " .. script, fn, script, frame))
+  function Private.EndWork()
+    if depth == 0 then return end
+    depth = depth - 1
+    if depth == 0 then work = work + math.max(0, debugprofilestop() - start) end
   end
-  -- C_Timer replacement: callbacks of After, NewTimer and NewTicker are timed
-  -- as "<label> timer"; everything else is the client's C_Timer.
-  local timerLabel = label .. " timer"
-  local TimedTimer = setmetatable({
-    After = function(delay, fn) return C_Timer.After(delay, Timed(timerLabel, fn)) end,
-    NewTimer = function(delay, fn, ...) return C_Timer.NewTimer(delay, Timed(timerLabel, fn), ...) end,
-    NewTicker = function(delay, fn, ...) return C_Timer.NewTicker(delay, Timed(timerLabel, fn), ...) end,
-  }, {__index = C_Timer})
-  return TimedCreateFrame, TimedHook, TimedHookScript, TimedTimer
+  -- running: with the part that is still at it.
+  function Private.WorkThisFrame(running)
+    Now()
+    return work + (running and depth > 0 and math.max(0, debugprofilestop() - start) or 0)
+  end
 end
 
 -- Frames and hooks created by an aura's custom code, timed under the aura's

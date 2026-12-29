@@ -348,7 +348,17 @@ local function modify(parent, region, parentData, data, first)
 
   region.subTextFormatters, region.everyFrameFormatters = Private.CreateFormatters(texts, getter, false, parentData)
 
+  -- A visible text ticks with its display, unless it rests (ConfigureTextUpdate).
+  function region:SubscribeTick()
+    if self.FrameTick and not self.tickRests and self:IsShown() then
+      parent.subRegionEvents:AddSubscriber("FrameTick", region)
+    else
+      parent.subRegionEvents:RemoveSubscriber("FrameTick", region)
+    end
+  end
+
   function region:ConfigureTextUpdate()
+    region.tickRests = nil
     Private.CDMAuraProgress.HideText(region)
     local nativeKind, nativeTrigger = Private.ParseCDMText(region.text_text)
     -- The placeholder's own Time Format settings, for countdowns Blizzard
@@ -585,6 +595,47 @@ local function modify(parent, region, parentData, data, first)
       end
     end
 
+    -- ForeverAuras: a timer text that cannot change before the next state update
+    -- leaves the tick, and comes back with the first state that counts down. A raid
+    -- profile has dozens of such texts, and each was formatted thirty times a second
+    -- to the same result.
+    if FrameTick and timerOnly then
+      local function Rests()
+        local state = parent.state
+        local trigger = state and state.trigger
+        -- A CDM buff trigger's own countdown is looked after by the text's tick, also
+        -- while another trigger draws the display (CDMAuraProgress.lua, UpdateText).
+        if not trigger or parent.cdmBuffTriggerIndex then return nil end
+        -- The client's own list draws the countdown of an Aura (Modern) display. The
+        -- Lua state is a fixed "shown" without a timer (SecretAuraTrigger.lua, SetState).
+        if trigger.type == "secretAura" then return state.progressType == "static" or nil end
+        -- A spell that is ready, or only on the global cooldown, has no countdown of its
+        -- own. The timer in its state is a snapshot: a new cooldown comes with a new state.
+        if trigger.type == "spell" then
+          if Private.ShouldHideDurationText(state) then return true end
+          if not Private.UsesDurationText(state) then return nil end
+          local empty = Private.GetTextDuration(state):IsZero()
+          if not issecretvalue(empty) then return empty or nil end
+          -- The client hides the timer in a fight, but not whether one is running. The
+          -- copy of a timer kept during a wand shot may still count down.
+          -- A requested GCD countdown can run while the GCD-free timer says ready.
+          if state.cdmGCDOnly then return nil end
+          return state.secretCooldown and state.spellCooldownConditionOnCooldown == false
+            and not state.wandAppearanceDuration or nil
+        end
+        return nil
+      end
+      local standard = Update
+      Update = function()
+        local rests = Rests()
+        if rests ~= region.tickRests then
+          region.tickRests = rests
+          region:SubscribeTick()
+        end
+        return standard()
+      end
+    end
+
     region.Update = Update
     region.FrameTick = FrameTick and Private.ThrottledTextTick(FrameTick)
 
@@ -609,11 +660,7 @@ local function modify(parent, region, parentData, data, first)
     else
       parent.subRegionEvents:RemoveSubscriber("Update", region)
     end
-    if visible and self.FrameTick then
-      parent.subRegionEvents:AddSubscriber("FrameTick", region)
-    else
-      parent.subRegionEvents:RemoveSubscriber("FrameTick", region)
-    end
+    self:SubscribeTick()
     -- ForeverAuras 1.2.1 (performance review 2): a text's tick function can
     -- change while it stays subscribed (ChangeText); the display sorts
     -- itself onto the text or the frame queue again (RegionPrototype.lua).
