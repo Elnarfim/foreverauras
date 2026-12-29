@@ -25,3 +25,7 @@ jobs:
 
       - name: Run tests
         run: luajit tests/run.lua
+      
+      # https://github.com/marketplace/actions/wow-secret-lint
+      - name: wow-secret-lint
+        uses: Booyaka101/wow-secret-lint@v1.13.1
