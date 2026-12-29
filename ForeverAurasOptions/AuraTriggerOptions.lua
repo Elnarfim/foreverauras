@@ -99,11 +99,16 @@ function Editor.AddOptions(options, data, triggernum)
     local function Seconds(value)
       return type(value) == "string" and (value:gsub(",", ".")) or value
     end
+    -- Total Duration takes several lengths too: there only a comma right before
+    -- a digit is a decimal comma ("10, 20" are two).
+    local function Lengths(value)
+      return type(value) == "string" and (value:gsub(",(%d)", ".%1")) or value
+    end
     -- Remaining Time heads the Aura Filters section, as it heads Legacy's
     -- Active Aura Filters; like Legacy, only with Show On: Aura(s) Found.
     -- Show On: Aura(s) Gained shows an aura only while new, through its own
-    -- fade; the time and stack gates hide auras through native curves, and the
-    -- two cannot combine, so the gates are hidden (and cleared) with Gained.
+    -- fade. Remaining Time draws an icon outside the faded button, so it is
+    -- hidden (and cleared) with Gained. The other two filters stay.
     local function Gained() return display.RawShowOn(trigger) == "showOnActive" and trigger.secretGained == true end
     local function RemainingHidden() return display.RawShowOn(trigger) ~= "showOnActive" or Gained() end
     options.useRem = {type = "toggle", name = L["Remaining Time"], order = 10.01, width = WeakAuras.normalWidth,
@@ -133,9 +138,12 @@ function Editor.AddOptions(options, data, triggernum)
     options.useRemSpace = {type = "description", name = "", order = 10.04, width = WeakAuras.normalWidth,
       hidden = function() return RemainingHidden() or trigger.secretUseRem end}
     local function ValidSeconds(value)
-      local seconds = tonumber(Seconds(value))
+      local seconds = tonumber(Lengths(value))
       if seconds == 0 and (trigger.debuffType == "HARMFUL" or trigger.debuffType == "HELPFUL")
         and (trigger.secretTotalOperator or "=") == "=" then return true end
+      -- "=" and "~=" also take several lengths and a span.
+      local op = trigger.secretTotalOperator or "="
+      if (op == "=" or op == "~=") and display.ParseLengths(value) then return true end
       if not seconds or seconds <= 0 or seconds ~= seconds or seconds == math.huge then return L["Enter a number of seconds above 0."] end
       return true
     end
@@ -145,7 +153,6 @@ function Editor.AddOptions(options, data, triggernum)
     -- replaces every learned or described duration (glows).
     options.useTotal = {type = "toggle", name = L["Total Duration"], order = 10.05, width = WeakAuras.normalWidth,
       descStyle = "none",
-      hidden = function() return Gained() end,
       get = function() return trigger.secretUseTotal or false end,
       set = function(_, value)
         trigger.secretUseTotal = value or nil
@@ -154,22 +161,21 @@ function Editor.AddOptions(options, data, triggernum)
       end}
     options.totalOperator = {type = "select", name = L["Operator"], order = 10.06, width = WeakAuras.halfWidth,
       descStyle = "none",
-      values = display.totalOperators, sorting = {"=", "<=", ">="},
-      hidden = function() return Gained() or not trigger.secretUseTotal end,
+      values = display.totalOperators, sorting = {"=", "~=", "<=", ">="},
+      hidden = function() return not trigger.secretUseTotal end,
       get = function() return trigger.secretTotalOperator or "=" end,
       set = function(_, value) trigger.secretTotalOperator = value; Save() end}
     options.total = {type = "input", name = L["Total Duration"], order = 10.07, width = WeakAuras.halfWidth,
       descStyle = "none",
-      hidden = function() return Gained() or not trigger.secretUseTotal end,
+      hidden = function() return not trigger.secretUseTotal end,
       validate = function(_, value) return ValidSeconds(value) end,
       get = function() return trigger.secretTotal and tostring(trigger.secretTotal) or "" end,
-      set = function(_, value) trigger.secretTotal = Seconds(value); Save() end}
+      set = function(_, value) trigger.secretTotal = Lengths(value); Save() end}
     options.useTotalSpace = {type = "description", name = "", order = 10.08, width = WeakAuras.normalWidth,
-      hidden = function() return Gained() or trigger.secretUseTotal end}
+      hidden = function() return trigger.secretUseTotal end}
     -- Stack Count: laid out like Total Duration. Blizzard has no stack filter,
     -- so it is drawn by a clip around the display (SecretAuraSingle.lua).
     options.useStacks = {type = "toggle", name = L["Stack Count"], order = 10.085, width = WeakAuras.normalWidth,
-      hidden = function() return Gained() end,
       get = function() return trigger.secretUseStacks or false end,
       set = function(_, value)
         trigger.secretUseStacks = value or nil
@@ -178,11 +184,11 @@ function Editor.AddOptions(options, data, triggernum)
       end}
     options.stacksOperator = {type = "select", name = L["Operator"], order = 10.086, width = WeakAuras.halfWidth,
       values = display.stackOperators, sorting = {"=", ">=", ">", "<=", "<"},
-      hidden = function() return Gained() or not trigger.secretUseStacks end,
+      hidden = function() return not trigger.secretUseStacks end,
       get = function() return trigger.secretStacksOperator or ">=" end,
       set = function(_, value) trigger.secretStacksOperator = value; Save() end}
     options.stacks = {type = "input", name = L["Stack Count"], order = 10.087, width = WeakAuras.halfWidth,
-      hidden = function() return Gained() or not trigger.secretUseStacks end,
+      hidden = function() return not trigger.secretUseStacks end,
       validate = function(_, value)
         local count = tonumber(value)
         if not count or count ~= math.floor(count) or count < 0 or count > display.STACK_LIMIT then
@@ -193,7 +199,7 @@ function Editor.AddOptions(options, data, triggernum)
       get = function() return trigger.secretStacks and tostring(trigger.secretStacks) or "" end,
       set = function(_, value) trigger.secretStacks = tonumber(value); Save() end}
     options.useStacksSpace = {type = "description", name = "", order = 10.088, width = WeakAuras.normalWidth,
-      hidden = function() return Gained() or trigger.secretUseStacks end}
+      hidden = function() return trigger.secretUseStacks end}
     local showOnValues = {showOnActive = L["Aura(s) Found"], showOnGained = L["Aura(s) Gained"], showOnMissing = L["Aura(s) Missing"], showAlways = L["Always"]}
     local zeroBarOptions, zeroBarProblem
     if data.regionType == "aurabar" then
@@ -300,7 +306,7 @@ function Editor.AddOptions(options, data, triggernum)
         if value == "showOnGained" then
           trigger.secretShowOn = nil
           trigger.secretGained = true
-          trigger.secretUseRem, trigger.secretUseTotal, trigger.secretUseStacks = nil, nil, nil
+          trigger.secretUseRem = nil
           if tonumber(trigger.secretGainedSeconds) == nil then trigger.secretGainedSeconds = 1.5 end
         else
           trigger.secretGained = nil

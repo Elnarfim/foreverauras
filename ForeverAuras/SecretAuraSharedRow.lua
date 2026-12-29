@@ -24,7 +24,7 @@ local targetRows, targetEvents = {}, false
 local focusRows, focusEvents = {}, false
 local fixedRows = {target=targetRows, focus=focusRows}
 local petRows, petEvents = {}, false
-local scaleEvents, buildEvents, recoveryEvents = false, false, false
+local scaleEvents, buildEvents, recoveryEvents, fightEvents = false, false, false, false
 local Stop, Commit, UpdateEvents, QueueFlow, SyncFlow, QueueResize, FlushResize
 local nameWatchers, pendingRankUpdates = {}, {}
 local updateScheduled = false
@@ -460,6 +460,10 @@ local function RefreshPet(row)
 end
 
 local function OnEvent(_, event, unit)
+  if event == "PLAYER_REGEN_DISABLED" then
+    Display.FrameReaderFight()
+    if not buildEvents then return end
+  end
   if event == "UNIT_PET" or event == "PLAYER_ENTERING_WORLD" then
     if event == "UNIT_PET" and (issecretvalue(unit) or unit ~= "player") then return end
     for row in pairs(petRows) do
@@ -516,8 +520,9 @@ UpdateEvents = function()
   local needTarget = next(targetRows) ~= nil
   local needFocus = next(focusRows) ~= nil
   local needPet = next(petRows) ~= nil
+  local needFight = needBuild or Display.FrameReaderActive()
   local needWorld = watchWorld or needTarget or needFocus or needRecovery or needPet
-  if scaleEvents == needScale and buildEvents == needBuild and recoveryEvents == needRecovery
+  if scaleEvents == needScale and buildEvents == needBuild and fightEvents == needFight and recoveryEvents == needRecovery
     and worldEvents == needWorld and targetEvents == needTarget and focusEvents == needFocus and petEvents == needPet then return end
   if not events then
     events = CreateFrame("Frame")
@@ -544,7 +549,7 @@ UpdateEvents = function()
     listen("UI_SCALE_CHANGED", needScale)
     listen("DISPLAY_SIZE_CHANGED", needScale)
   end
-  if buildEvents ~= needBuild then listen("PLAYER_REGEN_DISABLED", needBuild) end
+  if fightEvents ~= needFight then listen("PLAYER_REGEN_DISABLED", needFight); fightEvents = needFight end
   if recoveryEvents ~= needRecovery then listen("PLAYER_REGEN_ENABLED", needRecovery) end
   if (buildEvents or recoveryEvents) ~= (needBuild or needRecovery) then
     listen("ADDON_RESTRICTION_STATE_CHANGED", needBuild or needRecovery)
@@ -1755,20 +1760,30 @@ do
       region.faFrameBinding = nil
       if not IsLive(lead) then Display.Release(region) end
     end
+    local alone = IsLive(lead) and ExplicitlyShown(region)
     for _,instance in ipairs(native.instances) do
-      if instance.frameLeadOff or lead.uncertain then
-        if pcall(SetVisible,instance.container,"Auras",true) then
-          instance.frameLeadOff = nil
+      local host = instance.container
+      instance.frameParked = nil
+      if instance.frameLeadOff or instance.frameLeadUnsure then
+        if pcall(SetVisible,host,"Auras",true) then
+          instance.frameLeadOff,instance.frameLeadUnsure = nil,nil
         else
           native.rebuildFresh = true
         end
       end
+      -- A lead that is on screen goes on alone with these lists. Nobody else asks
+      -- for one that was still switched off, or off for the time of a change.
+      if alone and instance.visible and not instance.frameAbandoned and host.faEnabled ~= true
+        and not (pcall(host.SetEnabled,host,true) and host.faEnabled) then native.rebuildFresh = true end
     end
     deferred[row],active[row.group.id] = nil,nil
     for _,m in ipairs(row.list) do
       if m.region and m.region.faFrameReader == row then m.region.faFrameReader = nil end
-      if m.region ~= skip and ((m.joined and m ~= lead) or m.retry or m == lead and native.rebuildFresh) then
-        Display.SharedRowRestore(m.region,m.data)
+      -- One that was only prepared for a fight, on the shared lists, needs lists
+      -- of its own before the next one starts.
+      local prepared = m.region and m ~= lead and not Restricted() and not HasOrdinary(m.region)
+      if m.region ~= skip and ((m.joined and m ~= lead) or m.retry or prepared or m == lead and native.rebuildFresh) then
+        Display.SharedRowRestore(m.region,m.data,prepared)
       end
     end
     UpdateEvents()
@@ -1784,41 +1799,251 @@ do
 
   -- The first group uses the original Auras key. It can sleep independently too.
   -- Disabled groups release their assignments and take no space.
-  local function Toggle(row,m,on)
-    if m.visible == on and not m.owed then return end
-    m.visible,m.owed = on,nil
-    for _,instance in ipairs(row.lead.region.blizzardAuraDisplay.instances) do
-      local primary = m == row.lead
-      local context = instance.frameSelectors and instance.frameSelectors[m.key]
-      if primary and (m.uncertain or (not instance.frameLeadOff) ~= on) or context and context.on ~= on then
-        local h = instance.container
-        if pcall(SetVisible,h,primary and "Auras" or m.key,on) then
-          if primary then instance.frameLeadOff = not on or nil else context.on = on end
+  --
+  -- One display that loads or unloads means a change on the list of every
+  -- player, and each of those lists is read again. When a fight starts or ends
+  -- that can be many displays in one frame. So only what is wanted is noted
+  -- here, and the lists follow from the next frame on, a few per frame. A list
+  -- gets all changes at once and is then read a single time.
+  -- The start of a fight is the exception. The client may refuse these changes
+  -- once the fight is on, so the lists on raid frames are switched in that
+  -- frame, and only the reading takes turns (SecretAuraTurns.lua).
+  local SWITCH_TIME = 0.25
+  local switching, switchQueued, switchRows, fightAt = {}, false, {}, nil
+
+  -- An error in one row would stop the passes over all of them, and their spare
+  -- lists with them (FrameReaderFilling). That row goes back to separate lists
+  -- instead, as after a refused filter.
+  local atRow -- the row that SwitchTick or PrepareTick is working on
+  local function GiveUp(jobs,reason)
+    local row = atRow
+    atRow = nil
+    if not row then return end
+    jobs[row] = nil
+    xpcall(StopFrames,geterrorhandler(),row,nil,reason)
+    return true
+  end
+
+  local function Differs(row,instance,m)
+    if m == row.lead then return instance.frameLeadUnsure or (not instance.frameLeadOff) ~= m.visible end
+    local context = instance.frameSelectors and instance.frameSelectors[m.key]
+    return context and context.on ~= m.visible
+  end
+
+  local function Wanted(row)
+    for _,m in ipairs(row.list) do if m.visible then return true end end
+    return false
+  end
+
+  -- A row with nothing to show keeps its lists on the raid frames, switched off
+  -- as a whole. Their icons go at once, they hear of no event and read nothing.
+  -- Their filters stay as they are, so the next fight has little to change.
+  local function Park(instance,job)
+    if instance.frameParked then return false end
+    instance.frameParked = true
+    local host = instance.container
+    if host.faEnabled ~= false and not (pcall(host.SetEnabled,host,false) and host.faEnabled == false) then
+      instance.frameParked = nil
+      if job then job.refused = true end
+    end
+    return true
+  end
+
+  -- True when this list had something to change.
+  local function SwitchList(row,instance,job)
+    if not Wanted(row) then return Park(instance,job) end
+    local h, changed = instance.container, false
+    -- Each filter that is switched makes the client register the events of the
+    -- list again. While the list is off it has none, so it is switched off for
+    -- the time of several changes.
+    -- One that should be on and is not known to be, after a refused write, is
+    -- asked again.
+    local off = instance.frameParked or instance.visible and h.faEnabled ~= true
+    if not off and h.faEnabled then
+      local count = 0
+      for _,m in ipairs(row.list) do if Differs(row,instance,m) then count = count+1 end end
+      if count > 1 then
+        -- Also after a call that failed: it may be off all the same (Astra), and is
+        -- switched on again below.
+        off = true
+        pcall(h.SetEnabled,h,false)
+      end
+    end
+    for _,m in ipairs(row.list) do
+      if Differs(row,instance,m) then
+        changed = true
+        local on = m.visible
+        local context = m ~= row.lead and instance.frameSelectors[m.key]
+        if pcall(SetVisible,h,context and m.key or "Auras",on) then
+          if context then context.on = on else instance.frameLeadOff,instance.frameLeadUnsure = not on or nil,nil end
         elseif Restricted() or Display.Busy(h) then
-          if primary then m.uncertain = true else context.on = nil end
-          m.owed,deferred[row] = true,true
+          if context then context.on = nil else instance.frameLeadUnsure = true end
+          job.refused = true
         else
           StopFrames(row,nil,"filter toggle refused")
-          return
+          return true
         end
       end
     end
-    if m.owed then UpdateEvents() else m.uncertain = nil end
+    if off then
+      changed, instance.frameParked = true, nil
+      -- It counts as wanted from here on, so every later pass over the units
+      -- asks for it as well (RefreshUnits).
+      if instance.visible and h.faEnabled ~= true and not (pcall(h.SetEnabled,h,true) and h.faEnabled) then job.refused = true end
+    end
+    return changed
+  end
+
+  local SwitchTick
+  local function ScheduleSwitch()
+    if switchQueued or not next(switching) then return end
+    switchQueued = true
+    C_Timer.After(0,SwitchTick)
+  end
+
+  SwitchTick = function()
+    switchQueued = false
+    wipe(switchRows)
+    for row in pairs(switching) do switchRows[#switchRows+1] = row end
+    local now, tick = GetTime(), GetTickTime and GetTickTime() or 0.02
+    for _,row in ipairs(switchRows) do
+      atRow = row
+      local job = switching[row]
+      if job and not (row.dead or row.parked) and not Wanted(row) then
+        -- Nothing left to show, at the end of a fight for example.
+        for _,instance in ipairs(row.lead.region.blizzardAuraDisplay.instances) do Park(instance,job) end
+        job.lists, job.at = {}, 1
+      end
+      if row.dead or row.parked then
+        switching[row] = nil
+      elseif job and (not job.retryAt or now >= job.retryAt) then
+        if not job.lists then
+          -- Lists on a raid frame first, the spare ones after them.
+          job.lists, job.at = {}, 1
+          local instances = row.lead.region.blizzardAuraDisplay.instances
+          for _,instance in ipairs(instances) do if instance.visible then job.lists[#job.lists+1] = instance end end
+          for _,instance in ipairs(instances) do if not instance.visible then job.lists[#job.lists+1] = instance end end
+        end
+        local left = math.max(2,math.ceil((#job.lists-job.at+1)*tick/math.max(tick,job.due-now)))
+        while left > 0 and job.at <= #job.lists and not row.dead do
+          if SwitchList(row,job.lists[job.at],job) then left = left-1 end
+          job.at = job.at+1
+        end
+        if row.dead then
+          switching[row] = nil
+        elseif job.at > #job.lists and job.refused and not job.retried then
+          job.refused, job.retried = nil, true
+          job.retryAt = now + 0.1
+          job.lists = nil
+          job.due = job.retryAt + SWITCH_TIME
+        elseif job.at > #job.lists then
+          switching[row] = nil
+          if job.refused then
+            deferred[row] = true
+            UpdateEvents()
+          end
+        end
+      end
+    end
+    atRow = nil
+    wipe(switchRows)
+    ScheduleSwitch()
+  end
+  SwitchTick = Private.Guarded(SwitchTick,function()
+    switchQueued = false
+    if GiveUp(switching,"switching a filter failed") then ScheduleSwitch() end
+  end)
+
+  local function QueueSwitch(row)
+    local job = switching[row]
+    if job then
+      job.retryAt, job.retried = nil, nil
+      job.lists, job.due = nil, math.max(job.due,GetTime()+SWITCH_TIME/2)
+    else
+      switching[row] = {due=GetTime()+SWITCH_TIME}
+    end
+    ScheduleSwitch()
+  end
+
+  local function SwitchNow(row)
+    local job, spare = switching[row], {}
+    job.retryAt, job.retried = nil, nil
+    local failed
+    for _,instance in ipairs(row.lead.region.blizzardAuraDisplay.instances) do
+      if not instance.visible then
+        spare[#spare+1] = instance
+      else
+        job.refused = nil
+        if SwitchList(row,instance,job) then
+          if row.dead then return end
+          Display.TakeTurn(instance.container)
+          -- A transient refusal at entry needs one more visit. Otherwise
+          -- this list is left out of the follow-up pass until combat ends.
+          if job.refused then
+            failed = failed or {}
+            failed[#failed+1] = instance
+          end
+        end
+      end
+    end
+    if failed then
+      for _,instance in ipairs(spare) do failed[#failed+1] = instance end
+    end
+    job.refused = nil
+    job.lists, job.at = failed or spare, 1
+  end
+
+  -- A fight starts. The load scan can run before this or after it.
+  function Display.FrameReaderFight()
+    fightAt = GetTime()
+    wipe(switchRows)
+    for row in pairs(switching) do switchRows[#switchRows+1] = row end
+    for _,row in ipairs(switchRows) do
+      if switching[row] and not row.dead and not row.parked then SwitchNow(row) end
+    end
+    wipe(switchRows)
+  end
+
+  local function Requeue(row)
+    QueueSwitch(row)
+    if fightAt == GetTime() then SwitchNow(row) end
+  end
+
+  local function Toggle(row,m,on)
+    if m.visible == on then return end
+    m.visible = on
+    Requeue(row)
+  end
+
+  -- Preparing displays that are not loaded, see PrepareNext.
+  local QueuePrepare, SchedulePrepare
+  local preparing, prepareQueued, prepareWaiting = {}, false, false
+  local filling = false -- there are filters to add to lists that exist
+
+  -- The spare lists of a row are not made while that is so, during a fight, or
+  -- while filters are switched after one: each takes the filters of the whole row.
+  -- A list that somebody needs does not wait (reserve.needed in
+  -- BlizzardAuraDisplay.lua).
+  function Display.FrameReaderFilling(region)
+    local row = region.faFrameReader
+    return (filling and next(preparing) or next(switching) or Restricted()) and row and row.lead.region == region and not (row.dead or row.parked or row.asleep)
   end
 
   function Display.FrameReaderOwed()
-    return next(deferred) ~= nil
+    return next(deferred) ~= nil or prepareWaiting
   end
 
   function Display.FrameReaderRetry()
+    if prepareWaiting then
+      prepareWaiting = false
+      SchedulePrepare()
+    end
     for row in pairs(deferred) do
       if row.dead then
         Retire(row)
       else
         deferred[row] = nil
-        for _,m in ipairs(row.list) do
-          if m.owed and not row.dead then Toggle(row,m,m.visible) end
-        end
+        QueueSwitch(row)
       end
     end
   end
@@ -1826,6 +2051,17 @@ do
   local function AnyLive(row,except)
     for _,m in ipairs(row.list) do
       if m ~= except and IsLive(m) then return true end
+    end
+  end
+
+  -- Whether an icon of the row can load again right here, in the next fight
+  -- for example. The lists then stay on the raid frames with everything
+  -- switched off, which costs next to nothing. When the fight starts only the
+  -- filters are switched on, and no list has to be bound or placed.
+  local function Standby(row)
+    for _,m in ipairs(row.list) do
+      if m.region and Private.CanLoadHere(m.data.id) and not (m.data.load and m.data.load.use_never)
+        and WeakAuras.GetData(m.data.id) == m.data then return true end
     end
   end
 
@@ -1838,7 +2074,7 @@ do
     local lead = row.lead
     -- A state driver can hide an icon before ScanForLoads has run.
     if IsLive(lead) and (not hidden or ExplicitlyShown(region)) then return end
-    if not AnyLive(row,lead) or WeakAuras.GetData(lead.data.id) ~= lead.data then return end
+    if not (AnyLive(row,lead) or Standby(row)) or WeakAuras.GetData(lead.data.id) ~= lead.data then return end
     local n = region.blizzardAuraDisplay
     if n and n.active and not n.rebuildFresh and n.data == lead.data then
       region.faFrameBinding = true
@@ -1890,6 +2126,16 @@ do
         Display.SharedRowRestore(m.region,m.data)
       end
     end
+    -- A row that comes back has no list on screen yet. All of them get their
+    -- filters now, before the lead shows them, so that none comes up with what
+    -- was wanted before.
+    local job = switching[row]
+    if job then
+      for _,instance in ipairs(lead.region.blizzardAuraDisplay.instances) do
+        SwitchList(row,instance,job)
+        if row.dead then return end
+      end
+    end
     if not IsLive(lead) then
       lead.region.faFrameBinding = true
       if not lead.region.blizzardAuraDisplay.active then
@@ -1904,12 +2150,14 @@ do
         row.parked,row.asleep = nil,nil
         local lead = row.lead
         local n = lead.region.blizzardAuraDisplay
-        if not AnyLive(row) then
+        if not AnyLive(row) and not Standby(row) then
           row.asleep = true
         elseif n.rebuildFresh or n.data ~= lead.data or (IsLive(lead) and (not n.active or not ExplicitlyShown(lead.region))) then
           StopFrames(row,nil,"reader unavailable on resume")
         else
           SyncFilters(row,false)
+          QueueSwitch(row)
+          QueuePrepare(row)
         end
       end
     end
@@ -1952,7 +2200,8 @@ do
       end,
     })
     context.complete = true
-    if not m.visible then host:SetAuraGroupEnabled(m.key,false); context.on = false end
+    -- On a list that is off anyway the filter stays on, for the next fight.
+    if not m.visible and not instance.frameParked then host:SetAuraGroupEnabled(m.key,false); context.on = false end
     assert(not context.failed and context.count >= math.min(m.cap,10), "incomplete frame selector")
   end
 
@@ -1961,7 +2210,8 @@ do
     if not instance.frameSelectors then
       instance.container:SetAuraGroupLayout("Auras",row.lead.layout)
       instance.frameSelectors = {}
-      if not row.lead.visible then
+      if not Wanted(row) then instance.frameParked = true end
+      if not row.lead.visible and not instance.frameParked then
         instance.container:SetAuraGroupEnabled("Auras",false)
         instance.frameLeadOff = true
       end
@@ -1984,15 +2234,138 @@ do
     end
   end
 
+  -- A display that is not loaded, one for combat only for example, gets its
+  -- filters on the shared lists ahead of time, switched off. Its first load in
+  -- combat then only switches them on. Without that the whole row has to go
+  -- back to separate lists, as nothing can be built there. One display on one
+  -- list at a time, out of combat, within the budget all builds share.
+  local function Unprepared(m)
+    local data = m.data
+    return m.region and not m.joined and Private.loaded[data.id] == false and not (data.load and data.load.use_never)
+      and WeakAuras.GetData(data.id) == data and not HasOrdinary(m.region)
+  end
+
+  -- The lists of members who are there come first, for all displays, so that
+  -- little is missing if a fight starts early. A display is ready as soon as
+  -- every list made so far has its filter. The lead's spare lists that are still
+  -- to come get the filters of all of them when they are made (FrameReaderReserve),
+  -- and they wait until this is done (FrameReaderFilling).
+  local function PrepareNext(row,present)
+    local native = row.lead.region.blizzardAuraDisplay
+    for pass = 1,present and 1 or 2 do
+      for _,m in ipairs(row.list) do
+        if Unprepared(m) then
+          local complete = true
+          for _,instance in ipairs(native.instances) do
+            if not (instance.frameSelectors and instance.frameSelectors[m.key]) then
+              if pass == 2 or instance.visible then
+                m.visible = false
+                InstallFrame(row,instance,m)
+                return true
+              end
+              complete = false
+            end
+          end
+          if complete then
+            m.joined = true
+            row.joined = row.joined+1
+          end
+        end
+      end
+    end
+  end
+
+  -- True while there is more to do right away.
+  local function PrepareStep(row,present)
+    local started = debugprofilestop()
+    local ok, more = pcall(PrepareNext,row,present)
+    Display.FrameBudgetSpend(debugprofilestop()-started)
+    if ok then return more end
+    preparing[row] = nil
+    StopFrames(row,nil,"preparing a display was refused")
+  end
+
+  local PrepareTick
+  SchedulePrepare = function(delay)
+    if prepareQueued or not next(preparing) then return end
+    prepareQueued = true
+    C_Timer.After(delay or 0,PrepareTick)
+  end
+
+  PrepareTick = function()
+    prepareQueued = false
+    if Restricted() then
+      prepareWaiting = next(preparing) ~= nil
+      UpdateEvents()
+      return
+    end
+    local later, busy
+    -- Everybody who is there comes first in every row (pass 1).
+    for pass = 1,2 do
+      for row in pairs(preparing) do
+        atRow = row
+        local n = row.lead.region.blizzardAuraDisplay
+        if row.dead or row.parked or row.asleep then
+          preparing[row] = nil -- a row that comes back asks again
+        elseif not n.active or n.applying or n.rebuildFresh then
+          -- Still being built. After about ten seconds the next load or build asks.
+          if pass == 1 then row.prepareTries = (row.prepareTries or 0)+1 end
+          if (row.prepareTries or 0) > 50 then preparing[row] = nil else later = true end
+        else
+          local more = true
+          while more and Display.SpareBudgetLeft("prepare") > 0 do more = PrepareStep(row,pass == 1) end
+          if more then
+            busy = true
+          elseif pass == 2 then
+            preparing[row] = nil
+          end
+        end
+      end
+    end
+    atRow = nil
+    filling = busy
+    -- A row that is still being built is asked again a little later.
+    SchedulePrepare(later and not busy and 0.2 or 0)
+  end
+  PrepareTick = Private.Guarded(PrepareTick,function()
+    prepareQueued = false
+    -- Not one row's fault: nothing is prepared. The next load or build asks again.
+    if not GiveUp(preparing,"preparing a display failed") then wipe(preparing) end
+    filling = next(preparing) ~= nil
+    SchedulePrepare()
+  end)
+
+  QueuePrepare = function(row)
+    if row.dead or row.parked then return end
+    for _,m in ipairs(row.list) do
+      if Unprepared(m) then
+        preparing[row],row.prepareTries,filling = true,nil,true
+        if not prepareWaiting then SchedulePrepare() end
+        return
+      end
+    end
+  end
+
   local function Join(row, member)
     local lead = row.lead
     local native = lead.region.blizzardAuraDisplay
     assert(native and native.active and native.data == lead.data and not native.rebuildFresh
       and not native.applying and native.instances[1] and (lead.region.faFrameBinding or ExplicitlyShown(lead.region)))
-    member.visible = IsLive(member) and ExplicitlyShown(member.region) or false
-    for _,instance in ipairs(native.instances) do InstallFrame(row,instance,member) end
+    local on = IsLive(member) and ExplicitlyShown(member.region) or false
+    member.visible = on
+    for _,instance in ipairs(native.instances) do
+      -- Some lists can have been prepared already, switched off.
+      local context = instance.frameSelectors and instance.frameSelectors[member.key]
+      if not context then
+        InstallFrame(row,instance,member)
+      elseif context.on ~= on then
+        SetVisible(instance.container,member.key,on)
+        context.on = on
+      end
+    end
     member.joined = true
     row.joined = row.joined+1
+    if on then Requeue(row) end
   end
 
   local function Start(group,region,style)
@@ -2014,8 +2387,51 @@ do
     active[group.id] = row
     row.joined, row.lead.joined, row.lead.visible = 1, true, true
     UpdateEvents()
+    QueuePrepare(row)
     return row
   end
+
+  -- No icon of the row is loaded, but some are prepared for a fight. The first
+  -- one has built its lists by now. They wait on the raid frames, switched off,
+  -- and the others only add their filters to them (PrepareNext).
+  local function StartIdle(row,region,style)
+    if not row.members[region] or HasOrdinary(region) or not Standby(row) then return end
+    for _,m in ipairs(row.list) do
+      if HasOrdinary(m.region) then
+        local n = m.region.blizzardAuraDisplay
+        if row.lead or not n.active or n.data ~= m.data or n.frameSharingStopped or n.rebuildFresh or n.applying or n.probeBuild then return end
+        row.lead = m
+      end
+    end
+    if not row.lead then return end
+    for _,m in ipairs(row.list) do
+      if m.region then WatchMember(m.region) end
+      m.style = style
+    end
+    for _,m in ipairs(row.list) do if m.region then m.region.faFrameReader = row end end
+    active[row.group.id] = row
+    row.joined, row.lead.joined, row.lead.visible = 1, true, false
+    local lead = row.lead.region
+    for _,instance in ipairs(lead.blizzardAuraDisplay.instances) do InstallFrame(row,instance) end
+    UpdateEvents()
+    lead.faFrameBinding = true
+    Display.RefreshUnits(lead)
+    QueuePrepare(row)
+    return true
+  end
+
+  -- Nothing of an idle row can load here any more, after a zone change or
+  -- /fa unloadgroup. Its lists are let go.
+  function Display.FrameReaderSleep()
+    for _,row in pairs(active) do
+      local lead = row.lead.region
+      if lead.faFrameBinding and not (row.dead or row.parked or row.asleep or AnyLive(row) or Standby(row)) then
+        row.asleep,row.waking,lead.faFrameBinding = true,nil,nil
+        Display.Release(lead)
+      end
+    end
+  end
+  Private.callbacks:RegisterCallback("ScanForLoads",Display.FrameReaderSleep)
 
   function Display.FrameReaderTry(group,region,data,style)
     if stopped[group] then return false end
@@ -2024,8 +2440,20 @@ do
     -- Let an active member take the binding, not a dormant placeholder.
     if not row and Private.loaded[data.id] ~= true then
       local plan = Display.FrameReaderPlan(group)
-      if plan and AnyLive(plan) then return true end
-      return false -- no live binding planned, preserve ordinary combat prewarming
+      if plan and AnyLive(plan) then
+        -- With only one member loaded no second one would start the row before the
+        -- next fight, and the lists for the others were all made at the pull.
+        if not Restricted() and not pcall(Start,group,region,style) then
+          StopFrames(active[group.id],region,"configuration refused"); stopped[group]="configuration refused"; return false
+        end
+        return true
+      end
+      if plan and not Restricted() then
+        local ok, started = pcall(StartIdle,plan,region,style)
+        if not ok then StopFrames(active[group.id],region,"configuration refused"); stopped[group]="configuration refused"; return false end
+        if started then return true end
+      end
+      return false -- the first of them builds its lists as usual
     end
     if not row then
       local ok, candidate = pcall(Start,group,region,style)
@@ -2059,6 +2487,7 @@ do
       return
     end
     SyncFilters(row,false)
+    QueuePrepare(row)
   end
 
   function Display.FrameReaderWake(region, data)
@@ -2089,7 +2518,7 @@ do
     local row = region.faFrameReader
     if not row or row.dead or row.parked or row.asleep then return end
     local r = row.lead.region
-    if not AnyLive(row) then
+    if not AnyLive(row) and not Standby(row) then
       row.asleep,row.waking = true,nil
       if r.faFrameBinding then
         r.faFrameBinding = nil
@@ -2108,7 +2537,10 @@ do
       StopFrames(row,region,"display replaced")
       return region.faFrameReader ~= nil
     end
-    if not m.joined and (row.parked or not IsLive(m)) then return true end
+    if not m.joined and (row.parked or not IsLive(m)) then
+      QueuePrepare(row)
+      return true
+    end
     if m ~= row.lead and m.joined then
       if not row.parked and not row.waking then Display.FrameReaderVisibility(region, ExplicitlyShown(region)) end
       return true
@@ -2116,7 +2548,7 @@ do
     return false
   end
 
-  function Display.FrameReaderEdit(data, loadOnly, newRegion)
+  function Display.FrameReaderEdit(data, loadOnly, newRegion, reason)
     if loadOnly or not next(active) then return end
     local entry = Private.regions[data.id]
     local row = active[data.id] or active[data.parent] or entry and entry.region and entry.region.faFrameReader
@@ -2127,9 +2559,10 @@ do
     if newRegion and m and not m.region and m.data == data and entry and entry.region == newRegion and not row.dead then
       WatchMember(newRegion)
       m.region,row.members[newRegion],newRegion.faFrameReader = newRegion,m,row
+      QueuePrepare(row)
       return
     end
-    StopFrames(row,nil,"settings changed")
+    StopFrames(row,nil,reason or "settings changed")
   end
 
   function Display.FrameReaderReset(reason)
@@ -2757,7 +3190,7 @@ function Display.SharedRowFallback(region, data, keepCommitted, reason, style)
     if Display.FrameReaderHolds(region,data) then return true end
     local row = region.faFrameReader
     if row and not row.parked then
-      Display.FrameReaderEdit(data)
+      Display.FrameReaderEdit(data,nil,nil,reason == "restricted build" and "loaded in combat before it was prepared" or nil)
       if region.faFrameReader then return true end
     end
   end
@@ -2810,6 +3243,15 @@ function Display.SharedRowFallback(region, data, keepCommitted, reason, style)
     if reason == "restricted build" then ArmLate(data, region) end
   end
   return HoldWhileRetiring(region, data)
+end
+
+-- Whether a display reads its auras together with others of its group.
+function Display.SharesReaders(data)
+  local entry = Private.regions[data.id]
+  local region = entry and entry.region
+  if not region then return false end
+  local clones = region.faGroupClones
+  return region.faFrameReader ~= nil or owners[region] ~= nil or clones ~= nil and clones.shared ~= nil and clones.shared ~= false
 end
 
 function Display.SharedRowRelease(region)

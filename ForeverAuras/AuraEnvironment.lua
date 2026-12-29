@@ -567,9 +567,9 @@ function Private.ActivateAuraEnvironment(id, cloneId, state, states, onlyConfig)
           else
             previewInitEnvironment = nil
           end
-          local trace = Private.exitTraceActive and Private.ExitTraceBegin("custom Init", id)
+          local trace = false
           xpcall(func, Private.GetErrorHandlerId(id, "init"))
-          if trace then Private.ExitTraceEnd(trace) end
+
           previewInitEnvironment = previous
         end
       end
@@ -840,10 +840,29 @@ local mixins = {
   PlayerLocationMixin = PlayerLocationMixin,
 }
 
+-- Custom code asks here for every global it uses: pairs, UnitExists, its own
+-- aura_env. Few of those names need one of the answers below. The others go
+-- straight to the game, without a dozen comparisons first.
+local global = _G
+local guarded = {
+  _G = true, getglobal = true, DebugPrint = true, C_Timer = true, CreateFrame = true,
+  hooksecurefunc = true, print = true, Private = true,
+}
+for _, names in ipairs({blockedFunctions, blockedTables, overridden, blockedNamespaces}) do
+  for name in pairs(names) do guarded[name] = true end
+end
+
 local env_getglobal_custom
 local exec_env_custom = setmetatable(CopyTable(mixins),
 {
   __index = function(t, k)
+    if k == "aura_env" then return current_aura_env end
+    if not guarded[k] then
+      local value = global[k]
+      if value then return value end
+      -- Only a frame's child still has another way to be found (below).
+      if not k:find(".", 1, true) then return end
+    end
     if k == "_G" then
       return t
     elseif k == "getglobal" then
@@ -919,6 +938,8 @@ local env_getglobal_builtin
 local exec_env_builtin = setmetatable(CopyTable(mixins),
 {
   __index = function(t, k)
+    if k == "aura_env" then return current_aura_env end
+    if not guarded[k] then return global[k] end
     if k == "_G" then
       return t
     elseif k == "getglobal" then
@@ -957,6 +978,17 @@ local exec_env_builtin = setmetatable(CopyTable(mixins),
 
 function env_getglobal_builtin(k)
   return exec_env_builtin[k]
+end
+
+-- The generated trigger and condition code asks for these names thousands of
+-- times a second, and the answer is always the same. Kept in the table itself
+-- they need no call. Only here: custom code has its own table, and is warned
+-- when it writes over a name of the game.
+rawset(exec_env_builtin, "Private", PrivateForBuiltIn)
+rawset(exec_env_builtin, "WeakAuras", FakeWeakAuras)
+rawset(exec_env_builtin, "ForeverAuras", FakeWeakAuras)
+for _, name in ipairs({"issecretvalue", "hasanysecretvalues", "wipe", "GetTime"}) do
+  rawset(exec_env_builtin, name, global[name])
 end
 
 local function firstLine(string)

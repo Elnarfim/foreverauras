@@ -218,7 +218,7 @@ local function SoundPlayHelper(self)
 
   -- ForeverAuras 1.2.4 (Dan's combat-drop hitches): counted for /fa phitch; a sound file's first play
   -- loads it from disk, in the client, outside any Lua time
-  if Private.HitchCount then Private.HitchCount("sound played") end
+
   if options.sound == " Fojji" then
     local file, message = Private.ResolveFojjiRecordedSound(options.sound_fojji or "")
     local data = WeakAuras.GetData(self.id)
@@ -1349,7 +1349,7 @@ function Private.ThrottledTextTick(func)
   return tick
 end
 local function Dispatch()
-  local ticks = Private.hitchTicks
+  local ticks = nil
   local start = ticks and debugprofilestop()
   Private.FrameTick:Notify("Tick")
   if ticks then
@@ -1373,7 +1373,7 @@ Private.FrameTick.OnUpdateHandler = function()
   Private.FrameTick.dispatching = true
   local ok, err = pcall(Dispatch)
   Private.FrameTick.dispatching = nil
-  local ticks = Private.hitchTicks
+  local ticks = nil
   local start = ticks and debugprofilestop()
   Private.FlushPendingTicks()
   if ticks then ticks.flush = ticks.flush + (debugprofilestop() - start) end
@@ -1776,7 +1776,7 @@ function Private.SetTextureOrAtlas(texture, path, wrapModeH, wrapModeV)
   else
     result = texture:SetTexture(path, wrapModeH, wrapModeV);
   end
-  Private.HitchCount("SetTexture")
+
   if cacheable then RememberTexture(texture, path, texture.IsAtlas) end
   return result
 end

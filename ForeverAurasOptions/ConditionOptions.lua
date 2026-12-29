@@ -259,11 +259,19 @@ local function addControlsForChange(args, order, data, conditionVariable, totalA
   local propertyType = propertyData and propertyData.type or nil
   local display = isSubset(data, conditions[i].changes[j], totalAuraCount) and allProperties.displayWithCopy or allProperties.display;
   local valuesForProperty = filterUsedProperties(allProperties.indexToProperty, display, usedProperties, conditions[i].changes[j].property);
+  -- ForeverAuras: on an Aura (Modern) display an ordinary check reaches only
+  -- some settings. The others are left out, except one already chosen here.
+  local modern = OptionsPrivate.Private.BlizzardAuraDisplay
+  local ordinary = not data.controlledChildren and modern.Enabled(data) and not modern.ContainsNativeCondition(data, conditions[i].check)
   for index in pairs(valuesForProperty) do
     local property = allProperties.indexToProperty[index]
-    if property and property ~= "DELETE" and property ~= "COPY"
-        and not OptionsPrivate.Private.BlizzardAuraDisplay.NativeConditionAllowsProperty(data, conditions[i].check, property) then
-      valuesForProperty[index] = nil
+    if property and property ~= "DELETE" and property ~= "COPY" then
+      local definition = allProperties.propertyMap[property] or {}
+      if not modern.NativeConditionAllowsProperty(data, conditions[i].check, property)
+          or (ordinary and property ~= conditions[i].changes[j].property and not definition.valueFromBoolean and not definition.colorFromBoolean
+            and not modern.OrdinaryCheckReaches(data, property)) then
+        valuesForProperty[index] = nil
+      end
     end
   end
   args["condition" .. i .. "property" .. j] = {
@@ -2286,6 +2294,12 @@ local function addControlsForIfLine(args, order, data, conditionVariable, totalA
         end,
         set = setValue
       }
+      -- ForeverAuras: a decimal comma ("4,5"), as the trigger's own fields take it.
+      if currentConditionTemplate.operator_types == "native_aura_duration" then
+        local field = args["condition" .. i .. tostring(path) .. "_value"]
+        field.validate = function(info, v) return WeakAuras.ValidateNumeric(info, (v:gsub(",", "."))) end
+        field.set = function(info, v) setValue(info, (v:gsub(",", "."))) end
+      end
       order = order + 1;
     elseif (currentConditionTemplate.type == "select") or (currentConditionTemplate.type == "unit") then
       if (type(currentConditionTemplate.values) == "table") then

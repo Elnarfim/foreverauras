@@ -217,7 +217,7 @@ OptionsPrivate.IconLibrary = {
       "ui-wowpin.tga",
     } },
     { name = L["FojjiCore: DungeonMaps"], root = FOJJI_ROOT, addon = "FojjiCore", path = "DungeonMaps\\", files = {
-      "Dalaran1.tga", "Dalaran2.tga", "Excavation1.tga", "WailingCaverns1.tga",
+      "Dalaran1.blp", "Dalaran2.blp", "Excavation1.blp", "WailingCaverns1.blp",
     } },
     { name = L["FojjiCore: FojjiIcons"], root = FOJJI_ROOT, addon = "FojjiCore", path = "FojjiIcons\\", files = {
       "F_icon_blue.png", "F_icon_blue_flat.png", "F_icon_brown.png", "F_icon_brown_flat.png", "F_icon_green.png", "F_icon_ink.png",

@@ -2499,12 +2499,12 @@ local function EventHandler(frame, event, arg1, arg2, ...)
     if restrictionState == Enum.AddOnRestrictionState.Inactive then
       -- A visit can skip both filters or use restricted spell lookups.
       -- Count units only during a hitch capture, never individual buffs.
-      local visits = Private.HitchCounting and Private.HitchCounting() and 0
+      local visits = false
       for unit in pairs(matchData) do
         ScanUnit(time, unit)
         if visits then visits = visits + 1 end
       end
-      if visits and visits > 0 then Private.HitchCount("Legacy restriction unit visits", visits) end
+
     end
   elseif event == "RAID_TARGET_UPDATE" then
     ScanRaidMarkScanFunc(matchDataChanged)
@@ -2670,18 +2670,31 @@ local PerUnitFrames = {
   end
 }
 
-Buff2Frame:SetScript("OnUpdate", function()
+-- ForeverAuras: named, so that a paced load can finish the states of its displays
+-- before their group is laid out (Private.pacedLoads.Run).
+function Private.UpdateBuffStates()
   if WeakAuras.IsPaused() then
     return
   end
   Private.StartProfileSystem("bufftrigger2 - OnUpdate")
   if next(matchDataChanged) then
     local time = GetTime()
-    UpdateStates(matchDataChanged, time)
+    -- ForeverAuras: when several displays of a Modern Aura Group come or go together,
+    -- the group is laid out once at the end and not again for each of them.
+    local rows = next(matchDataChanged, (next(matchDataChanged))) and Private.BlizzardAuraDisplay
+    if rows and rows.BeginFlowLoad then
+      rows.BeginFlowLoad()
+      local ok, err = pcall(UpdateStates, matchDataChanged, time)
+      rows.EndFlowLoad()
+      if not ok then error(err, 0) end
+    else
+      UpdateStates(matchDataChanged, time)
+    end
     wipe(matchDataChanged)
   end
   Private.StopProfileSystem("bufftrigger2 - OnUpdate")
-end)
+end
+Buff2Frame:SetScript("OnUpdate", function() Private.UpdateBuffStates() end)
 
 -- id is one aura id, a set {[id] = true} of ids (one walk for a whole
 -- unload batch), or nil for every aura.
@@ -2870,11 +2883,11 @@ end
 function BuffTrigger.LoadDisplays(toLoad)
   for id in pairs(toLoad) do
     if triggerInfos[id] then
-      local trace = Private.exitTraceActive and Private.ExitTraceBegin("Legacy load", id)
+      local trace = false
       for triggernum, triggerInfo in pairs(triggerInfos[id]) do
         LoadAura(id, triggernum, triggerInfo)
       end
-      if trace then Private.ExitTraceEnd(trace) end
+
     end
   end
 end

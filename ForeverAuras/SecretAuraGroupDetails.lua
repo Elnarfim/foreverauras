@@ -315,7 +315,11 @@ end
 
 local function TickText()
   local now=GetTime()
-  for d in pairs(clocks) do UpdateTime(d,now) end
+  for d in pairs(clocks) do
+    -- One that raises an error stops counting. It would do so ten times a second
+    -- and keep the ones after it from counting.
+    if not xpcall(UpdateTime,geterrorhandler(),d,now) then clocks[d]=nil end
+  end
 end
 
 -- The native swipe runs on its own. Only a selected, readable %p label
