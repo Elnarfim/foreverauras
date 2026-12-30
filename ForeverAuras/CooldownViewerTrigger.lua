@@ -99,7 +99,7 @@ local function DropMatches(event)
   end
   resolved = {}
   matchGeneration = matchGeneration + 1
-  Private.HitchCount("cdm: spell matches dropped (spellbook event)")
+
 end
 local function GetCatalog(refresh, event)
   DropMatches(event)
@@ -302,10 +302,10 @@ local function EntryInfoOf(entries, entryID)
   local entry = entries and entries[entryID]
   local info = entry and entry.info
   if info then
-    Private.HitchCount("cdm: info record reused")
+
     return info
   end
-  Private.HitchCount("cdm: info read from client (resolver)")
+
   return C_CooldownViewer.GetCooldownViewerCooldownInfo(entryID)
 end
 local function BuffNameIndex(entries)
@@ -435,8 +435,8 @@ function ResolveCDMSpellInner(trigger, event)
       end
     end
   end
-  if resolved[key] then Private.HitchCount("cdm: spell match kept"); return resolved[key] end
-  Private.HitchCount("cdm: spell matched afresh")
+  if resolved[key] then  return resolved[key] end
+
   local id = tonumber(query)
   if trigger.cdmExact and not id then return {} end
   local spell = id and C_Spell.GetSpellInfo(id)
@@ -689,10 +689,10 @@ function Private.GetCDMPickerSelections(trigger, event)
   local keep = event ~= nil and event ~= "OPTIONS"
   local kept = keep and pickerSelections[trigger]
   if kept and kept.entries == entries and kept.generation == matchGeneration then
-    Private.HitchCount("cdm: picked selection kept")
+
     return kept.selected
   end
-  Private.HitchCount("cdm: picked selection made afresh")
+
   local selected = {buffSpellIDsByEntry = {}}
   -- `readable` here means "complete and made from readable data": the condition for keeping it
   local readable = not catalogSecret and not AurasSecret()

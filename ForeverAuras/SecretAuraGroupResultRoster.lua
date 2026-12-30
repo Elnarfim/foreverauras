@@ -175,6 +175,7 @@ end
 
 -- An unobservable but eligible member suppresses Missing and public counts.
 -- A member explicitly excluded by the author's status filter does not.
+local flagsAlive = {}
 local function Status(trigger, token, state, filters, reuseFilter)
   local owner = state.pets and WeakAuras.petUnitToUnit[token]
   local exists = ReadBool(UnitExists,token)
@@ -198,6 +199,9 @@ local function Status(trigger, token, state, filters, reuseFilter)
   if connected == nil then return "unknown" end
   if trigger.ignoreDead then
     local dead = ReadBool(UnitIsDeadOrGhost,owner or token)
+    -- The flags of this member are looked at a frame after their event. The game said
+    -- openly with the event that the member is alive, and says nothing any more.
+    if dead == nil and not owner and flagsAlive[token] then dead = false end
     if dead then return "excluded" elseif dead == nil then return "unknown" end
     if owner then
       local petDead = ReadBool(UnitIsDeadOrGhost,token)
@@ -299,16 +303,21 @@ end
 -- In a tracker row each new member allocates a full native
 -- batch per spell. A roster that fills in after login must use the same
 -- frame budget as the display loader, not do it all in a roster event.
-local warming, posted, DrainMembers = {}
+local warming, posted, DrainMembers, atRegion = {}
 
 function Display.MemberReadersLeaving()
   return leaving
 end
 local function ScheduleMembers()
   if not posted then
-    posted = true
+    posted = GetTime()
     C_Timer.After(0, DrainMembers)
   end
+end
+-- For work that can wait (Display.SpareBudgetLeft). A pass that has not come
+-- after a second does not hold it up any longer.
+function Display.MembersWarming()
+  return posted and next(warming) ~= nil and GetTime() - posted <= 1
 end
 
 local function StageMembers(region, state, clones, units, publishing)
@@ -320,7 +329,10 @@ local function StageMembers(region, state, clones, units, publishing)
   if not clones or not clones.memberCandidate or clones.waitingOn or not units[1]
     or clones.centered or state.hasFilters or state.pets then return end
   local shared = clones.shared
-  if not shared and not prior and #units > 8 and (clones.converted or not next(clones.entries)) and Display.BeginCloneBatch then
+  -- A place in the queue that was taken while restrictions were on has no lists
+  -- of its own yet. It may still join the shared ones. Kept separate, it would
+  -- take all other spells of the tracker off them as well.
+  if not shared and #units > 8 and (not next(clones.entries) or not prior and clones.converted) and Display.BeginCloneBatch then
     shared = Display.BeginCloneBatch(clones,units)
   end
   local suspended
@@ -543,7 +555,10 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
   end
   state.info, state.statuses, state.ids = info, statuses, ids
   local settling = missing and complete and show and (changed or force or not state.ready)
+  -- What is missing is only known once every list was read (SecretAuraTurns.lua).
+  Display.rereadAt = missing and GetTime() or nil
   local ok = Display.RefreshGroupResult(region,data,units,show and not settling,info,force,worldReads,worldReads and ids)
+  Display.rereadAt = nil
   if ok then stopped[region] = nil end
   state.ready = ok and not kept and not settling and not (clones and clones.memberPending)
   if ok and settling then
@@ -627,10 +642,12 @@ DrainMembers = function()
   posted = nil
   if not next(warming) then return end
   if not next(live) or leaving then wipe(warming); return end
-  local left = Display.FrameBudgetLeft()
+  -- Displays that are still to be built go first (Display.SpareBudgetLeft).
+  local left = Display.SpareBudgetLeft(true)
   if left <= 0 then ScheduleMembers(); return end
   local start, count = debugprofilestop(), 0
   for region, job in pairs(warming) do
+    atRegion = region
     if not Current(region,job) then
       warming[region] = nil
     elseif job.shared and (InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()) then
@@ -656,7 +673,8 @@ DrainMembers = function()
             job.state.ready, job.state.info = false, nil
             break
           end
-          if count >= 8 or debugprofilestop()-start >= left then
+          -- Right after a login or a loading screen only the time counts.
+          if count >= 8 and not Display.BuildsSettle() or debugprofilestop()-start >= left then
             Display.FrameBudgetSpend(debugprofilestop()-start)
             ScheduleMembers()
             return
@@ -665,6 +683,7 @@ DrainMembers = function()
       end
     end
   end
+  atRegion = nil
   -- Recheck current membership and labels before enabling prepared hosts.
   if count > 0 then
     Display.FrameBudgetSpend(debugprofilestop()-start)
@@ -676,7 +695,8 @@ DrainMembers = function()
   for region, job in pairs(prepared) do
     if Current(region,job) then
       if pass == rosterDispatch then
-        Rebind(region,job.state,"prepared")
+        -- Each for itself: the other spells show the new members all the same.
+        xpcall(Rebind,geterrorhandler(),region,job.state,"prepared")
       elseif not warming[region] then
         -- Another roster dispatch interrupted this publication.
         warming[region] = job
@@ -686,6 +706,18 @@ DrainMembers = function()
   end
   Display.FrameBudgetSpend(debugprofilestop()-start)
 end
+-- An error drops only the spell it came from, as a refused list does. The next
+-- change of the group sets that one up again.
+DrainMembers = Private.Guarded(DrainMembers,function()
+  posted = nil
+  local job = atRegion and warming[atRegion]
+  if job then
+    warming[atRegion] = nil
+    job.state.ready, job.state.info = false, nil
+  end
+  if atRegion and next(warming) then ScheduleMembers() end
+  atRegion = nil
+end)
 
 local rosterEvents = {"PLAYER_ENTERING_WORLD","PLAYER_LEAVING_WORLD","GROUP_ROSTER_UPDATE","UNIT_CONNECTION",
   "UNIT_PHASE","PARTY_MEMBER_ENABLE","PARTY_MEMBER_DISABLE","PLAYER_DEAD","PLAYER_ALIVE","PLAYER_UNGHOST",
@@ -748,10 +780,14 @@ local unitRosterEvents = {
 -- never contains player data or references to the borrowed workspace.
 local currentWorldPass
 local function OnRosterEvent(_, event, unit)
+  if event == "GROUP_ROSTER_UPDATE" and Display.RosterChanged then Display.RosterChanged() end
   if currentWorldPass then currentWorldPass.interrupted = true; currentWorldPass = nil end
   -- The roster and its name labels are keyed only by group owners and pets.
   -- Other tokens never select an entry, even when they refer to the same unit.
   local publicUnit = not issecretvalue(unit) and type(unit) == "string"
+  -- ForeverAuras: a new name can arrive ahead of the raid change. A list that
+  -- waits for its turn with the old member goes before that name is painted.
+  if event == "UNIT_NAME_UPDATE" and publicUnit and Display.RosterChanged then Display.RosterChanged(unit) end
   local unitEvent = unitRosterEvents[event]
   if publicUnit and unitEvent
     and WeakAuras.unitToPetUnit and not WeakAuras.unitToPetUnit[unit] and not WeakAuras.petUnitToUnit[unit] then
@@ -879,7 +915,7 @@ local function OnRosterEvent(_, event, unit)
           and region.faGroupClones and region.faGroupClones.memberCandidate) then
         if shareLabelNames and labels.name and not labelReads then labelReads=Display.AcquireGroupLabelReads() end
         local generation = labelReads and labelReads.generation
-        Display.RefreshGroupCloneLabels(region,nil,nil,labelReads)
+        Display.RefreshGroupCloneLabels(region,nil,nil,labelReads,true)
         -- A text write can run a hook that replaces a member before the next row.
         if rosterWork and (not labelReads or generation ~= labelReads.generation) then rosterWork = nil end
       end
@@ -906,7 +942,32 @@ end
 function Display.StartGroupResultRoster(region,data,preview)
   if not events then
     events = CreateFrame("Frame")
-    events:SetScript("OnEvent",OnRosterEvent)
+    -- A resurrection can be public with this event and unknown a frame later. So a
+    -- member that a tracker leaves out at the moment is never put off, nor the player,
+    -- who can stand in the roster under another name.
+    local function LeftOut(unit)
+      if issecretvalue(unit) or unit == "player" or unit == "pet" then return true end
+      for _,row in pairs(live) do
+        local status = row.statuses and row.statuses[unit]
+        if status and (status ~= "eligible" or row.ignoreDead and row.pets) then return true end
+      end
+    end
+    local function OnEvent(frame,event,unit,state)
+      if Display.AfterFight and (Display.AfterFight("roster",event,state,OnEvent)
+        or event == "UNIT_FLAGS" and not LeftOut(unit)
+          and Display.AfterFightUnit("roster flags",event,unit,OnEvent,flagsAlive)) then return end
+      -- frame is nil when it is the work that was put off. Something else is heard about
+      -- this member, or about the group, before its turn: its flags come first, as they did.
+      if frame and Display.AfterFightUnitNow and not issecretvalue(unit) then
+        if event == "GROUP_ROSTER_UPDATE" then Display.AfterFightUnitNow("roster flags")
+        elseif type(unit) == "string" then Display.AfterFightUnitNow("roster flags",unit) end
+      end
+      Private.BeginWork()
+      OnRosterEvent(frame,event,unit)
+      Private.EndWork()
+      if not frame and type(unit) == "string" then flagsAlive[unit] = nil end
+    end
+    events:SetScript("OnEvent",OnEvent)
   end
   local state = region.faGroupRosterState
   if not state then
@@ -936,6 +997,13 @@ function Display.StartGroupResultRoster(region,data,preview)
     region.faGroupRosterHooks = true
     TimedHookScript(region,"OnHide",function()
       local current = region.faGroupRosterState
+      -- Only something above it was hidden, the whole interface with Alt+Z or for
+      -- a cinematic. A row can join the shared lists again only when restrictions
+      -- are over, so the tracker would stay away for the rest of the fight. It
+      -- keeps them. Hidden lists read nothing, and as the row stays live, every
+      -- change of the group still gives it the right members and names.
+      local clones = region.faGroupClones
+      if region:IsShown() and clones and clones.shared then return end
       if current then
         current.epoch = current.epoch+1
         current.ready = false
@@ -974,6 +1042,26 @@ function Display.StopGroupResultRoster(region)
   region.blizzardAuraDisplay.groupResultOwned = nil
   Subscriptions()
   return ok
+end
+
+-- Pausing hides every row. While the interface is hidden there is no OnHide for
+-- that, and OnHide lets a row under a hidden interface keep its lists: they would
+-- stay on screen until the editor is closed.
+function Display.ParkHiddenRows()
+  local hidden
+  for region in pairs(live) do
+    if not region:IsShown() then hidden = hidden or {}; hidden[#hidden+1] = region end
+  end
+  if not hidden then return end
+  for _, region in ipairs(hidden) do
+    local current = live[region]
+    if current then
+      current.epoch, current.ready = current.epoch+1, false
+      live[region] = nil
+      Park(region)
+    end
+  end
+  Subscriptions()
 end
 
 function Display.CountGroupResults()

@@ -213,12 +213,16 @@ function Trigger.LoadDisplays(toLoad)
   for id in pairs(toLoad) do
     local data = displays[id]
     if data then
-      local trace = Private.exitTraceActive and Private.ExitTraceBegin("Modern load", id)
+      local trace = false
       loaded[id] = true
       WatchOptionalDisplay(data)
       if Private.CDMGroupAuras and Private.CDMGroupAuras.UsesList(Display.GetSavedTrigger(data)) then Private.CDMGroupAuras.Load(id, Display.GetSavedTrigger(data)) end
       drawable[data] = nil
-      if Private.regions[id] then Display.Activate(Private.regions[id].region, data) end
+      local region = Private.regions[id] and Private.regions[id].region
+      if region then
+        region.faLoading = true
+        Display.Activate(region, data)
+      end
       for index, entry in ipairs(data.triggers) do
         if entry.trigger.type == "secretAura" then
           if entry.trigger.secretSpellList and not spellListDisplays[id] and Display.UsesSpellList(entry.trigger) then
@@ -230,7 +234,8 @@ function Trigger.LoadDisplays(toLoad)
       end
       ApplyUnitGone(id, data)
       Private.UpdatedTriggerState(id)
-      if trace then Private.ExitTraceEnd(trace) end
+      if region then Display.FinishLoading(region) end
+
     end
   end
 end
@@ -302,7 +307,7 @@ end)
 
 function Trigger.UnloadDisplays(toUnload)
   for id in pairs(toUnload) do
-    local trace = Private.exitTraceActive and displays[id] and Private.ExitTraceBegin("Modern unload", id)
+    local trace = false
     loaded[id] = nil
     ForgetOptionalDisplay(displays[id])
     if spellListDisplays[id] then
@@ -311,7 +316,7 @@ function Trigger.UnloadDisplays(toUnload)
     end
     if Private.CDMGroupAuras then Private.CDMGroupAuras.Unload(id) end
     if displays[id] and Private.regions[id] then Display.Release(Private.regions[id].region) end
-    if trace then Private.ExitTraceEnd(trace) end
+
   end
 end
 
@@ -498,20 +503,53 @@ listFrame:SetScript("OnEvent", function()
     end
   end
 end)
+-- Whether a finished search found an ID that a display does not have yet.
+local function FoundMore(trigger, names)
+  for _, value in ipairs(Display.UsesRankSpellIDs(trigger) and trigger.auraRankSpellIDs or {}) do
+    if type(value) == "string" and names[value] and next(Private.SpellIDsByName(value) or {}) then return true end
+  end
+  local own = {}
+  for _, spell in ipairs(Display.GetSpellIDs(trigger, false)) do own[spell] = true end
+  for spell in pairs(own) do
+    local name = Private.SpellNameOf(spell)
+    for _, same in ipairs(name and names[name] and Private.SameNameSpellIDs(spell) or {}) do
+      if not own[same] then return true end
+    end
+  end
+  return false
+end
+-- Most names have a single ID, and a raid display is expensive to apply again.
+-- A member of a group is always applied, as its row may have waited for the
+-- names, and so is a tracker, which shows nothing before they are known.
+local function DueAfterSearch(trigger, id, names)
+  local data = displays[id]
+  return not data or Display.FlowGroup(data) or Display.GroupMatchMode and Display.GroupMatchMode(data, trigger)
+    or FoundMore(trigger, names)
+end
 -- Same-name IDs: a finished name scan re-applies the displays that selected
 -- a spell of that name (SecretAuraRanks.lua).
 if Private.OnSameNameScanned then
   Private.OnSameNameScanned(function(names)
-    ReapplyLoaded(function(trigger)
+    -- A display that is not loaded keeps its lists and would use them again as
+    -- they are. It is built from the new IDs when it loads (Display.Activate).
+    -- During a fight the same goes for one that is loaded, as it can be gone
+    -- when the fight ends and those that wait are applied.
+    for id, data in pairs(displays) do
+      local entry = (not loaded[id] or InCombatLockdown()) and Private.regions[id]
+      local native = entry and entry.region and entry.region.blizzardAuraDisplay
+      local trigger = native and Display.GetSavedTrigger(data)
+      if trigger and Display.UsesNames(trigger) and FoundMore(trigger, names) then native.listSignature = false end
+    end
+    ReapplyLoaded(function(trigger, displayID)
       if not Display.UsesNames(trigger) then return false end
       for _, id in ipairs(Display.GetSpellIDs(trigger, false)) do
         local name = Private.SpellNameOf(id)
-        if name and names[name] then return true end
+        if name and names[name] then return DueAfterSearch(trigger, displayID, names) end
       end
       -- ForeverAuras: a name typed into Name(s) that this scan resolved.
       if Display.UsesRankSpellIDs(trigger) then
         for _, value in ipairs(trigger.auraRankSpellIDs or {}) do
-          if type(value) == "string" and names[value] then return true end
+          if type(value) == "string" and names[value] then return DueAfterSearch(trigger, displayID, names) end
         end
       end
       return false

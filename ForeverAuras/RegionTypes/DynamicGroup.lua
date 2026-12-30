@@ -1233,8 +1233,8 @@ local function modify(parent, region, data)
       childRegion.faFrameGroup = regionData
     end
     controlPoint.regionData = regionData
-    Private.HitchCount("child SetParent")
-    if Private.HitchCounting and Private.HitchCounting() then Private.HitchCount("child SetParent: " .. tostring(childID)) end   -- (1.3.6-dev.17, diagnostic: the child reparented)
+
+       -- (1.3.6-dev.17, diagnostic: the child reparented)
     childRegion:SetParent(controlPoint)
     region.controlledChildren[childID] = region.controlledChildren[childID] or {}
     region.controlledChildren[childID][cloneID] = controlPoint
@@ -1613,8 +1613,8 @@ local function modify(parent, region, data)
     Private.StartProfileSystem("dynamicgroup")
     Private.StartProfileAura(data.id)
     -- (1.4.0-dev.17, Astra's live review, item B) counted for /fa phitch, per group when capturing
-    Private.HitchCount("layout: dynamic group positioned")
-    if Private.HitchCounting() then Private.HitchCount("layout: dynamic group positioned: " .. tostring(data.id)) end
+
+
 
     local newPositions = {}
     local format

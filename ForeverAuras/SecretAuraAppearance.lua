@@ -493,7 +493,7 @@ function Display.ConfigureDebuffRecipientText(region, data)
     for _, instance in ipairs(display.instances) do
       instance.recipientUnit, instance.recipientFormatFields = nil, nil
       instance.recipientRetry, instance.recipientIncomplete = nil, nil
-      instance.recipientLabels, instance.recipientIdentity = nil, nil
+      instance.recipientLabels, instance.recipientIdentity, instance.recipientAhead = nil, nil, nil
       local missing = instance.single and instance.single.missing
       if missing and missing.native then
         missing.native.recipientInstance, missing.native.recipientDisplay = nil, nil
@@ -502,6 +502,7 @@ function Display.ConfigureDebuffRecipientText(region, data)
   end
   display.recipientTextFields = fields
   if not fields and Display.recipientNameDisplays then Display.StopDebuffRecipientNames(region) end
+  Display.WatchHiddenNames(region, fields)
 end
 
 function Display.StopDebuffRecipientNames(region)
@@ -518,13 +519,19 @@ local function WriteRecipientLabel(native, index, label)
   end
 end
 
+-- The member whose name a list carries: the coming one if it was labelled
+-- ahead (LabelAhead), else the one it is bound to.
+local function Recipient(instance)
+  return instance.recipientAhead or instance.boundUnit or instance.initialRecipient
+end
+
 local function RecipientLabel(instance, unit, fields, index)
   -- The two native containers can accept a unit change at different times.
-  if not fields or not unit or unit ~= (instance.boundUnit or instance.initialRecipient) then return "" end
+  if not fields or not unit or unit ~= Recipient(instance) then return "" end
   -- A refused slot may be restyled before the normal roster pass reaches it.
   -- Resolve its current settings once, including for a button created on retry.
   if instance.recipientFormatFields ~= fields or instance.recipientUnit ~= unit then
-    Display.RefreshDebuffRecipient(instance, fields)
+    Display.RefreshDebuffRecipient(instance, fields, nil, instance.recipientAhead)
   end
   return instance.recipientLabels[index] or ""
 end
@@ -539,8 +546,12 @@ function Display.RefreshMissingRecipient(instance)
   end
 end
 
-function Display.RefreshDebuffRecipient(instance, fields, force)
-  local unit = instance.boundUnit or instance.initialRecipient
+-- ahead: the member this list will be bound to once it is shown, false for
+-- nobody (LabelAhead).
+function Display.RefreshDebuffRecipient(instance, fields, force, ahead)
+  local unit = ahead or nil
+  if ahead == nil then unit = instance.boundUnit or instance.initialRecipient end
+  instance.recipientAhead = ahead or nil
   local configured = instance.recipientFormatFields == fields
   if configured and instance.recipientUnit == unit and not instance.recipientRetry
     and (not force or not fields.needsName) then return end
@@ -572,10 +583,21 @@ function Display.RefreshDebuffRecipient(instance, fields, force)
           if not pcall(WriteRecipientLabel, native, field.index, label) then
             labels[field.index] = nil
             Display.MuteMemberBar(native.region, instance)
+            Display.NoteHiddenNames("GROUP_ROSTER_UPDATE")
             break
           end
-        else
-          WriteRecipientLabel(native, field.index, label)
+        elseif not pcall(WriteRecipientLabel, native, field.index, label) then
+          -- Raising here left everybody after this member without an icon.
+          -- An icon on the member's own frame stays: the frame says whose it
+          -- is, and the name is written when the restrictions end
+          -- (RefreshDebuffRecipientEvent). Anywhere else the name is all that
+          -- says so, and the old one is somebody else's: as for a bar.
+          labels[field.index] = nil
+          if Display.FrameAnchorType(native.region.blizzardAuraDisplay.data) ~= "UNITFRAME" then
+            Display.MuteMemberBar(native.region, instance)
+            Display.NoteHiddenNames("GROUP_ROSTER_UPDATE")
+          end
+          break
         end
       end
     end
@@ -610,6 +632,85 @@ function Display.RefreshDebuffRecipientEvent(event, unit)
         end
       end
     end
+  end
+end
+
+-- The labels hang from the client's aura buttons, which refuse every write
+-- during a fight. A list that is hidden (not loaded, prepared for a boss, or
+-- waiting for its other trigger) does no unit work on events and was labelled
+-- when it was shown. In a fight that is too late: a member whose name was new
+-- there got no row until the fight was over (MuteMemberBar), and after somebody
+-- had left the raid that was everybody behind them. Names are public, so hidden
+-- lists are labelled soon after the group has changed, while it is allowed.
+-- Nothing is bound, shown or enabled here. RefreshUnits does that as before and
+-- then finds the right label, so it writes none.
+do
+  -- One change of the group arrives as several events, and the frames around the
+  -- end of a fight have enough to do.
+  local DELAY = 0.5
+  local groupEvents = {GROUP_ROSTER_UPDATE = true, PLAYER_ROLES_ASSIGNED = true, PLAYER_ENTERING_WORLD = true}
+  local lists = setmetatable({}, {__mode = "k"})
+  local queue, owed, Wait
+
+  local function Restricted()
+    return InCombatLockdown() or (C_Secrets and C_Secrets.ShouldAurasBeSecret())
+  end
+
+  local function LabelAhead(region)
+    local native = region.blizzardAuraDisplay
+    local fields = native and native.recipientTextFields
+    -- A list on the screen follows the events itself. One that is being built
+    -- is labelled by its build.
+    if not fields or native.groupResultOwned or native.applying or (native.active and region:IsShown()) then return end
+    local units = Display.UnitSlots(region)
+    for index, instance in ipairs(native.instances) do
+      local missing = instance.single and instance.single.missing
+      -- A Missing look carries the name of its own binding.
+      if (units[index] or instance.recipientUnit) and not (missing and missing.active) then
+        Display.RefreshDebuffRecipient(instance, fields, true, units[index] or false)
+      end
+    end
+  end
+
+  -- One list per frame.
+  local function Next()
+    if Restricted() then
+      -- The next fight has begun: the rest follows when it is over.
+      queue, owed = nil, true
+      return
+    end
+    local region = table.remove(queue)
+    if region then xpcall(LabelAhead, geterrorhandler(), region) end
+    if queue[1] then C_Timer.After(0, Next); return end
+    queue = nil
+    -- The group changed again after some lists had been done.
+    if owed then Wait() end
+  end
+
+  local function Start()
+    queue, owed = {}, nil
+    for region in pairs(lists) do queue[#queue + 1] = region end
+    Next()
+  end
+
+  function Wait()
+    queue = {}
+    C_Timer.After(DELAY, Start)
+  end
+
+  function Display.WatchHiddenNames(region, fields)
+    lists[region] = fields and true or nil
+  end
+
+  function Display.NoteHiddenNames(event, unit)
+    if groupEvents[event] then owed = true
+    elseif event == "UNIT_NAME_UPDATE" or event == "UNIT_PET" then
+      -- Names of nameplates and strangers arrive all the time.
+      if issecretvalue(unit) or type(unit) ~= "string" or not (unit:match("^raid") or unit:match("^party") or unit == "player") then return end
+      owed = true
+    elseif not owed or (event ~= "PLAYER_REGEN_ENABLED" and event ~= "ADDON_RESTRICTION_STATE_CHANGED") then return end
+    if queue or not next(lists) or Restricted() then return end
+    Wait()
   end
 end
 
@@ -1164,8 +1265,9 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
   -- leaves it unbound, would otherwise show a stale countdown.
   for _, entry in pairs(native.sharedElements or {}) do
     if entry.text then entry.text:SetText("") end
-    if entry.barCountdownNumbers then entry.barCountdownNumbers = nil end
+    if entry.countdownNumbers then entry.countdownNumbers = nil end
   end
+  native.mainCountdownNumbers = nil
   if native.mainText then native.mainText:SetText("") end
   button:ClearDurationBar()
   button:ClearDurationCooldown()
@@ -1184,7 +1286,7 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
     if cooldown.SetMinimumCountdownDuration then cooldown:SetMinimumCountdownDuration(0) end
     if cooldown.SetCountdownFormatter then cooldown:SetCountdownFormatter(nil) end
     local numbers = cooldown.GetCountdownFontString and cooldown:GetCountdownFontString()
-    if numbers then numbers:SetText("") end
+    if numbers then numbers:SetText(""); numbers:SetAlpha(1) end
   end
   button:ClearIcon()
   -- Rebuild native dispel bindings with the other appearance bindings. Re-registering
@@ -1206,7 +1308,7 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
     if not element or element.type ~= "subglow" then Display.ClearElementGlow(entry) end
   end
   -- The timed glow's clip and its gate text binding are rebuilt below when still configured.
-  if native.lateGlow then native.lateGlow.clip:Hide(); native.lateGlow.exact = nil end
+  if native.lateGlow then Display.ResetTimedGlows(native) end
   -- Pandemic glows are registered again below when still configured.
   Display.ResetPandemicGlows(native)
   native.sharedElements = native.sharedElements or {}
@@ -1371,7 +1473,7 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
           elseif (kind == "unitName" or kind == "unit") and not native.preview and native.instance and native.region
             and native.region.blizzardAuraDisplay and native.region.blizzardAuraDisplay.recipientTextFields then
             entry.recipientText = text
-            entry.recipientValue = RecipientLabel(native.instance, native.instance.boundUnit or native.instance.initialRecipient,
+            entry.recipientValue = RecipientLabel(native.instance, Recipient(native.instance),
               native.region.blizzardAuraDisplay.recipientTextFields, index)
             text:SetText(entry.recipientValue)
           else

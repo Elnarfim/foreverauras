@@ -575,6 +575,7 @@ local nameCache = {}
 local queue, queued = {}, {}
 local scanning
 local listeners = {}
+local typed = {}   -- names an aura is tracked by, without any ID, that are still searched for
 
 local function NameStore()
   if type(ForeverAurasSaved) ~= "table" then return end
@@ -601,6 +602,7 @@ local scanFrame = CreateFrame("Frame")
 scanFrame:Hide()
 local function FinishScan()
   local pass = scanning
+  for name in pairs(pass.wanted) do typed[name] = nil end
   scanning = nil
   scanFrame:Hide()
   local names = NameStore()
@@ -610,9 +612,16 @@ local function FinishScan()
   for _, listener in ipairs(listeners) do pcall(listener, pass.wanted) end
   if #queue > 0 then Private.StartSameNameScan() end
 end
-scanFrame:SetScript("OnUpdate", function()
+scanFrame:SetScript("OnUpdate", Private.Guarded(function()
   local pass = scanning
   if not pass then scanFrame:Hide(); return end
+  -- The first login after a game update looks up every name again. The displays
+  -- that are still to be built then go first. Not if an aura is tracked by its
+  -- name alone: it shows nothing before the search is over, and a result that
+  -- comes during a fight has to wait for its end.
+  local display = Private.BlizzardAuraDisplay
+  if not next(typed) and display and display.BuildsWaiting and display.BuildsWaiting() then return end
+  pass.begun = true
   local GetSpellName = C_Spell.GetSpellName
   local started = debugprofilestop()
   local id, wanted, found = pass.id, pass.wanted, pass.found
@@ -627,7 +636,12 @@ scanFrame:SetScript("OnUpdate", function()
   end
   pass.id = id
   if id > MAX_SPELL_ID then FinishScan() end
-end)
+end, function()
+  -- It would fail at the same spell in every frame. These names are searched
+  -- again after the next login.
+  scanning = nil
+  scanFrame:Hide()
+end))
 
 function Private.StartSameNameScan()
   if scanning or #queue == 0 or not (C_Spell and C_Spell.GetSpellName) then return end
@@ -653,7 +667,11 @@ function Private.SameNameSpellIDs(id)
   if not names then return end
   local ids = names[name]
   if ids then return ids end
-  if not queued[name] and not (scanning and scanning.wanted[name]) then
+  -- A search that has not begun yet takes the name along. Each further pass
+  -- through all IDs takes seconds.
+  if scanning and not scanning.begun then
+    scanning.wanted[name] = true
+  elseif not queued[name] and not (scanning and scanning.wanted[name]) then
     queued[name] = true
     queue[#queue + 1] = name
     Private.StartSameNameScan()
@@ -672,7 +690,12 @@ function Private.SpellIDsByName(name)
   if not names then return end
   local ids = names[name]
   if ids then return ids end
-  if not queued[name] and not (scanning and scanning.wanted[name]) then
+  typed[name] = true
+  -- A search that has not begun yet takes the name along. Each further pass
+  -- through all IDs takes seconds.
+  if scanning and not scanning.begun then
+    scanning.wanted[name] = true
+  elseif not queued[name] and not (scanning and scanning.wanted[name]) then
     queued[name] = true
     queue[#queue + 1] = name
     Private.StartSameNameScan()

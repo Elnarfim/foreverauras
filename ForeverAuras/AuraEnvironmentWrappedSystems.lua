@@ -70,7 +70,7 @@ local WrapData = {
 }
 
 local function RunTimerCallback(id, cloneId, callback, ...)
-  local timing = Private.handlerTiming
+  local timing = false
   local label = timing and ("aura " .. tostring(id) .. " timer")
   if timing then Private.StartProfileSystem(label) end
   local region = WeakAuras.GetRegion(id, cloneId)
@@ -95,10 +95,10 @@ local function Wrap(id, cloneId, system, funcs)
       local delay, oldArg = ...
       if type(oldArg) ~= "function" then return system[name](...) end
       local wrappedCallback = function(...)
-        if Private.exitTraceActive then
-          return Private.ExitTraceCallback("handler", "aura " .. tostring(id) .. " timer",
-            RunTimerCallback, id, cloneId, oldArg, ...)
-        end
+
+
+
+
         return RunTimerCallback(id, cloneId, oldArg, ...)
       end
       return system[name](delay, wrappedCallback, select(3, ...))

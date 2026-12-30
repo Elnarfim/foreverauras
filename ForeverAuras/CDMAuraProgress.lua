@@ -598,6 +598,7 @@ local function BuildGatePart(button, gate, used)
     text:SetWidth(0)
     text:SetTextColor(0, 0, 0, 0)
     local ok = pcall(button.SetDurationText, button, text, {
+      binding = modern.gateBinding,
       textFormat = {formatString = "{}", components = {{property = enum, formatter = formatter}}},
       textColor = {curve = curve, property = enum},
     })
